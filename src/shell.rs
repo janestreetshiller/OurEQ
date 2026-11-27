@@ -651,7 +651,7 @@ fn frame(sink: &mut Sink) {
     canvas.clear();
     canvas.scale = scale as f32;
     let bands = std::thread::available_parallelism()
-        .map(|threads| threads.get().min(8))
+        .map(|threads| threads.get().saturating_sub(1).clamp(1, 6))
         .unwrap_or(1);
     canvas.draw_parallel(&primitives, textures, bands);
 

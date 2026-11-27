@@ -3074,7 +3074,7 @@ pub fn benchmark(settings: EqSettings, frames: u32, scale: f32) -> Result<(f64, 
     let mut canvas = Canvas::new(width, height);
     canvas.scale = scale;
     let bands = std::thread::available_parallelism()
-        .map(|threads| threads.get().min(8))
+        .map(|threads| threads.get().saturating_sub(1).clamp(1, 6))
         .unwrap_or(1);
     let frames = frames.max(1);
     let mut total = 0.0;
