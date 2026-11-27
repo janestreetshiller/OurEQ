@@ -2,17 +2,17 @@
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Biquad {
-    b0: f32,
-    b1: f32,
-    b2: f32,
-    a1: f32,
-    a2: f32,
+    b0: f64,
+    b1: f64,
+    b2: f64,
+    a1: f64,
+    a2: f64,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct BiquadState {
-    z1: f32,
-    z2: f32,
+    z1: f64,
+    z2: f64,
 }
 
 impl BiquadState {
@@ -48,11 +48,11 @@ fn normalized(b: [f64; 3], a: [f64; 3]) -> Biquad {
         return Biquad::IDENTITY;
     }
     let value = Biquad {
-        b0: (b[0] / a0) as f32,
-        b1: (b[1] / a0) as f32,
-        b2: (b[2] / a0) as f32,
-        a1: (a[1] / a0) as f32,
-        a2: (a[2] / a0) as f32,
+        b0: b[0] / a0,
+        b1: b[1] / a0,
+        b2: b[2] / a0,
+        a1: a[1] / a0,
+        a2: a[2] / a0,
     };
     let finite = [value.b0, value.b1, value.b2, value.a1, value.a2]
         .iter()
@@ -71,7 +71,7 @@ impl Biquad {
 
     #[allow(dead_code)]
     pub fn is_identity(&self) -> bool {
-        *self == Self::IDENTITY
+        self.b0 == 1.0 && self.b1 == self.a1 && self.b2 == self.a2
     }
 
     pub fn peaking(sample_rate: f32, freq: f32, gain_db: f32, q: f32) -> Self {
@@ -168,8 +168,8 @@ impl Biquad {
         let Some((w0, _, _)) = geometry(freq, sample_rate) else {
             return 0.0;
         };
-        let (b0, b1, b2) = (f64::from(self.b0), f64::from(self.b1), f64::from(self.b2));
-        let (a1, a2) = (f64::from(self.a1), f64::from(self.a2));
+        let (b0, b1, b2) = (self.b0, self.b1, self.b2);
+        let (a1, a2) = (self.a1, self.a2);
         let cos1 = w0.cos();
         let cos2 = (2.0 * w0).cos();
         let sin1 = w0.sin();
@@ -182,8 +182,22 @@ impl Biquad {
         (10.0 * (numerator / denominator).log10()) as f32
     }
 
+    pub fn unity_with_poles(self) -> Self {
+        Self { b0: 1.0, b1: self.a1, b2: self.a2, ..self }
+    }
+
+    pub fn interpolate(self, target: Self, progress: f64) -> Self {
+        Self {
+            b0: (target.b0 - self.b0).mul_add(progress, self.b0),
+            b1: (target.b1 - self.b1).mul_add(progress, self.b1),
+            b2: (target.b2 - self.b2).mul_add(progress, self.b2),
+            a1: (target.a1 - self.a1).mul_add(progress, self.a1),
+            a2: (target.a2 - self.a2).mul_add(progress, self.a2),
+        }
+    }
+
     #[inline]
-    pub fn process(&self, state: &mut BiquadState, input: f32) -> f32 {
+    pub fn process(&self, state: &mut BiquadState, input: f64) -> f64 {
         let output = self.b0.mul_add(input, state.z1);
         state.z1 = self.b1.mul_add(input, state.z2) - self.a1 * output;
         state.z2 = self.b2 * input - self.a2 * output;
@@ -200,15 +214,15 @@ mod tests {
     fn measured_db(coefficients: Biquad, freq: f32) -> f32 {
         let frames = (RATE / freq * 32.0) as usize;
         let mut state = BiquadState::default();
-        let mut peak: f32 = 0.0;
+        let mut peak: f64 = 0.0;
         for index in 0..frames {
             let phase = std::f32::consts::TAU * freq * index as f32 / RATE;
-            let output = coefficients.process(&mut state, phase.sin());
+            let output = coefficients.process(&mut state, f64::from(phase.sin()));
             if index > frames / 2 {
                 peak = peak.max(output.abs());
             }
         }
-        20.0 * peak.log10()
+        (20.0 * peak.log10()) as f32
     }
 
     #[test]
@@ -248,6 +262,23 @@ mod tests {
             let band = Biquad::peaking(RATE, freq, 6.0, 1.0);
             assert!(band.is_identity(), "{freq} should be a flat section");
             assert_eq!(band.magnitude_db(freq, RATE), 0.0);
+        }
+    }
+
+    #[test]
+    fn narrow_bass_boosts_retain_the_requested_gain() {
+        for rate in [44_100.0, 48_000.0, 96_000.0] {
+            let section = Biquad::peaking(rate, 20.0, 18.0, 12.0);
+            let mut state = BiquadState::default();
+            let frames = (rate / 20.0 * 160.0) as usize;
+            let mut peak = 0.0f64;
+            for index in 0..frames {
+                let input = 0.01 * (std::f64::consts::TAU * 20.0 * index as f64 / f64::from(rate)).sin();
+                let output = section.process(&mut state, input);
+                if index > frames * 3 / 4 { peak = peak.max(output.abs()); }
+            }
+            let gain = 20.0 * (peak / 0.01).log10();
+            assert!((gain - 18.0).abs() < 0.05, "{rate} Hz: bass gain {gain}");
         }
     }
 

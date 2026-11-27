@@ -2,7 +2,7 @@
   "schemaVersion": 1,
   "id": "oureq.bar",
   "name": "OurEQ",
-  "version": "1.5.0",
+  "version": "1.5.1",
   "author": "Ouros",
   "license": "MIT",
   "description": "Drop the OurEQ equalizer down from the bar.",

@@ -456,23 +456,21 @@ impl EqSettings {
         bands + self.trim_db
     }
 
+    fn sections(&self, sample_rate: f32) -> [Biquad; BAND_COUNT] {
+        std::array::from_fn(|index| {
+            if self.solo.is_none_or(|solo| solo == index) {
+                self.bands[index].section(sample_rate)
+            } else {
+                Biquad::IDENTITY
+            }
+        })
+    }
+
     /// The largest lift the shape applies anywhere, in decibels. Auto gain uses
     /// it to know how far down the output has to sit. Measured at the output's
     /// own rate, not a fixed one.
     pub fn peak_boost_db_at(&self, sample_rate: f32) -> f32 {
-        let span = (FREQ_MAX / FREQ_MIN).ln();
-        let mut peak: f32 = 0.0;
-        for index in 0..512 {
-            let position = index as f32 / 511.0;
-            let freq = FREQ_MIN * (position * span).exp();
-            let gain: f32 = self
-                .bands
-                .iter()
-                .map(|band| band.magnitude_db(freq, sample_rate))
-                .sum();
-            peak = peak.max(gain);
-        }
-        peak.max(0.0)
+        section_peak_db(&self.sections(sample_rate), sample_rate)
     }
 
     #[allow(dead_code)]
@@ -526,42 +524,15 @@ impl EqSettings {
     }
 }
 
-#[derive(Clone, Debug)]
-struct Cascade {
-    sections: [Biquad; BAND_COUNT],
-    states: [BiquadState; BAND_COUNT],
-    active: [bool; BAND_COUNT],
-}
-
-impl Cascade {
-    fn new(bands: &[Band; BAND_COUNT], sample_rate: f32, solo: Option<usize>) -> Self {
-        let active = std::array::from_fn(|index| match solo {
-            Some(soloed) => index == soloed,
-            None => true,
-        });
-        Self {
-            sections: std::array::from_fn(|index| {
-                if active[index] {
-                    bands[index].section(sample_rate)
-                } else {
-                    Biquad::IDENTITY
-                }
-            }),
-            states: [BiquadState::default(); BAND_COUNT],
-            active,
-        }
+fn section_peak_db(sections: &[Biquad; BAND_COUNT], sample_rate: f32) -> f32 {
+    let span = (FREQ_MAX / FREQ_MIN).ln();
+    let mut peak = 0.0f32;
+    for index in 0..512 {
+        let freq = FREQ_MIN * (index as f32 / 511.0 * span).exp();
+        let gain = sections.iter().map(|section| section.magnitude_db(freq, sample_rate)).sum();
+        peak = peak.max(gain);
     }
-
-    #[inline]
-    fn process(&mut self, input: f32) -> f32 {
-        let mut value = input;
-        for index in 0..BAND_COUNT {
-            if self.active[index] {
-                value = self.sections[index].process(&mut self.states[index], value);
-            }
-        }
-        value
-    }
+    peak
 }
 
 /// What the processor saw while rendering the last block.
@@ -575,76 +546,83 @@ pub struct EqProcessor {
     settings: EqSettings,
     sample_rate: f32,
     channels: usize,
-    current: Vec<Cascade>,
-    retired: Option<Vec<Cascade>>,
+    sections: [Biquad; BAND_COUNT],
+    ramp_start: [Biquad; BAND_COUNT],
+    targets: [Biquad; BAND_COUNT],
+    active: [bool; BAND_COUNT],
+    states: Vec<[BiquadState; BAND_COUNT]>,
     fade_remaining: u32,
     fade_total: u32,
+    gain_remaining: u32,
+    gain_step: f64,
+    output_gain: f64,
+    gain_target: f64,
     wet: f32,
     wet_target: f32,
     peak: f32,
     limiter_gain: f32,
     reduction_db: f32,
     release: f32,
-    /// The trim plus auto gain, computed when the settings change. Deriving it
-    /// per block would run the whole curve's peak search a hundred times a
-    /// second on the audio thread for a number that only changes with the
-    /// curve.
-    output_gain: f32,
 }
 
 impl EqProcessor {
+    fn gain(settings: &EqSettings, sections: &[Biquad; BAND_COUNT], rate: f32) -> f64 {
+        let cut = if settings.auto_gain { section_peak_db(sections, rate) } else { 0.0 };
+        10f64.powf(f64::from(settings.trim_db - cut) / 20.0)
+    }
+
     pub fn new(settings: EqSettings, channels: usize, sample_rate: f32) -> Self {
         let settings = settings.sanitized();
         let channels = channels.max(1);
+        let sections = settings.sections(sample_rate);
+        let output_gain = Self::gain(&settings, &sections, sample_rate);
         let wet_target = if settings.bypass { 0.0 } else { 1.0 };
-        let release = 1.0 - (-1.0f32 / (0.160 * sample_rate)).exp();
-        let output_gain = settings.trim_gain_at(sample_rate);
         Self {
-            current: (0..channels)
-                .map(|_| Cascade::new(&settings.bands, sample_rate, settings.solo))
-                .collect(),
-            settings,
-            sample_rate,
-            channels,
-            retired: None,
+            settings, sample_rate, channels,
+            sections, ramp_start: sections, targets: sections,
+            active: std::array::from_fn(|index| !sections[index].is_identity()),
+            states: vec![[BiquadState::default(); BAND_COUNT]; channels],
             fade_remaining: 0,
-            fade_total: FADE_SAMPLES,
-            wet: wet_target,
-            wet_target,
-            peak: 0.0,
-            limiter_gain: 1.0,
-            reduction_db: 0.0,
-            release,
-            output_gain,
+            fade_total: (sample_rate / 48_000.0 * FADE_SAMPLES as f32).round().max(1.0) as u32,
+            gain_remaining: 0, gain_step: 0.0, output_gain, gain_target: output_gain,
+            wet: wet_target, wet_target, peak: 0.0, limiter_gain: 1.0, reduction_db: 0.0,
+            release: 1.0 - (-1.0f32 / (0.160 * sample_rate)).exp(),
         }
     }
 
-    pub fn settings(&self) -> &EqSettings {
-        &self.settings
-    }
+    pub fn settings(&self) -> &EqSettings { &self.settings }
 
     pub fn set_settings(&mut self, settings: EqSettings) {
         let settings = settings.sanitized();
-        if settings == self.settings {
-            return;
-        }
-        let shape_changed = settings.bands != self.settings.bands
-            || settings.solo != self.settings.solo;
-        let gain_changed = settings.output_gain_db() != self.settings.output_gain_db();
-        self.wet_target = if settings.bypass { 0.0 } else { 1.0 };
-        self.settings = settings;
-        self.output_gain = self.settings.trim_gain_at(self.sample_rate);
+        if settings == self.settings { return; }
+        let shape_changed = settings.bands != self.settings.bands || settings.solo != self.settings.solo;
+        let gain_changed = settings.trim_db != self.settings.trim_db
+            || settings.auto_gain != self.settings.auto_gain
+            || (shape_changed && settings.auto_gain);
         if shape_changed {
-            let fresh: Vec<Cascade> = (0..self.channels)
-                .map(|_| Cascade::new(&settings.bands, self.sample_rate, settings.solo))
-                .collect();
-            self.retired = Some(std::mem::replace(&mut self.current, fresh));
-            self.fade_remaining = self.fade_total;
-        } else if gain_changed {
-            // Trim and auto gain are a level change, so they sweep too.
-            self.retired = Some(self.current.clone());
+            self.targets = settings.sections(self.sample_rate);
+            for index in 0..BAND_COUNT {
+                let from = self.sections[index];
+                let to = self.targets[index];
+                // A unity section must retain the other endpoint's poles.
+                // Interpolating poles from zero concentrates the audible
+                // change at the end of the ramp instead of sweeping gain.
+                self.ramp_start[index] = if from.is_identity() { to.unity_with_poles() } else { from };
+                if to.is_identity() { self.targets[index] = from.unity_with_poles(); }
+            }
+            self.active = std::array::from_fn(|index| {
+                !self.sections[index].is_identity() || !self.targets[index].is_identity()
+            });
             self.fade_remaining = self.fade_total;
         }
+        if gain_changed {
+            self.gain_target = Self::gain(&settings, &self.targets, self.sample_rate);
+            self.gain_step = (self.gain_target - self.output_gain) / f64::from(self.fade_total);
+            self.gain_remaining = self.fade_total;
+        }
+        self.wet_target = if settings.bypass { 0.0 } else { 1.0 };
+        if !settings.limiter { self.limiter_gain = 1.0; }
+        self.settings = settings;
     }
 
     pub fn take_report(&mut self) -> Report {
@@ -655,79 +633,63 @@ impl EqProcessor {
     }
 
     pub fn process_interleaved(&mut self, samples: &mut [f32]) {
-        if samples.is_empty() {
-            return;
-        }
-        let channels = self.channels;
-        let trim = self.output_gain;
-        let limiter = self.settings.limiter;
         let threshold = 10f32.powf(LIMIT_THRESHOLD_DB / 20.0);
-        let step = 1.0 / self.fade_total.max(1) as f32;
-        let Self {
-            current,
-            retired,
-            fade_remaining,
-            fade_total,
-            wet,
-            wet_target,
-            peak,
-            limiter_gain,
-            reduction_db,
-            release,
-            ..
-        } = self;
-
-        for frame in samples.chunks_exact_mut(channels) {
-            if *wet < *wet_target {
-                *wet = (*wet + step).min(*wet_target);
-            } else if *wet > *wet_target {
-                *wet = (*wet - step).max(*wet_target);
-            }
-            let progress = if *fade_remaining > 0 {
-                1.0 - *fade_remaining as f32 / (*fade_total).max(1) as f32
-            } else {
-                1.0
-            };
-            for (channel, sample) in frame.iter_mut().enumerate() {
-                let dry = *sample;
-                let rendered = current[channel].process(dry) * trim;
-                let shaped = match retired.as_mut() {
-                    Some(previous) => {
-                        let before = previous[channel].process(dry) * trim;
-                        before + (rendered - before) * progress
+        let wet_step = 1.0 / self.fade_total as f32;
+        let mut lowest_gain = if self.settings.limiter { self.limiter_gain } else { 1.0 };
+        for frame in samples.chunks_exact_mut(self.channels) {
+            if self.fade_remaining > 0 {
+                self.fade_remaining -= 1;
+                if self.fade_remaining == 0 {
+                    self.sections = self.targets;
+                    self.active = std::array::from_fn(|index| !self.targets[index].is_identity());
+                    for states in &mut self.states {
+                        for (index, state) in states.iter_mut().enumerate() {
+                            if !self.active[index] { state.reset(); }
+                        }
                     }
-                    None => rendered,
-                };
-                let mut level = dry + (shaped - dry) * *wet;
-                if limiter {
-                    let magnitude = level.abs();
-                    let target = if magnitude > threshold {
-                        threshold / magnitude
-                    } else {
-                        1.0
-                    };
-                    // Instant attack, slow release: a peak is caught on the
-                    // sample that arrives rather than after it has passed.
-                    if target < *limiter_gain {
-                        *limiter_gain = target;
-                    } else {
-                        *limiter_gain += (target - *limiter_gain) * *release;
+                } else {
+                    let progress = 1.0 - f64::from(self.fade_remaining) / f64::from(self.fade_total);
+                    for index in 0..BAND_COUNT {
+                        self.sections[index] = self.ramp_start[index].interpolate(self.targets[index], progress);
                     }
-                    let gain = *limiter_gain;
-                    let reduction = -20.0 * gain.max(1e-6).log10();
-                    *reduction_db = reduction_db.max(reduction);
-                    level *= gain;
                 }
-                level = level.clamp(-SAMPLE_CEILING, SAMPLE_CEILING);
-                *peak = peak.max(level.abs());
-                *sample = level;
             }
-            if *fade_remaining > 0 {
-                *fade_remaining -= 1;
+            if self.gain_remaining > 0 {
+                self.gain_remaining -= 1;
+                self.output_gain = if self.gain_remaining == 0 {
+                    self.gain_target
+                } else {
+                    self.output_gain + self.gain_step
+                };
+            }
+            if self.wet < self.wet_target { self.wet = (self.wet + wet_step).min(self.wet_target); }
+            else if self.wet > self.wet_target { self.wet = (self.wet - wet_step).max(self.wet_target); }
+            let mut frame_peak = 0.0f32;
+            for (sample, states) in frame.iter_mut().zip(&mut self.states) {
+                let dry = f64::from(*sample);
+                let mut rendered = dry;
+                for index in 0..BAND_COUNT {
+                    if self.active[index] {
+                        rendered = self.sections[index].process(&mut states[index], rendered);
+                    }
+                }
+                *sample = (dry + (rendered * self.output_gain - dry) * f64::from(self.wet)) as f32;
+                frame_peak = frame_peak.max(sample.abs());
+            }
+            if self.settings.limiter {
+                let target = if frame_peak > threshold { threshold / frame_peak } else { 1.0 };
+                if target < self.limiter_gain { self.limiter_gain = target; }
+                else { self.limiter_gain += (target - self.limiter_gain) * self.release; }
+                lowest_gain = lowest_gain.min(self.limiter_gain);
+            }
+            let gain = if self.settings.limiter { self.limiter_gain } else { 1.0 };
+            for sample in frame {
+                *sample = (*sample * gain).clamp(-SAMPLE_CEILING, SAMPLE_CEILING);
+                self.peak = self.peak.max(sample.abs());
             }
         }
-        if self.fade_remaining == 0 {
-            self.retired = None;
+        if self.settings.limiter {
+            self.reduction_db = self.reduction_db.max(-20.0 * lowest_gain.max(1e-6).log10());
         }
     }
 }
@@ -1017,7 +979,7 @@ mod tests {
         for sample in &mut expected {
             let dry = *sample;
             for (section, state) in sections.iter().zip(&mut states) {
-                *sample = section.process(state, *sample);
+                *sample = section.process(state, f64::from(*sample)) as f32;
             }
             *sample = dry + (*sample * 10f32.powf(-2.5 / 20.0) - dry);
         }
@@ -1188,6 +1150,74 @@ mod tests {
                 assert!(curve.iter().all(|point| point[1].is_finite()));
             }
         }
+    }
+
+    #[test]
+    fn stereo_limiting_preserves_the_image_and_channel_order() {
+        let mut settings = measured(EqSettings::flat());
+        settings.trim_db = 12.0;
+        settings.limiter = true;
+        let mut first = EqProcessor::new(settings, 2, RATE);
+        let mut second = EqProcessor::new(settings, 2, RATE);
+        let mut left_quiet = [0.1, 0.9].repeat(64);
+        let mut right_quiet = [0.9, 0.1].repeat(64);
+        first.process_interleaved(&mut left_quiet);
+        second.process_interleaved(&mut right_quiet);
+        for (a, b) in left_quiet.chunks_exact(2).zip(right_quiet.chunks_exact(2)) {
+            assert!((a[0] / a[1] - 1.0 / 9.0).abs() < 1e-6);
+            assert!((a[0] - b[1]).abs() < 1e-6 && (a[1] - b[0]).abs() < 1e-6);
+            assert!(a.iter().all(|sample| sample.abs() <= 1.0 + 1e-6));
+        }
+    }
+
+    #[test]
+    fn trim_changes_ramp_without_a_first_sample_jump() {
+        let mut settings = measured(EqSettings::flat());
+        let mut processor = EqProcessor::new(settings, 1, RATE);
+        settings.trim_db = 6.0;
+        processor.set_settings(settings);
+        let mut samples = vec![0.25; 600];
+        processor.process_interleaved(&mut samples);
+        assert!((samples[0] - 0.25).abs() < 0.002);
+        assert!(samples.windows(2).all(|pair| pair[1] >= pair[0]));
+        assert!((samples[599] - 0.25 * 10f32.powf(6.0 / 20.0)).abs() < 1e-6);
+    }
+
+    #[test]
+    fn rapid_bass_boost_edits_do_not_mute_the_requested_band() {
+        let mut settings = measured(EqSettings::flat());
+        settings.bands[0] = Band::new(BandKind::Peaking, 63.0, 6.0, 1.0);
+        let mut processor = EqProcessor::new(settings, 1, RATE);
+        let signal = |index: usize| {
+            (0.05 * (std::f64::consts::TAU * 63.0 * index as f64 / f64::from(RATE)).sin()) as f32
+        };
+        let mut warm: Vec<_> = (0..8_192).map(signal).collect();
+        processor.process_interleaved(&mut warm);
+        let mut input_power = 0.0f64;
+        let mut output_power = 0.0f64;
+        for edit in 0..200 {
+            settings.bands[0].gain_db = 6.0 + 6.0 * (edit % 20) as f32 / 19.0;
+            processor.set_settings(settings);
+            let mut block = [0.0; 128];
+            for (index, sample) in block.iter_mut().enumerate() {
+                *sample = signal(8_192 + edit * 128 + index);
+                input_power += f64::from(*sample).powi(2);
+            }
+            processor.process_interleaved(&mut block);
+            output_power += block.iter().map(|sample| f64::from(*sample).powi(2)).sum::<f64>();
+        }
+        let gain = (output_power / input_power).sqrt();
+        assert!(gain > 1.6 && gain < 5.0, "bass boost rendered {gain}x");
+    }
+
+    #[test]
+    fn solo_headroom_does_not_attenuate_for_an_inaudible_band() {
+        let mut settings = EqSettings::flat();
+        settings.auto_gain = true;
+        settings.bands[3] = Band::new(BandKind::Peaking, 1_000.0, 18.0, 1.0);
+        settings.solo = Some(0);
+        let peak = rendered_peak_at(settings, 1_000.0, 0.25);
+        assert!((peak - 0.25).abs() < 1e-4, "unrelated boost reduced solo to {peak}");
     }
 
     #[test]

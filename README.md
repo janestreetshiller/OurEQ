@@ -145,6 +145,12 @@ flat, bypassed shape is sample-identical by capture.
 Mixer and device polling runs outside the UI thread. A late read cannot undo a
 newer fader or mute change.
 
+Filter coefficients and trim move smoothly over 10 ms while retaining filter
+history, including during rapid edits. Processing uses double-precision
+coefficients and state; stereo limiting applies one gain to the complete frame.
+Boosts remain boosts when headroom compensation is off. Solo headroom follows
+only the audible band, not unrelated boosts elsewhere in the saved curve.
+
 Dragging a node snaps to octave and third-octave centres, to 0 dB and to
 half-decibel steps. `Alt` turns snapping off and resolves to a tenth of a
 decibel. Dragging a node's small side handles changes its Q; the wheel over a
