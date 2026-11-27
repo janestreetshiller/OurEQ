@@ -29,21 +29,31 @@ readable curve, the band strip, the mixer and one row of secondary controls.
 
 ## The mixer
 
-The panel has one volume. `VOL` is the output's level — the same number the
-system's volume keys, the shell's indicator and the bar mark's wheel move. Not a
-copy, not a second stage: the same sink.
+The panel has one volume. `VOL` is the physical output's own level — the same
+number the device's volume shows, and the number the owner hears. Not a copy,
+not a second stage.
 
-- While the equalizer runs, the physical device is held at unity and the
-  equalizer's own sink carries the level. One attenuation, in float.
-- Starting adopts the level the device was playing at; quitting writes the
-  mixer's level back onto the device. Launching, working and quitting never
-  jump the loudness, and no `pactl` guess is left behind.
-- `M` or the `MUTE` button mutes the mixer. Quitting while muted unmutes the
-  device, so no one is left with a silent machine and no mixer to unmute it.
-- The fader, the trim fader and the bar wheel all take the pointer on press, so
-  a drag never starts on release. The wheel moves the volume in 5% steps and the
-  output gain in 0.5 dB steps; `Alt` makes either fine. Double-clicking `0 dB`
-  returns the output gain to unity.
+- The equalizer sink is a pass-through at unity. The physical device keeps the
+  level it already had, and the panel's fader moves that level directly.
+  Stopping, crashing, unplugging or a failed start cannot leave the device
+  louder than the owner put it, because the application never raises it on its
+  own.
+- A device whose level cannot be read is not taken over at all.
+- Every fader move walks to its target in 2% steps, never in one jump.
+- The system volume keys move the equalizer sink; those changes are moved onto
+  the device once and the pass-through returns to unity. The keys can take the
+  level down from where the fader left it and can mute, but they cannot invent a
+  level above the device's own.
+- The bar wheel sends a *relative* step which the application measures against
+  the live device level, so a stale state file cannot turn one notch into a
+  jump.
+- The faders are grabbed, not jumped: pressing the track away from the cap
+  changes nothing, and only moving the pointer does. The wheel moves the volume
+  in 5% steps and the output gain in 0.5 dB steps; `Alt` makes either fine.
+  Double-clicking the gain row returns the output gain to unity.
+- `M` or the `MUTE` button mutes the device. The mute travels through the
+  equalizer sink so the panel and the system agree, and quitting leaves the
+  device muted rather than unmuting into sound.
 
 The `0 dB` row under the mixer is the equalizer's output gain (trim), not a
 second volume: it is the preamp a boosted shape needs, and `AUTO` shows the cut
@@ -86,6 +96,12 @@ that lost power, and a launch recovers before it installs its own sink.
 ## Measurement
 
 The analyzer is a measurement, not a decoration:
+
+The pipeline follows the output, not a fixed format: the equalizer sink is
+created at the device's own sample rate and channel count (read from its sink
+specification), `parec` and `pacat` are told the same, and the DSP is
+constructed at that rate. A 44.1 kHz interface stays at 44.1 kHz end to end; a
+flat, bypassed shape is sample-identical by capture.
 
 - **31 one-third-octave bands**, the ISO 266 / IEC 61260 preferred centres from
   20 Hz to 20 kHz, with band edges at the geometric means between them. A 1 kHz
@@ -159,7 +175,7 @@ sink and loads that output's profile.
     oureq --toggle [--at x,y,w,h,screen]
                               fold or unfold a running panel; with an anchor and
                               nothing running, start with it open under the bar
-    oureq --volume 65         set the mixer (the device volume) to 65%
+    oureq --volume 65         set the output's level to 65%
     oureq --volume-step -5    step it, measured against the live level
     oureq --hide              fold the panel, keep the audio running
     oureq --bypass            flip bypass without opening the panel

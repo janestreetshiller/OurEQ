@@ -17,16 +17,24 @@ labelled apart and live apart.
 The output must never be louder because of something the application did, and
 must never jump. The rules, in order:
 
-1. A device whose level cannot be read is not taken over at all.
-2. The mixer is set to the device's level *before* the device is opened to
-   unity; a failure at either step puts the device back as it was.
+1. The physical device keeps its own level. The equalizer sink is a pass-through
+   at unity; the panel's fader moves the device directly. The application never
+   raises the device on its own, so stop, crash, unplug and a failed start are
+   all level-neutral.
+2. A device whose level cannot be read is not taken over at all.
 3. Every change walks to its target in 2% steps. No single command moves the
    output by more than that.
-4. Relative steps are measured against the live mixer, never a cached state.
-5. A fader is grabbed, not jumped: a press away from the cap changes nothing
+4. Relative steps are measured against the live level, never a cached state.
+5. The system keys move the pass-through; that change is moved onto the device
+   once and the pass-through returns to unity, so the keys can only take the
+   level down from where the fader left it.
+6. A fader is grabbed, not jumped: a press away from the cap changes nothing
    until the pointer moves.
-6. Quitting carries the mute state; it never unmutes into sound.
-7. The limiter and auto gain can only cut; the curve cannot clip itself.
+7. The mute follows the device; quitting never unmutes into sound.
+8. The limiter and auto gain can only cut; the curve cannot clip itself.
+9. There is one path and it follows the device: the sink, capture, playback,
+   DSP and analyzer all use the output's own rate and channel count, so nothing
+   is resampled by a constant the code picked.
 
 ## Squared chrome
 

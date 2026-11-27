@@ -224,18 +224,26 @@ fn a_killed_process_still_restores_the_output() {
 }
 
 #[test]
-fn the_mixer_is_the_device_volume() {
+fn the_device_keeps_its_own_level() {
     let mut lab = Lab::new("mixer");
     lab.start();
     lab.wait_for("the equalizer sink", Lab::engaged);
-    // The device is held at unity while the equalizer owns the output, and the
-    // mixer adopts the level the device was playing at, so nothing jumps.
-    lab.wait_for("the device held at unity", |lab| {
-        lab.field(&format!("vol.{DEVICE}")) == "100"
-    });
-    lab.wait_for("the mixer adopting the device level", |lab| {
-        lab.field("vol.ouros_eq") == "31"
-    });
+    // The hand-over does not touch the device level at all; the equalizer sink
+    // is the pass-through at unity.
+    lab.wait_for("the mixer at unity", |lab| lab.field("vol.ouros_eq") == "100");
+    assert_eq!(lab.field(&format!("vol.{DEVICE}")), "31");
+    assert!(
+        !lab.log().contains(&format!("set-sink-volume {DEVICE}")),
+        "the device level was written: {:?}",
+        lab.log()
+    );
+    // The fake device reports 44.1 kHz; the equalizer sink follows it rather
+    // than forcing a conversion.
+    assert!(
+        lab.log().contains("rate=44100"),
+        "the equalizer sink did not take the device rate: {:?}",
+        lab.log()
+    );
 
     lab.wait_until_listening();
     let output = lab.run(&["--volume", "65"]);
@@ -244,33 +252,16 @@ fn the_mixer_is_the_device_volume() {
         "volume failed: {:?}",
         String::from_utf8_lossy(&output.stderr)
     );
-    lab.wait_for("the mixer at 65%", |lab| lab.field("vol.ouros_eq") == "65");
+    // The fader controls the physical device, which is the whole point: its
+    // level is the one the owner hears.
+    lab.wait_for("the device at 65%", |lab| {
+        lab.field(&format!("vol.{DEVICE}")) == "65"
+    });
 
     lab.quit();
     lab.wait_for("the output to be restored", Lab::released);
-    // The one number the owner set follows the output, so quitting at 65%
-    // leaves the device at 65% rather than at full scale.
     assert_eq!(lab.field(&format!("vol.{DEVICE}")), "65");
     assert_eq!(lab.field(&format!("mute.{DEVICE}")), "no");
-    // The device is only opened to unity after the mixer already carries the
-    // level: no instant of the hand-over is louder than the owner's level.
-    let log = lab.log();
-    let mixer = log
-        .find("set-sink-volume ouros_eq 31%")
-        .unwrap_or_else(|| panic!("the mixer was never set: {log:?}"));
-    let unity = log
-        .find(&format!("set-sink-volume {DEVICE} 100%"))
-        .unwrap_or_else(|| panic!("the device was never opened: {log:?}"));
-    assert!(
-        mixer < unity,
-        "the device was opened before the mixer was set: {log:?}"
-    );
-    assert!(
-        lab.log()
-            .contains(&format!("set-sink-volume ouros_eq 65%")),
-        "the mixer was never set: {:?}",
-        lab.log()
-    );
 }
 
 #[test]
@@ -304,12 +295,38 @@ fn a_volume_step_never_uses_a_stale_level() {
     lab.start();
     lab.wait_for("the equalizer sink", Lab::engaged);
     lab.wait_until_listening();
-    // 31% adopted, then one notch down is 26%, not a jump computed from a
-    // state file that still says 100%.
+    // One notch down from the device's own 31% is 26%, not a jump computed
+    // from a state file that still says something else.
     let output = lab.run(&["--volume-step", "-5"]);
     assert!(output.status.success());
-    lab.wait_for("the stepped level", |lab| lab.field("vol.ouros_eq") == "26");
-    assert_eq!(lab.field(&format!("vol.{DEVICE}")), "100");
+    lab.wait_for("the stepped level", |lab| {
+        lab.field(&format!("vol.{DEVICE}")) == "26"
+    });
+    assert_eq!(lab.field("vol.ouros_eq"), "100");
+}
+
+#[test]
+fn a_muted_device_stays_silent_through_the_hand_over() {
+    let mut lab = Lab::new("muted-device");
+    // The owner left the device muted at 31%.
+    lab.write_state(&format!(
+        "default={DEVICE}\nsinks={DEVICE}\nmodule=0\nvol.{DEVICE}=31\nmute.{DEVICE}=yes\n"
+    ));
+    lab.start();
+    lab.wait_for("the equalizer sink", Lab::engaged);
+    // The mixer takes the mute and the device is unmuted underneath it: the
+    // output is still silent, and nothing was made louder.
+    lab.wait_for("the muted mixer", |lab| lab.field("mute.ouros_eq") == "yes");
+    assert_eq!(lab.field(&format!("mute.{DEVICE}")), "no");
+    assert_eq!(lab.field(&format!("vol.{DEVICE}")), "31");
+    assert!(
+        !lab.log().contains(&format!("set-sink-volume {DEVICE}")),
+        "the device level was written: {:?}",
+        lab.log()
+    );
+    lab.quit();
+    lab.wait_for("the output to be restored", Lab::released);
+    assert_eq!(lab.field(&format!("mute.{DEVICE}")), "yes");
 }
 
 #[test]

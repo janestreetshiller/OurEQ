@@ -311,8 +311,9 @@ impl EqSettings {
     }
 
     /// The largest lift the shape applies anywhere, in decibels. Auto gain uses
-    /// it to know how far down the output has to sit.
-    pub fn peak_boost_db(&self) -> f32 {
+    /// it to know how far down the output has to sit. Measured at the output's
+    /// own rate, not a fixed one.
+    pub fn peak_boost_db_at(&self, sample_rate: f32) -> f32 {
         let span = (FREQ_MAX / FREQ_MIN).ln();
         let mut peak: f32 = 0.0;
         for index in 0..512 {
@@ -321,24 +322,39 @@ impl EqSettings {
             let gain: f32 = self
                 .bands
                 .iter()
-                .map(|band| band.magnitude_db(freq, 48_000.0))
+                .map(|band| band.magnitude_db(freq, sample_rate))
                 .sum();
             peak = peak.max(gain);
         }
         peak.max(0.0)
     }
 
+    #[allow(dead_code)]
+    pub fn peak_boost_db(&self) -> f32 {
+        self.peak_boost_db_at(48_000.0)
+    }
+
     /// The gain the processor applies on top of the owner's trim.
-    pub fn auto_trim_db(&self) -> f32 {
+    pub fn auto_trim_db_at(&self, sample_rate: f32) -> f32 {
         if self.auto_gain {
-            -self.peak_boost_db()
+            -self.peak_boost_db_at(sample_rate)
         } else {
             0.0
         }
     }
 
+    #[allow(dead_code)]
+    pub fn auto_trim_db(&self) -> f32 {
+        self.auto_trim_db_at(48_000.0)
+    }
+
+    pub fn output_gain_db_at(&self, sample_rate: f32) -> f32 {
+        self.trim_db + self.auto_trim_db_at(sample_rate)
+    }
+
+    #[allow(dead_code)]
     pub fn output_gain_db(&self) -> f32 {
-        self.trim_db + self.auto_trim_db()
+        self.output_gain_db_at(48_000.0)
     }
 
     #[allow(dead_code)]
@@ -354,8 +370,13 @@ impl EqSettings {
             .collect()
     }
 
+    pub fn trim_gain_at(&self, sample_rate: f32) -> f32 {
+        10f32.powf(self.output_gain_db_at(sample_rate) / 20.0)
+    }
+
+    #[allow(dead_code)]
     pub fn trim_gain(&self) -> f32 {
-        10f32.powf(self.output_gain_db() / 20.0)
+        self.trim_gain_at(48_000.0)
     }
 }
 
@@ -431,7 +452,7 @@ impl EqProcessor {
         let channels = channels.max(1);
         let wet_target = if settings.bypass { 0.0 } else { 1.0 };
         let release = 1.0 - (-1.0f32 / (0.160 * sample_rate)).exp();
-        let output_gain = settings.trim_gain();
+        let output_gain = settings.trim_gain_at(sample_rate);
         Self {
             current: (0..channels)
                 .map(|_| Cascade::new(&settings.bands, sample_rate, settings.solo))
@@ -466,7 +487,7 @@ impl EqProcessor {
         let gain_changed = settings.output_gain_db() != self.settings.output_gain_db();
         self.wet_target = if settings.bypass { 0.0 } else { 1.0 };
         self.settings = settings;
-        self.output_gain = self.settings.trim_gain();
+        self.output_gain = self.settings.trim_gain_at(self.sample_rate);
         if shape_changed {
             let fresh: Vec<Cascade> = (0..self.channels)
                 .map(|_| Cascade::new(&settings.bands, self.sample_rate, settings.solo))

@@ -78,7 +78,13 @@ case "${1:-}" in
         ;;
       sinks)
         for sink in $sinks; do
-          printf 'Sink #1\n\tName: %s\n\tDescription: Fake %s\n' "$sink" "$sink"
+          if [ "$sink" = "ouros_eq" ]; then
+            spec="float32le 2ch 48000Hz"
+          else
+            spec="s32le 2ch 44100Hz"
+          fi
+          printf 'Sink #1\n\tName: %s\n\tDescription: Fake %s\n\tSample Specification: %s\n' \
+            "$sink" "$sink" "$spec"
         done
         ;;
     esac

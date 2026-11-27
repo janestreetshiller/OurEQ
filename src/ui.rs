@@ -444,6 +444,20 @@ impl OurEq {
             .unwrap_or_else(|| "No output".to_string());
         let devices = audio::output_devices();
         let settings = settings.sanitized();
+        // The fader reads the physical device, not the pass-through sink.
+        let volume = engine
+            .as_ref()
+            .and_then(|engine| engine.volume())
+            .or_else(audio::output_volume)
+            .unwrap_or(1.0);
+        let muted = engine
+            .as_ref()
+            .and_then(|engine| engine.muted())
+            .unwrap_or_else(audio::output_muted);
+        let rate = engine
+            .as_ref()
+            .map(|engine| engine.rate() as f32)
+            .unwrap_or(audio::DEFAULT_RATE as f32);
         Self {
             engine,
             settings,
@@ -473,9 +487,9 @@ impl OurEq {
             show_help: false,
             menu_fresh: false,
             menu_rows_drawn: Vec::new(),
-            volume: audio::output_volume().unwrap_or(1.0),
-            muted: audio::output_muted(),
-            auto_cut: -settings.peak_boost_db(),
+            volume,
+            muted,
+            auto_cut: -settings.peak_boost_db_at(rate),
             volume_written: 0.0,
             volume_dirty: false,
             volume_polled: 0.0,
@@ -495,8 +509,10 @@ impl OurEq {
         self.drag = None;
         self.devices = audio::output_devices();
         self.show_help = false;
-        self.volume = audio::output_volume().unwrap_or(self.volume);
-        self.muted = audio::output_muted();
+        if let Some(engine) = &self.engine {
+            self.volume = engine.volume().unwrap_or(self.volume);
+            self.muted = engine.muted().unwrap_or(self.muted);
+        }
         self.spotify_polled = 0.0;
     }
 
@@ -508,7 +524,7 @@ impl OurEq {
         self.volume = level;
         let now = self.now();
         if now - self.volume_written >= 0.05 {
-            audio::set_output_volume(level);
+            self.write_volume(level);
             self.volume_written = now;
             self.volume_dirty = false;
         } else {
@@ -516,13 +532,32 @@ impl OurEq {
         }
         if self.muted {
             self.muted = false;
-            audio::set_output_mute(false);
+            self.write_mute(false);
+        }
+    }
+
+    /// The panel's fader is the physical output's own level. The equalizer sink
+    /// is a pass-through at unity, so stopping or crashing cannot leave the
+    /// device louder than the owner put it.
+    fn write_volume(&mut self, level: f32) {
+        if let Some(engine) = &self.engine {
+            engine.set_volume(level);
+        } else {
+            audio::set_output_volume(level);
+        }
+    }
+
+    fn write_mute(&mut self, muted: bool) {
+        if let Some(engine) = &self.engine {
+            engine.set_muted(muted);
+        } else {
+            audio::set_output_mute(muted);
         }
     }
 
     fn flush_volume(&mut self) {
         if self.volume_dirty {
-            audio::set_output_volume(self.volume);
+            self.write_volume(self.volume);
             self.volume_written = self.now();
             self.volume_dirty = false;
         }
@@ -538,7 +573,12 @@ impl OurEq {
     /// Move the mixer by a relative step. The live level is the reference, not
     /// a cached number: a stale cache must never turn one notch into a jump.
     pub fn step_output_level(&mut self, percent: f32) {
-        let live = audio::output_volume().unwrap_or(self.volume);
+        let live = self
+            .engine
+            .as_ref()
+            .and_then(|engine| engine.volume())
+            .or_else(audio::output_volume)
+            .unwrap_or(self.volume);
         let next = (live + percent / 100.0).clamp(0.0, 1.0);
         self.set_volume(next);
         self.flush_volume();
@@ -554,16 +594,50 @@ impl OurEq {
         let now = self.now();
         if now - self.volume_polled > 0.5 {
             self.volume_polled = now;
+            self.mirror_mixer();
+        }
+    }
+
+    /// The system's volume keys and indicator move the default sink. That sink
+    /// is the equalizer's pass-through at unity, so a key change is moved onto
+    /// the physical device once and the pass-through returns to unity. The keys
+    /// can only take the level down from where the fader left it.
+    fn mirror_mixer(&mut self) {
+        let Some(engine) = &self.engine else {
             if let Some(level) = audio::output_volume() {
                 self.volume = level;
             }
             self.muted = audio::output_muted();
+            return;
+        };
+        if matches!(self.drag, Some(Drag::Volume(_))) {
+            return;
+        }
+        if let Some(mixer) = audio::default_sink_level()
+            && (mixer - 1.0).abs() > 0.015
+        {
+            let effective = (self.volume * mixer).clamp(0.0, 1.0);
+            engine.set_volume(effective);
+            audio::set_default_sink_volume(1.0);
+            self.volume = effective;
+            self.volume_written = self.now();
+        }
+        if audio::default_sink_muted() == Some(true) {
+            engine.set_muted(true);
+            audio::set_default_sink_mute(false);
+            self.muted = true;
+        }
+        if let Some(level) = engine.volume() {
+            self.volume = level;
+        }
+        if let Some(muted) = engine.muted() {
+            self.muted = muted;
         }
     }
 
     fn toggle_mute(&mut self) {
         self.muted = !self.muted;
-        audio::set_output_mute(self.muted);
+        self.write_mute(self.muted);
     }
 
     fn link_spotify(&mut self, key: String) {
@@ -579,7 +653,10 @@ impl OurEq {
     }
 
     fn sample_rate(&self) -> f32 {
-        audio::RATE as f32
+        self.engine
+            .as_ref()
+            .map(|engine| engine.rate() as f32)
+            .unwrap_or(audio::DEFAULT_RATE as f32)
     }
 
     fn refresh_presets(&mut self) {
@@ -611,7 +688,7 @@ impl OurEq {
     /// it, and the output's profile keeps it.
     fn commit(&mut self, continuous: bool) {
         self.settings.sanitize();
-        self.auto_cut = -self.settings.peak_boost_db();
+        self.auto_cut = -self.settings.peak_boost_db_at(self.sample_rate());
         if let Some(engine) = &mut self.engine {
             if continuous {
                 engine.apply_live(self.settings);
@@ -647,7 +724,7 @@ impl OurEq {
         self.preset_name = Some(preset.name.clone());
         self.preset_snapshot = Some(preset.settings);
         self.compare = None;
-        self.auto_cut = -self.settings.peak_boost_db();
+        self.auto_cut = -self.settings.peak_boost_db_at(self.sample_rate());
         if let Some(engine) = &mut self.engine {
             engine.apply(self.settings);
         }
@@ -658,7 +735,7 @@ impl OurEq {
     fn apply_undo(&mut self) {
         if let Some(settings) = self.history.undo() {
             self.settings = settings;
-            self.auto_cut = -self.settings.peak_boost_db();
+            self.auto_cut = -self.settings.peak_boost_db_at(self.sample_rate());
             if let Some(engine) = &mut self.engine {
                 engine.apply(self.settings);
             }
@@ -668,7 +745,7 @@ impl OurEq {
     fn apply_redo(&mut self) {
         if let Some(settings) = self.history.redo() {
             self.settings = settings;
-            self.auto_cut = -self.settings.peak_boost_db();
+            self.auto_cut = -self.settings.peak_boost_db_at(self.sample_rate());
             if let Some(engine) = &mut self.engine {
                 engine.apply(self.settings);
             }
@@ -824,7 +901,7 @@ impl OurEq {
                                 self.settings = profile.settings;
                                 self.preset_name = profile.preset;
                                 self.preset_snapshot = None;
-                                self.auto_cut = -self.settings.peak_boost_db();
+                                self.auto_cut = -self.settings.peak_boost_db_at(self.sample_rate());
                                 if let Some(engine) = &mut self.engine {
                                     engine.apply(self.settings);
                                 }
@@ -2710,12 +2787,7 @@ impl OurEq {
         // hardware knob all land on the same sink this fader reads.
         if self.engine.is_some() && now - self.volume_polled > 0.5 {
             self.volume_polled = now;
-            if !matches!(self.drag, Some(Drag::Volume(_)))
-                && let Some(level) = audio::output_volume()
-            {
-                self.volume = level;
-            }
-            self.muted = audio::output_muted();
+            self.mirror_mixer();
         }
         if (self.engine.is_some() || self.menu == Menu::More) && now - self.spotify_polled > 2.0 { 
             self.spotify_polled = now;
@@ -2727,7 +2799,11 @@ impl OurEq {
                 && !matches!(self.drag, Some(Drag::Volume(_)))
                 && let Some(remote) = self.spotify.volume
                 && remote != soloist::UNITY_VOLUME
-                && let Some(live) = audio::output_volume()
+                && let Some(live) = self
+                    .engine
+                    .as_ref()
+                    .and_then(|engine| engine.volume())
+                    .or_else(audio::output_volume)
             {
                 // Only ever down, and only by the factor the source was
                 // attenuating: the product stays where it was, and the mixer
