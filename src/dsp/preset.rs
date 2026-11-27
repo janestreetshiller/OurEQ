@@ -445,7 +445,6 @@ mod tests {
             assert_eq!(imported.settings.bands[5], bands[9]);
             assert_eq!(imported.settings.solo, Some(5));
             assert_eq!(imported.settings.trim_db, -3.0);
-            assert!(!imported.settings.auto_gain);
             assert!(!imported.settings.limiter);
             assert_eq!(imported.settings.analyze, super::super::eq::Analysis::Post);
         }

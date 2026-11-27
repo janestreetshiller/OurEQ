@@ -21,7 +21,6 @@ pub const TRIM_LIMIT: f32 = 18.0;
 
 pub const FADE_SAMPLES: u32 = 480;
 
-pub const SAMPLE_CEILING: f32 = 4.0;
 
 /// The limiter's ceiling: full scale. A signal that stays below it is
 /// untouched, so a flat shape passes through bit for bit; a boosted one that
@@ -214,9 +213,6 @@ pub struct EqSettings {
     /// Hear one node on its own, which is how a band is checked for a ring or a
     /// resonance it is meant to remove.
     pub solo: Option<usize>,
-    /// Hold the output under full scale by following the curve's largest lift,
-    /// so a boosted shape cannot clip on its own.
-    pub auto_gain: bool,
     /// The output limiter, on unless the owner turns it off.
     pub limiter: bool,
     pub analyze: Analysis,
@@ -236,7 +232,6 @@ impl Default for EqSettings {
             trim_db: 0.0,
             bypass: false,
             solo: None,
-            auto_gain: true,
             limiter: true,
             analyze: Analysis::Pre,
         }
@@ -305,7 +300,6 @@ struct StoredEqSettings {
     trim_db: f32,
     bypass: bool,
     solo: Option<usize>,
-    auto_gain: bool,
     limiter: bool,
     analyze: Analysis,
 }
@@ -318,7 +312,6 @@ impl Default for StoredEqSettings {
             trim_db: settings.trim_db,
             bypass: settings.bypass,
             solo: settings.solo,
-            auto_gain: settings.auto_gain,
             limiter: settings.limiter,
             analyze: settings.analyze,
         }
@@ -386,7 +379,6 @@ impl<'de> Deserialize<'de> for EqSettings {
             solo: stored
                 .solo
                 .and_then(|solo| indices[..BAND_COUNT].iter().position(|&index| index == solo)),
-            auto_gain: stored.auto_gain,
             limiter: stored.limiter,
             analyze: stored.analyze,
         })
@@ -466,40 +458,6 @@ impl EqSettings {
         })
     }
 
-    /// The largest lift the shape applies anywhere, in decibels. Auto gain uses
-    /// it to know how far down the output has to sit. Measured at the output's
-    /// own rate, not a fixed one.
-    pub fn peak_boost_db_at(&self, sample_rate: f32) -> f32 {
-        section_peak_db(&self.sections(sample_rate), sample_rate)
-    }
-
-    #[allow(dead_code)]
-    pub fn peak_boost_db(&self) -> f32 {
-        self.peak_boost_db_at(48_000.0)
-    }
-
-    /// The gain the processor applies on top of the owner's trim.
-    pub fn auto_trim_db_at(&self, sample_rate: f32) -> f32 {
-        if self.auto_gain {
-            -self.peak_boost_db_at(sample_rate)
-        } else {
-            0.0
-        }
-    }
-
-    #[allow(dead_code)]
-    pub fn auto_trim_db(&self) -> f32 {
-        self.auto_trim_db_at(48_000.0)
-    }
-
-    pub fn output_gain_db_at(&self, sample_rate: f32) -> f32 {
-        self.trim_db + self.auto_trim_db_at(sample_rate)
-    }
-
-    #[allow(dead_code)]
-    pub fn output_gain_db(&self) -> f32 {
-        self.output_gain_db_at(48_000.0)
-    }
 
     #[allow(dead_code)]
     pub fn curve(&self, sample_rate: f32, points: usize) -> Vec<[f32; 2]> {
@@ -514,26 +472,8 @@ impl EqSettings {
             .collect()
     }
 
-    pub fn trim_gain_at(&self, sample_rate: f32) -> f32 {
-        10f32.powf(self.output_gain_db_at(sample_rate) / 20.0)
-    }
-
-    #[allow(dead_code)]
-    pub fn trim_gain(&self) -> f32 {
-        self.trim_gain_at(48_000.0)
-    }
 }
 
-fn section_peak_db(sections: &[Biquad; BAND_COUNT], sample_rate: f32) -> f32 {
-    let span = (FREQ_MAX / FREQ_MIN).ln();
-    let mut peak = 0.0f32;
-    for index in 0..512 {
-        let freq = FREQ_MIN * (index as f32 / 511.0 * span).exp();
-        let gain = sections.iter().map(|section| section.magnitude_db(freq, sample_rate)).sum();
-        peak = peak.max(gain);
-    }
-    peak
-}
 
 /// What the processor saw while rendering the last block.
 #[derive(Clone, Copy, Debug, Default)]
@@ -566,16 +506,12 @@ pub struct EqProcessor {
 }
 
 impl EqProcessor {
-    fn gain(settings: &EqSettings, sections: &[Biquad; BAND_COUNT], rate: f32) -> f64 {
-        let cut = if settings.auto_gain { section_peak_db(sections, rate) } else { 0.0 };
-        10f64.powf(f64::from(settings.trim_db - cut) / 20.0)
-    }
 
     pub fn new(settings: EqSettings, channels: usize, sample_rate: f32) -> Self {
         let settings = settings.sanitized();
         let channels = channels.max(1);
         let sections = settings.sections(sample_rate);
-        let output_gain = Self::gain(&settings, &sections, sample_rate);
+        let output_gain = 10f64.powf(f64::from(settings.trim_db) / 20.0);
         let wet_target = if settings.bypass { 0.0 } else { 1.0 };
         Self {
             settings, sample_rate, channels,
@@ -596,9 +532,7 @@ impl EqProcessor {
         let settings = settings.sanitized();
         if settings == self.settings { return; }
         let shape_changed = settings.bands != self.settings.bands || settings.solo != self.settings.solo;
-        let gain_changed = settings.trim_db != self.settings.trim_db
-            || settings.auto_gain != self.settings.auto_gain
-            || (shape_changed && settings.auto_gain);
+        let gain_changed = settings.trim_db != self.settings.trim_db;
         if shape_changed {
             self.targets = settings.sections(self.sample_rate);
             for index in 0..BAND_COUNT {
@@ -616,7 +550,7 @@ impl EqProcessor {
             self.fade_remaining = self.fade_total;
         }
         if gain_changed {
-            self.gain_target = Self::gain(&settings, &self.targets, self.sample_rate);
+            self.gain_target = 10f64.powf(f64::from(settings.trim_db) / 20.0);
             self.gain_step = (self.gain_target - self.output_gain) / f64::from(self.fade_total);
             self.gain_remaining = self.fade_total;
         }
@@ -684,7 +618,7 @@ impl EqProcessor {
             }
             let gain = if self.settings.limiter { self.limiter_gain } else { 1.0 };
             for sample in frame {
-                *sample = (*sample * gain).clamp(-SAMPLE_CEILING, SAMPLE_CEILING);
+                *sample *= gain;
                 self.peak = self.peak.max(sample.abs());
             }
         }
@@ -711,7 +645,6 @@ mod tests {
 
     /// The shape tests measure the curve itself, so the safety nets off.
     fn measured(mut settings: EqSettings) -> EqSettings {
-        settings.auto_gain = false;
         settings.limiter = false;
         settings
     }
@@ -792,24 +725,39 @@ mod tests {
     }
 
     #[test]
-    fn auto_gain_holds_a_boosted_curve_under_full_scale() {
-        let mut settings = EqSettings::flat();
-        settings.auto_gain = true;
-        settings.bands[3] = Band::new(BandKind::Peaking, 1_000.0, 12.0, 1.0);
-        assert!((settings.peak_boost_db() - 12.0).abs() < 0.5);
-        let peak = rendered_peak_at(settings, 1_000.0, 0.9);
-        let db = 20.0 * peak.log10();
-        assert!(db <= 0.1, "auto gain left {db} dB");
-        assert!(db > -3.0, "auto gain pulled too far: {db} dB");
+    fn bass_boosts_raise_bass_without_turning_down_other_frequencies() {
+        for gain in [6.0, 12.0] {
+            let mut settings = EqSettings::default();
+            settings.bands[0] = Band::new(BandKind::Peaking, 63.0, gain, 1.0);
+            let bass = rendered_peak_at(settings, 63.0, 0.05);
+            let high = rendered_peak_at(settings, 4_000.0, 0.05);
+            let bass_db = 20.0 * (bass / 0.05).log10();
+            let high_db = 20.0 * (high / 0.05).log10();
+            assert!((bass_db - gain).abs() < 0.1, "requested {gain} dB, got {bass_db}");
+            assert!(high_db.abs() < 0.1, "bass boost changed 4 kHz by {high_db} dB");
+        }
     }
 
     #[test]
-    fn auto_gain_leaves_a_negative_curve_alone() {
-        let mut settings = EqSettings::flat();
-        settings.auto_gain = true;
-        settings.bands[3] = Band::new(BandKind::Peaking, 1_000.0, -6.0, 1.0);
-        assert_eq!(settings.auto_trim_db(), 0.0);
-        assert_eq!(settings.output_gain_db(), 0.0);
+    fn old_auto_gain_preferences_cannot_cancel_a_saved_boost() {
+        let mut settings = EqSettings::default();
+        settings.bands[0] = Band::new(BandKind::Peaking, 63.0, 6.0, 1.0);
+        let mut document = serde_json::to_value(settings).unwrap();
+        document["auto_gain"] = serde_json::json!(true);
+        let loaded: EqSettings = serde_json::from_value(document).unwrap();
+        assert_eq!(loaded.bands, settings.bands);
+        assert_eq!(loaded.trim_db, settings.trim_db);
+        let gain = 20.0 * (rendered_peak_at(loaded, 63.0, 0.05) / 0.05).log10();
+        assert!((gain - 6.0).abs() < 0.1, "legacy preference left {gain} dB");
+    }
+
+    #[test]
+    fn disabling_the_limiter_does_not_leave_a_hidden_float_clipper() {
+        let mut settings = EqSettings::default();
+        settings.limiter = false;
+        settings.bands[0] = Band::new(BandKind::Peaking, 1_000.0, 18.0, 1.0);
+        let gain = 20.0 * (rendered_peak_at(settings, 1_000.0, 0.9) / 0.9).log10();
+        assert!((gain - 18.0).abs() < 0.1, "unlimited boost clipped at {gain} dB");
     }
 
     #[test]
@@ -960,7 +908,6 @@ mod tests {
         assert_eq!(decoded.bands, [bands[0], bands[2], bands[4], bands[6], bands[8], bands[9]]);
         assert_eq!(decoded.trim_db, -2.5);
         assert!(decoded.bypass);
-        assert!(!decoded.auto_gain);
         assert!(!decoded.limiter);
         assert_eq!(decoded.analyze, Analysis::Post);
         for frequency in [20.0, 55.0, 90.0, 250.0, 1_500.0, 4_000.0, 10_500.0, 20_000.0] {
@@ -1037,7 +984,6 @@ mod tests {
         settings.trim_db = 1.5;
         settings.bypass = true;
         settings.solo = Some(5);
-        settings.auto_gain = false;
         settings.limiter = false;
         settings.analyze = Analysis::Post;
         let encoded = serde_json::to_value(settings).unwrap();
@@ -1211,9 +1157,8 @@ mod tests {
     }
 
     #[test]
-    fn solo_headroom_does_not_attenuate_for_an_inaudible_band() {
+    fn solo_ignores_the_gain_of_inaudible_bands() {
         let mut settings = EqSettings::flat();
-        settings.auto_gain = true;
         settings.bands[3] = Band::new(BandKind::Peaking, 1_000.0, 18.0, 1.0);
         settings.solo = Some(0);
         let peak = rendered_peak_at(settings, 1_000.0, 0.25);

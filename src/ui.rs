@@ -283,6 +283,13 @@ fn frequency_label(freq: f32) -> String {
     }
 }
 
+fn limiter_rect(layout: Layout) -> Rect {
+    Rect::from_center_size(
+        pos2(layout.footer.right() - 45.0, layout.footer.center().y),
+        vec2(90.0, 24.0),
+    )
+}
+
 fn trim_text(db: f32) -> String {
     if db.abs() < 0.05 {
         "0 dB".to_string()
@@ -359,7 +366,6 @@ enum Choice {
     Export,
     Output(String),
     Analyze(Analysis),
-    ToggleAutoGain,
     ToggleLimiter,
     ResetShape,
     Help,
@@ -474,9 +480,6 @@ pub struct OurEq {
     /// the exact final level.
     volume_written: f64,
     volume_dirty: bool,
-    /// The auto-gain cut for the current curve, refreshed when the curve
-    /// changes instead of being recomputed on every frame.
-    auto_cut: f32,
     volume_polled: f64,
     mixer_poll: Option<MixerPoll>,
     mixer_pending: bool,
@@ -545,10 +548,6 @@ impl OurEq {
             .as_ref()
             .and_then(|engine| engine.muted())
             .unwrap_or_else(audio::output_muted);
-        let rate = engine
-            .as_ref()
-            .map(|engine| engine.rate() as f32)
-            .unwrap_or(audio::DEFAULT_RATE as f32);
         Self {
             engine,
             settings,
@@ -578,7 +577,6 @@ impl OurEq {
             menu_rows_drawn: Vec::new(),
             volume,
             muted,
-            auto_cut: -settings.peak_boost_db_at(rate),
             volume_written: 0.0,
             volume_dirty: false,
             volume_polled: 0.0,
@@ -793,13 +791,11 @@ impl OurEq {
         let mut expected = *snapshot;
         expected.bypass = self.settings.bypass;
         expected.analyze = self.settings.analyze;
-        expected.auto_gain = self.settings.auto_gain;
         expected.limiter = self.settings.limiter;
         expected.solo = self.settings.solo;
         let mut current = self.settings;
         current.bypass = expected.bypass;
         current.analyze = expected.analyze;
-        current.auto_gain = expected.auto_gain;
         current.limiter = expected.limiter;
         current.solo = expected.solo;
         current != expected
@@ -809,7 +805,6 @@ impl OurEq {
     /// it, and the output's profile keeps it.
     fn commit(&mut self, continuous: bool) {
         self.settings.sanitize();
-        self.auto_cut = -self.settings.peak_boost_db_at(self.sample_rate());
         if let Some(engine) = &mut self.engine {
             if continuous {
                 engine.apply_live(self.settings);
@@ -838,14 +833,12 @@ impl OurEq {
         // Preferences that belong to the owner, not to the preset, stay put.
         settings.bypass = self.settings.bypass;
         settings.analyze = self.settings.analyze;
-        settings.auto_gain = self.settings.auto_gain;
         settings.limiter = self.settings.limiter;
         settings.sanitize();
         self.settings = settings;
         self.preset_name = Some(preset.name.clone());
         self.preset_snapshot = Some(preset.settings);
         self.compare = None;
-        self.auto_cut = -self.settings.peak_boost_db_at(self.sample_rate());
         if let Some(engine) = &mut self.engine {
             engine.apply(self.settings);
         }
@@ -856,7 +849,6 @@ impl OurEq {
     fn apply_undo(&mut self) {
         if let Some(settings) = self.history.undo() {
             self.settings = settings;
-            self.auto_cut = -self.settings.peak_boost_db_at(self.sample_rate());
             if let Some(engine) = &mut self.engine {
                 engine.apply(self.settings);
             }
@@ -866,7 +858,6 @@ impl OurEq {
     fn apply_redo(&mut self) {
         if let Some(settings) = self.history.redo() {
             self.settings = settings;
-            self.auto_cut = -self.settings.peak_boost_db_at(self.sample_rate());
             if let Some(engine) = &mut self.engine {
                 engine.apply(self.settings);
             }
@@ -900,7 +891,6 @@ impl OurEq {
                 }
                 flat.trim_db = 0.0;
                 flat.solo = None;
-                flat.auto_gain = false;
                 self.settings = flat;
                 self.notice("B — untouched", 1.6);
             }
@@ -920,12 +910,10 @@ impl OurEq {
         let mut flat = EqSettings::flat();
         flat.bypass = self.settings.bypass;
         flat.analyze = self.settings.analyze;
-        flat.auto_gain = self.settings.auto_gain;
         flat.limiter = self.settings.limiter;
         self.settings = flat;
         self.preset_name = Some("Flat".into());
         self.preset_snapshot = Some(EqSettings::flat());
-        self.auto_cut = 0.0;
         self.commit(false);
         self.notice("Flat", 1.0);
     }
@@ -1031,7 +1019,6 @@ impl OurEq {
                             self.settings = profile.settings;
                             self.preset_name = profile.preset;
                             self.preset_snapshot = None;
-                            self.auto_cut = -self.settings.peak_boost_db_at(self.sample_rate());
                             if let Some(engine) = &mut self.engine { engine.apply(self.settings); }
                         }
                         self.history.reset(self.settings);
@@ -1044,10 +1031,6 @@ impl OurEq {
                 self.settings.analyze = analysis;
                 self.commit(false);
                 self.menu = Menu::None;
-            }
-            Choice::ToggleAutoGain => {
-                self.settings.auto_gain = !self.settings.auto_gain;
-                self.commit(false);
             }
             Choice::ToggleLimiter => {
                 self.settings.limiter = !self.settings.limiter;
@@ -1466,6 +1449,9 @@ impl OurEq {
             if layout.mute.contains(position) {
                 self.toggle_mute();
             }
+            if limiter_rect(layout).contains(position) {
+                self.perform(Choice::ToggleLimiter);
+            }
             if let Some(index) = Self::mode_slots(layout).iter().position(|slot| slot.contains(position)) {
                 self.apply_preset(QUICK_MODES[index].0);
             } else if Self::preset_button(layout).contains(position) {
@@ -1690,16 +1676,6 @@ impl OurEq {
                     "Solo this band",
                     Some("S"),
                     self.settings.solo == Some(self.selected),
-                    true,
-                ));
-                let cut = self.auto_cut;
-                rows.push(row(
-                    Choice::ToggleAutoGain,
-                    "Headroom",
-                    (self.settings.auto_gain && cut < -0.05)
-                        .then(|| format!("{cut:.1} dB"))
-                        .as_deref(),
-                    self.settings.auto_gain,
                     true,
                 ));
                 rows.push(row(
@@ -2918,44 +2894,24 @@ impl OurEq {
             );
         }
 
-        let auto = Rect::from_min_size(
-            pos2(row.right() - 90.0, row.center().y - 12.0),
-            vec2(90.0, 24.0),
-        );
-        let hovered = pointer.is_some_and(|position| auto.contains(position));
-        let rounding = Rounding::ZERO;
+        let limiter = limiter_rect(layout);
+        let hovered = pointer.is_some_and(|position| limiter.contains(position));
         painter.rect_filled(
-            auto,
-            rounding,
-            if hovered {
-                alpha(theme.foreground, 0.08)
-            } else {
-                alpha(theme.foreground, 0.0)
-            },
+            limiter, Rounding::ZERO,
+            alpha(theme.foreground, if hovered { 0.08 } else { 0.0 }),
         );
         painter.rect_stroke(
-            auto,
-            rounding,
-            Stroke::new(
-                1.0_f32,
-                if self.settings.auto_gain {
-                    alpha(theme.accent, 0.55)
-                } else {
-                    alpha(theme.foreground, 0.12)
-                },
-            ),
-        );
-        let auto_label = "HEADROOM";
-        painter.text(
-            auto.center(),
-            Align2::CENTER_CENTER,
-            auto_label,
-            medium_font(scale::LABEL),
-            if self.settings.auto_gain {
-                theme.accent
+            limiter, Rounding::ZERO,
+            Stroke::new(1.0_f32, if self.settings.limiter {
+                alpha(theme.accent, 0.55)
             } else {
-                alpha(theme.muted, 0.85)
-            },
+                alpha(theme.foreground, 0.12)
+            }),
+        );
+        painter.text(
+            limiter.center(), Align2::CENTER_CENTER, "LIMIT",
+            medium_font(scale::LABEL),
+            if self.settings.limiter { theme.accent } else { alpha(theme.muted, 0.85) },
         );
 
     }
@@ -3112,8 +3068,7 @@ impl OurEq {
             "bypass": self.settings.bypass,
             "engine": self.engine.is_some(),
             "preset": self.preset_name,
-            "trim_db": self.settings.output_gain_db(),
-            "auto_gain": self.settings.auto_gain,
+            "trim_db": self.settings.trim_db,
             "limiter": self.settings.limiter,
             "limiting_db": self.frame.limiting,
             "level": self.frame.peak_hold,
@@ -3788,19 +3743,45 @@ mod tests {
     }
 
     #[test]
+    fn limiter_button_changes_overload_protection_without_changing_the_curve() {
+        let (ctx, mut app) = ready();
+        let layout = layout(Rect::from_min_size(pos2(0.0, 0.0), vec2(WIDTH, HEIGHT)));
+        app.settings = EqSettings::flat();
+        app.settings.limiter = true;
+        app.volume = 0.31;
+        app.muted = true;
+        let bands = app.settings.bands;
+        let mut time = 1.0;
+        for enabled in [true, false, true] {
+            if app.settings.limiter != enabled {
+                let button = limiter_rect(layout);
+                click(&ctx, &mut app, button.center().x, button.center().y, &mut time);
+            }
+            let mut processor = crate::dsp::EqProcessor::new(app.settings, 2, 48_000.0);
+            let mut audio = vec![1.6; 128];
+            processor.process_interleaved(&mut audio);
+            let peak = audio.iter().copied().fold(0.0f32, f32::max);
+            if enabled { assert!(peak <= 1.0 + 1e-6); }
+            else { assert!(peak > 1.5); }
+            assert_eq!(app.settings.bands, bands);
+            assert_eq!(app.settings.trim_db, 0.0);
+            assert_eq!(app.volume, 0.31);
+            assert!(app.muted);
+        }
+    }
+
+    #[test]
     fn quick_modes_apply_in_one_click_without_changing_master_gain() {
         let (ctx, mut app) = ready();
         let layout = layout(Rect::from_min_size(pos2(0.0, 0.0), vec2(WIDTH, HEIGHT)));
         app.volume = 0.31;
         app.muted = true;
-        app.settings.auto_gain = false;
         let mut time = 1.0;
         for (slot, (index, _)) in OurEq::mode_slots(layout).into_iter().zip(QUICK_MODES) {
             click(&ctx, &mut app, slot.center().x, slot.center().y, &mut time);
             assert_eq!(app.settings.bands, app.presets[index].settings.bands);
             assert_eq!(app.preset_name.as_deref(), Some(app.presets[index].name.as_str()));
             assert_eq!(app.menu, Menu::None);
-            assert!(!app.settings.auto_gain);
             assert_eq!(app.volume, 0.31);
             assert!(app.muted);
         }

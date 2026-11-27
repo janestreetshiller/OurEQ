@@ -72,7 +72,6 @@ body["target"] = target
 settings = body["settings"]
 settings["automation"] = None
 settings["bypass"] = False
-settings["auto_gain"] = False
 settings["limiter"] = False
 settings["trim_db"] = 0.0
 for band in settings["bands"]:

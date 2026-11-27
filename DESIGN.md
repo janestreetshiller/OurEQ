@@ -6,14 +6,14 @@ The panel has exactly one master volume: the physical output's own level and
 mute. Omarchy resolves OurEQ's named downstream playback stream to that same
 device. The EQ sink stays at unity; no device level is saved back on exit.
 
-`TRIM` is not a second volume. It is the equalizer's output gain, the preamp a
-boosted shape needs, and `AUTO` prints the cut auto gain is applying. They are
-labelled apart and live apart.
+`TRIM` is manual EQ output gain, separate from the physical master volume.
+Band boosts never trigger a static output cut. `LIMIT` is a working on/off
+control for protection against actual rendered overloads.
 
 ## Cautious volume
 
-The output must never be louder because of something the application did, and
-must never jump. The rules, in order:
+The application never raises the physical master gain on its own. Requested
+EQ boosts are intentional and must not be canceled by automatic normalization:
 
 1. The physical device keeps its own level. The equalizer sink is a pass-through
    at unity; the panel's fader moves the device directly. The application never
@@ -28,7 +28,7 @@ must never jump. The rules, in order:
 6. A fader is grabbed, not jumped: a press away from the cap changes nothing
    until the pointer moves.
 7. The mute follows the device; quitting never unmutes into sound.
-8. The limiter and auto gain can only cut; the curve cannot clip itself.
+8. The optional limiter catches actual overloads; it never anticipates them by cutting a requested curve.
 9. There is one path and it follows the device: the sink, capture, playback,
    DSP and analyzer all use the output's own rate and channel count, so nothing
    is resampled by a constant the code picked. One `OutputFormat` carries it.
@@ -79,7 +79,7 @@ A value is printed once, where it belongs:
 - the preset's name appears in the preset row only — the sub line carries the
   output and the Spotify source, not a second copy of the preset;
 - the limiter and clip flags live over the meter they describe;
-- the auto-gain cut lives on the `AUTO` control that applies it.
+- manual output trim lives on its fader; limiter state lives on `LIMIT`.
 
 Nothing overlaps: each row owns its rectangle, labels are truncated to their
 own width, and hover feedback never draws a second copy of a printed value.

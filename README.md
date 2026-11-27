@@ -57,9 +57,9 @@ not a second stage.
 - `M` or the `MUTE` button mutes the physical device. The panel and Omarchy
   read that same mute, and quitting never unmutes into sound.
 
-The `0 dB` row under the mixer is the equalizer's output gain (trim), not a
-second volume: it is the preamp a boosted shape needs, and `AUTO` shows the cut
-that auto gain is applying.
+The `0 dB` row under the mixer is manual output trim, separate from the physical
+master volume. It does not move when a band is boosted. `LIMIT` enables or
+disables overload protection; it never normalizes a curve in advance.
 
 ## The equalizer
 
@@ -90,9 +90,9 @@ necessarily changes. New saves and exports contain six nodes.
   Switching type keeps a Q that fits the new type and otherwise starts at that
   type's default. Every peak prints its Q with the width that Q means at the
   −3 dB points (`Q 1.0 · 1.4 oct`), which is the number a console labels.
-- **Auto gain** watches the curve's largest lift and trims the output so a
-  boosted shape cannot clip by itself; the applied cut is on `AUTO`. The cut is
-  computed once per shape change, not once per audio block.
+- Boosting a band applies its requested gain. There is no automatic output cut
+  that cancels a boost or turns unrelated frequencies down. Old automatic-gain
+  preferences are ignored when saved profiles or presets load.
 - A **limiter** holds the output at full scale with instant attack and a slow
   release, and the panel prints `LIM −x.x` over the meter while it is actually
   reducing, or `CLIP` when the peak meter has clipped.
@@ -148,8 +148,8 @@ newer fader or mute change.
 Filter coefficients and trim move smoothly over 10 ms while retaining filter
 history, including during rapid edits. Processing uses double-precision
 coefficients and state; stereo limiting applies one gain to the complete frame.
-Boosts remain boosts when headroom compensation is off. Solo headroom follows
-only the audible band, not unrelated boosts elsewhere in the saved curve.
+Requested boosts retain their gain and unrelated frequencies retain their level.
+The limiter reduces gain only when the rendered signal would exceed full scale.
 
 Dragging a node snaps to octave and third-octave centres, to 0 dB and to
 half-decibel steps. `Alt` turns snapping off and resolves to a tenth of a
@@ -317,7 +317,7 @@ probe sink with the panel folded, and prints the level for a flat shape, a
 finishes.
 
 `cargo test` covers the snapping grid, Q ranges per node type, the peak width
-formula, solo, bypass, auto gain, the limiter, undo/redo, reordering, presets,
+formula, solo, bypass, direct band gain, the limiter, undo/redo, reordering, presets,
 per-output profiles, the ISO RTA bands and their dBFS calibration, the panel's
 layout and interactions (menu, drag, wheel, double-click, keys, faders, mute),
 and — against stand-in audio tools, so no audio server is needed — the mixer
