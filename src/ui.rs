@@ -613,19 +613,21 @@ impl OurEq {
         if matches!(self.drag, Some(Drag::Volume(_))) {
             return;
         }
-        if let Some(mixer) = audio::default_sink_level()
-            && (mixer - 1.0).abs() > 0.015
-        {
-            let effective = (self.volume * mixer).clamp(0.0, 1.0);
-            engine.set_volume(effective);
-            audio::set_default_sink_volume(1.0);
-            self.volume = effective;
-            self.volume_written = self.now();
-        }
-        if audio::default_sink_muted() == Some(true) {
-            engine.set_muted(true);
-            audio::set_default_sink_mute(false);
-            self.muted = true;
+        if let Some(pass_through) = audio::Mixer::default_sink() {
+            if let Some(level) = pass_through.level()
+                && (level - 1.0).abs() > 0.015
+            {
+                let effective = (self.volume * level).clamp(0.0, 1.0);
+                engine.set_volume(effective);
+                pass_through.set_unity();
+                self.volume = effective;
+                self.volume_written = self.now();
+            }
+            if pass_through.muted() == Some(true) {
+                engine.set_muted(true);
+                let _ = pass_through.set_muted(false);
+                self.muted = true;
+            }
         }
         if let Some(level) = engine.volume() {
             self.volume = level;
@@ -1568,10 +1570,11 @@ impl OurEq {
                     .map(|engine| engine.target_name().to_string())
                     .unwrap_or_default();
                 for device in &self.devices {
+                    let format = audio::device_format_label(device);
                     rows.push(row(
                         Choice::Output(device.clone()),
                         &audio::describe_device(device),
-                        None,
+                        Some(&format),
                         device == &active,
                         true,
                     ));
@@ -1737,6 +1740,22 @@ impl OurEq {
             } else {
                 theme.foreground
             };
+            // The meta is measured, not guessed, so a device name and its
+            // format can never be drawn over each other.
+            let meta_width = row
+                .meta
+                .as_ref()
+                .map(|meta| {
+                    painter
+                        .layout_no_wrap(
+                            meta.clone(),
+                            ui_font(scale::MICRO),
+                            Color32::WHITE,
+                        )
+                        .size()
+                        .x
+                })
+                .unwrap_or(0.0);
             painter.text(
                 pos2(row.rect.left() + 9.0, row.rect.center().y),
                 Align2::LEFT_CENTER,
@@ -1744,7 +1763,7 @@ impl OurEq {
                     &painter,
                     &row.label,
                     ui_font(scale::BODY),
-                    row.rect.width() - if row.meta.is_some() { 78.0 } else { 24.0 },
+                    row.rect.width() - meta_width - 36.0,
                 ),
                 ui_font(scale::BODY),
                 color,
@@ -2893,6 +2912,8 @@ impl OurEq {
             "clipping": self.frame.clipping,
             "volume": self.volume,
             "muted": self.muted,
+            "rate": self.engine.as_ref().map(|engine| engine.rate()).unwrap_or(audio::DEFAULT_RATE),
+            "channels": self.engine.as_ref().map(|engine| engine.channels()).unwrap_or(audio::DEFAULT_CHANNELS),
             "spotify": self.spotify.linked(),
             "spotify_track": self.spotify.track,
         });

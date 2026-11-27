@@ -25,7 +25,9 @@ which happens after a click inside it.
 The picker for where the panel goes is the bar item itself: the widget sends its
 own screen rectangle with `--toggle --at x,y,w,h,screen`, and the application
 clamps the surface under it. The panel is 400×464 logical pixels, sized for a
-readable curve, the band strip, the mixer and one row of secondary controls.
+readable curve, the band strip, the mixer and one row of secondary controls,
+and redraws at 60 frames a second while it is open. Folded, it idles on the
+state-write tick instead of drawing
 
 ## The mixer
 
@@ -97,7 +99,8 @@ that lost power, and a launch recovers before it installs its own sink.
 
 The analyzer is a measurement, not a decoration:
 
-The pipeline follows the output, not a fixed format: the equalizer sink is
+The output picker prints each device's own format (`44.1k · 2ch`), read from
+the sink, and the pipeline follows it: the equalizer sink is
 created at the device's own sample rate and channel count (read from its sink
 specification), `parec` and `pacat` are told the same, and the DSP is
 constructed at that rate. A 44.1 kHz interface stays at 44.1 kHz end to end; a

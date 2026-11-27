@@ -37,7 +37,9 @@ const FOLD_AFTER_LEAVING: Duration = Duration::from_millis(900);
 /// report a press and a release, and a panel that folds on the second report
 /// would never stay open.
 const TOGGLE_FLOOR: Duration = Duration::from_millis(280);
-const FRAME_INTERVAL: Duration = Duration::from_millis(33);
+/// 60 frames a second while the panel is open. The analyzer and the fader
+/// caps need it; a folded panel idles at the state-write cadence instead.
+const FRAME_INTERVAL: Duration = Duration::from_micros(16_667);
 
 /// Where the bar item sits, in its monitor's coordinate space.
 #[derive(Clone, Debug, Default)]
@@ -190,6 +192,7 @@ struct Sink {
     canvas: Canvas,
     started: Instant,
     last_state_write: Instant,
+    last_frame: Instant,
 }
 
 pub fn run(app: OurEq, control: Control, open: bool, anchor: Option<Anchor>) -> Result<(), String> {
@@ -240,6 +243,7 @@ pub fn run(app: OurEq, control: Control, open: bool, anchor: Option<Anchor>) -> 
         canvas: Canvas::new(PANEL_WIDTH, PANEL_HEIGHT),
         started: Instant::now(),
         last_state_write: Instant::now(),
+        last_frame: Instant::now(),
     };
 
     for global in globals.contents().clone_list() {
@@ -295,6 +299,7 @@ pub fn run(app: OurEq, control: Control, open: bool, anchor: Option<Anchor>) -> 
                     apply_anchor(&mut sink, anchor);
                     open_panel(&mut sink);
                     let _ = queue.roundtrip(&mut sink);
+                    sink.last_frame = Instant::now() - FRAME_INTERVAL;
                     open = true;
                 }
                 sink.control.open.store(open, Ordering::Relaxed);
@@ -304,6 +309,7 @@ pub fn run(app: OurEq, control: Control, open: bool, anchor: Option<Anchor>) -> 
                     apply_anchor(&mut sink, anchor);
                     open_panel(&mut sink);
                     let _ = queue.roundtrip(&mut sink);
+                    sink.last_frame = Instant::now() - FRAME_INTERVAL;
                     open = true;
                 } else if anchor.is_some() {
                     apply_anchor(&mut sink, anchor);
@@ -365,8 +371,9 @@ pub fn run(app: OurEq, control: Control, open: bool, anchor: Option<Anchor>) -> 
             sink.control.open.store(false, Ordering::Relaxed);
         }
 
-        if open {
+        if open && sink.last_frame.elapsed() >= FRAME_INTERVAL {
             frame(&mut sink);
+            sink.last_frame = Instant::now();
         }
 
         if sink.last_state_write.elapsed() > Duration::from_millis(400) {
@@ -377,7 +384,7 @@ pub fn run(app: OurEq, control: Control, open: bool, anchor: Option<Anchor>) -> 
 
         let _ = queue.flush();
         let timeout = if open {
-            FRAME_INTERVAL
+            FRAME_INTERVAL.saturating_sub(sink.last_frame.elapsed())
         } else {
             Duration::from_millis(200)
         };

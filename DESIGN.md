@@ -34,7 +34,16 @@ must never jump. The rules, in order:
 8. The limiter and auto gain can only cut; the curve cannot clip itself.
 9. There is one path and it follows the device: the sink, capture, playback,
    DSP and analyzer all use the output's own rate and channel count, so nothing
-   is resampled by a constant the code picked.
+   is resampled by a constant the code picked. One `OutputFormat` carries it.
+10. There is one mixer type and one fader walk. A level is read, walked,
+    muted or put back to unity through `Mixer`; no call site invents its own
+    steps or its own sink.
+
+## Frame budget
+
+The panel draws at 60 fps while open, on a deadline rather than on every
+compositor event, and stops drawing when folded. The analyzer, the meter and
+the fader caps are the reason; 30 fps reads as a stutter on a hi-dpi panel.
 
 ## Squared chrome
 
