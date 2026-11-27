@@ -21,15 +21,18 @@ BarWidget {
     }
   }
 
+  readonly property color foreground: (root.bar && root.bar.barForeground)
+    ? root.bar.barForeground
+    : "#f5f5f7"
+  readonly property color markColor: (root.shaping || root.open)
+    ? foreground
+    : Qt.darker(foreground, 1.7)
   readonly property bool open: state.open === true
   readonly property bool running: state.engine === true
   readonly property bool bypassed: state.bypass === true
   readonly property bool shaping: running && !bypassed
-  // Open reads as the accent; shaping is the plain foreground; a bypassed or
-  // stopped equalizer sits back the way a dimmed bar mark does.
-  readonly property color markColor: open ? barForeground
-    : shaping ? barForeground
-    : Qt.darker(barForeground, 1.7)
+  // Open and shaping read as the bar's foreground; a bypassed or stopped
+  // equalizer sits back the way a dimmed bar mark does.
 
   implicitWidth: button.implicitWidth
   implicitHeight: button.implicitHeight

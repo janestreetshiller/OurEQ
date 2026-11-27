@@ -1109,12 +1109,12 @@ impl OurEq {
                     self.settings.solo == Some(self.selected),
                     true,
                 ));
+                let cut = -self.settings.peak_boost_db();
                 rows.push(row(
                     Choice::ToggleAutoGain,
                     "Auto gain",
-                    self.settings
-                        .auto_gain
-                        .then(|| trim_text(-self.settings.peak_boost_db()))
+                    (self.settings.auto_gain && cut < -0.05)
+                        .then(|| format!("{cut:.1} dB"))
                         .as_deref(),
                     self.settings.auto_gain,
                     true,

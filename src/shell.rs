@@ -901,7 +901,7 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for Sink {
                 let context = xkb::Context::new(xkb::CONTEXT_NO_FLAGS);
                 if let Some(keymap) = xkb::Keymap::new_from_string(
                     &context,
-                    String::from_utf8_lossy(&text).into_owned(),
+                    keymap_text(&text),
                     xkb::KEYMAP_FORMAT_TEXT_V1,
                     xkb::KEYMAP_COMPILE_NO_FLAGS,
                 ) {
@@ -982,6 +982,17 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for Sink {
     }
 }
 
+/// The keymap a compositor sends is NUL-terminated, and the xkb binding
+/// rejects a string that still carries the terminator. Cut the text at the
+/// first NUL and hand that over.
+fn keymap_text(bytes: &[u8]) -> String {
+    let end = bytes
+        .iter()
+        .position(|byte| *byte == 0)
+        .unwrap_or(bytes.len());
+    String::from_utf8_lossy(&bytes[..end]).into_owned()
+}
+
 fn egui_key(keysym: xkb::Keysym) -> Option<Key> {
     let raw = keysym.raw();
     let key = match raw {
@@ -1019,4 +1030,60 @@ fn egui_key(keysym: xkb::Keysym) -> Option<Key> {
         }
     };
     Some(key)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_keymap_is_cut_at_its_terminator() {
+        let map = b"xkb_keymap {\n\txkb_keycodes { };\n};\n\0";
+        let text = keymap_text(map);
+        assert!(text.starts_with("xkb_keymap {"));
+        assert!(text.ends_with("};\n"));
+        assert!(!text.contains('\u{0}'));
+    }
+
+    #[test]
+    fn a_keymap_without_a_terminator_is_kept_whole() {
+        assert_eq!(keymap_text(b"xkb_keymap {}"), "xkb_keymap {}");
+        assert_eq!(keymap_text(b""), "");
+    }
+
+    #[test]
+    fn a_real_keymap_compiles_after_the_terminator_is_cut() {
+        let context = xkb::Context::new(xkb::CONTEXT_NO_FLAGS);
+        let keymap = xkb::Keymap::new_from_names(&context, "", "", "", "", None, 0)
+            .expect("the system keymap compiles");
+        let mut text = keymap
+            .get_as_string(xkb::KEYMAP_FORMAT_TEXT_V1)
+            .into_bytes();
+        text.push(0);
+        let compiled = xkb::Keymap::new_from_string(
+            &context,
+            keymap_text(&text),
+            xkb::KEYMAP_FORMAT_TEXT_V1,
+            xkb::KEYMAP_COMPILE_NO_FLAGS,
+        );
+        assert!(compiled.is_some(), "the compositor's keymap did not compile");
+    }
+
+    #[test]
+    fn an_anchor_parses_what_the_bar_sends() {
+        let anchor = Anchor::parse("1200,0,30,26,DP-1").expect("an anchor");
+        assert_eq!((anchor.x, anchor.y), (1200, 0));
+        assert_eq!((anchor.width, anchor.height), (30, 26));
+        assert_eq!(anchor.screen.as_deref(), Some("DP-1"));
+        assert_eq!(Anchor::parse("1200,0,30,26,").unwrap().screen, None);
+        assert!(Anchor::parse("not an anchor").is_none());
+    }
+
+    #[test]
+    fn the_pointer_buttons_match_the_protocol() {
+        assert!(matches!(pointer_button(0x110), Some(PointerButton::Primary)));
+        assert!(matches!(pointer_button(0x111), Some(PointerButton::Secondary)));
+        assert!(matches!(pointer_button(0x112), Some(PointerButton::Middle)));
+        assert!(pointer_button(0x999).is_none());
+    }
 }
