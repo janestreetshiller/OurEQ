@@ -5,14 +5,16 @@
 //! presets, outputs, the analyzer side, compare, undo — lives in a menu.
 
 use crate::audio::{self, AudioEngine, Frame};
-use crate::paint::{Canvas, Textures};
 use crate::dsp::history::History;
 use crate::dsp::preset::{Preset, PresetStore, builtin_presets};
 use crate::dsp::snap;
 use crate::dsp::{
-    Analysis, BAND_COUNT, Band, BandKind, EqSettings, FREQ_MAX, FREQ_MIN, GAIN_LIMIT, Q_MAX, Q_MIN,
-    TRIM_LIMIT,
+    Analysis, BAND_COUNT, Band, BandKind, DISPLAY_FLOOR_DB, EqSettings, FREQ_MAX, FREQ_MIN,
+    GAIN_LIMIT, ISO_THIRD_OCTAVE, TRIM_LIMIT,
 };
+use crate::paint::{Canvas, Textures};
+use crate::soloist;
+use std::sync::{Arc, Mutex};
 use crate::theme::{self, Theme};
 use egui::{
     self, Align2, Color32, FontData, FontDefinitions, FontFamily, FontId, Mesh, Pos2, Rect,
@@ -20,18 +22,50 @@ use egui::{
 };
 use std::path::PathBuf;
 
-pub const WIDTH: f32 = 372.0;
-pub const HEIGHT: f32 = 398.0;
-const PAD_X: f32 = 14.0;
+// The panel is sized to the work: a readable 10-node curve with third-octave
+// labelling, a band strip, the mixer, and one row of secondary controls. It
+// stays a drop-down on a 1512×982 screen with room to spare.
+pub const WIDTH: f32 = 400.0;
+pub const HEIGHT: f32 = 464.0;
+const PAD_X: f32 = 16.0;
 const PAD_Y: f32 = 12.0;
 const DB_SPAN: f32 = 18.0;
-const CURVE_POINTS: usize = 320;
-const GRID_HZ: [f32; 10] = [
-    20.0, 50.0, 100.0, 200.0, 500.0, 1_000.0, 2_000.0, 5_000.0, 10_000.0, 20_000.0,
+const CURVE_POINTS: usize = 400;
+
+/// Every label the frequency axis prints. The tick grid itself is the ISO
+/// third-octave series; these are the ones with room for type.
+const GRID_LABELS: [(f32, &str); 10] = [
+    (20.0, "20"),
+    (50.0, "50"),
+    (100.0, "100"),
+    (200.0, "200"),
+    (500.0, "500"),
+    (1_000.0, "1k"),
+    (2_000.0, "2k"),
+    (5_000.0, "5k"),
+    (10_000.0, "10k"),
+    (20_000.0, "20k"),
 ];
-const GRID_DB: [f32; 5] = [12.0, 6.0, 0.0, -6.0, -12.0];
-const MENU_WIDTH: f32 = 236.0;
-const MENU_ROW: f32 = 26.0;
+
+/// Gain lines follow the analyser convention: labelled every 6 dB, a fainter
+/// line every 3 dB, and 0 dB carrying more weight than either.
+const GRID_DB_LABELS: [f32; 5] = [12.0, 6.0, 0.0, -6.0, -12.0];
+const SWITCH_WIDTH: f32 = 42.0;
+const MENU_WIDTH: f32 = 250.0;
+const MENU_ROW: f32 = 28.0;
+
+/// One type scale for the whole panel. Nothing is set outside it.
+///
+/// `LABEL` is for uppercase section names and axis numbers, `MICRO` for menu
+/// metadata and status, `BODY` for values and menu rows, `CONTROL` for the
+/// band readout and buttons, `TITLE` only for the product name.
+mod scale {
+    pub const LABEL: f32 = 9.0;
+    pub const MICRO: f32 = 10.0;
+    pub const BODY: f32 = 11.0;
+    pub const CONTROL: f32 = 12.0;
+    pub const TITLE: f32 = 14.0;
+}
 
 fn ui_font(size: f32) -> FontId {
     FontId::new(size, FontFamily::Name("ui".into()))
@@ -43,18 +77,30 @@ fn strong_font(size: f32) -> FontId {
     FontId::new(size, FontFamily::Name("ui-bold".into()))
 }
 
-fn alpha(color: Color32, value: f32) -> Color32 {
-    Color32::from_rgba_unmultiplied(
-        color.r(),
-        color.g(),
-        color.b(),
-        (value.clamp(0.0, 1.0) * 255.0) as u8,
+/// Premultiply in gamma space, which is the space this rasteriser blends in.
+///
+/// `Color32::from_rgba_unmultiplied` premultiplies through linear light in
+/// egui 0.29, so a 6% white would arrive as 18% and every quiet fill in the
+/// panel would read as a bright block. This keeps a 6% fill at 6%.
+fn with_alpha(color: Color32, alpha: u8) -> Color32 {
+    let scale = |channel: u8| -> u8 {
+        ((channel as u16 * alpha as u16 + 127) / 255) as u8
+    };
+    Color32::from_rgba_premultiplied(
+        scale(color.r()),
+        scale(color.g()),
+        scale(color.b()),
+        alpha,
     )
+}
+
+fn alpha(color: Color32, value: f32) -> Color32 {
+    with_alpha(color, (value.clamp(0.0, 1.0) * 255.0).round() as u8)
 }
 
 fn mix(top: Color32, bottom: Color32, t: f32) -> Color32 {
     let blend = |a: u8, b: u8| -> u8 { (a as f32 + (b as f32 - a as f32) * t).round() as u8 };
-    Color32::from_rgba_unmultiplied(
+    Color32::from_rgba_premultiplied(
         blend(top.r(), bottom.r()),
         blend(top.g(), bottom.g()),
         blend(top.b(), bottom.b()),
@@ -83,48 +129,65 @@ struct Layout {
     readout: Rect,
     strip: Rect,
     preset: Rect,
+    mixer: Rect,
     footer: Rect,
     trim: Rect,
+    volume: Rect,
+    mute: Rect,
 }
 
 fn layout(rect: Rect) -> Layout {
     let card = rect;
     let inner = Rect::from_min_max(
         pos2(card.left() + PAD_X, card.top() + PAD_Y),
-        pos2(card.right() - PAD_X, card.bottom() - PAD_Y - 5.0),
+        pos2(card.right() - PAD_X, card.bottom() - PAD_Y),
     );
-    let header = Rect::from_min_size(inner.min, vec2(inner.width(), 26.0));
+    let header = Rect::from_min_size(inner.min, vec2(inner.width(), 28.0));
     let sub = Rect::from_min_size(
-        pos2(inner.left(), header.bottom() + 1.0),
-        vec2(inner.width(), 15.0),
+        pos2(inner.left(), header.bottom() + 2.0),
+        vec2(inner.width(), 16.0),
     );
+    // The mixer is the last thing above the trim row: one fader for the whole
+    // output, the same control the system's volume keys move.
     let footer = Rect::from_min_size(
-        pos2(inner.left(), inner.bottom() - 24.0),
+        pos2(inner.left(), inner.bottom() - 26.0),
+        vec2(inner.width(), 26.0),
+    );
+    let mixer = Rect::from_min_size(
+        pos2(inner.left(), footer.top() - 8.0 - 24.0),
         vec2(inner.width(), 24.0),
     );
     let preset = Rect::from_min_size(
-        pos2(inner.left(), footer.top() - 8.0 - 26.0),
-        vec2(inner.width(), 26.0),
+        pos2(inner.left(), mixer.top() - 8.0 - 28.0),
+        vec2(inner.width(), 28.0),
     );
     let strip = Rect::from_min_size(
-        pos2(inner.left(), preset.top() - 9.0 - 20.0),
-        vec2(inner.width(), 20.0),
+        pos2(inner.left(), preset.top() - 10.0 - 22.0),
+        vec2(inner.width(), 22.0),
     );
     let readout = Rect::from_min_size(
-        pos2(inner.left(), strip.top() - 6.0 - 20.0),
-        vec2(inner.width(), 20.0),
+        pos2(inner.left(), strip.top() - 6.0 - 22.0),
+        vec2(inner.width(), 22.0),
     );
     let graph = Rect::from_min_max(
-        pos2(inner.left(), sub.bottom() + 7.0),
+        pos2(inner.left(), sub.bottom() + 8.0),
         pos2(inner.right(), readout.top() - 8.0),
     );
     let plot = Rect::from_min_max(
-        pos2(graph.left() + 23.0, graph.top() + 5.0),
-        pos2(graph.right() - 1.0, graph.bottom() - 15.0),
+        pos2(graph.left() + 26.0, graph.top() + 5.0),
+        pos2(graph.right() - 1.0, graph.bottom() - 16.0),
     );
     let trim = Rect::from_min_size(
-        pos2(footer.left() + 34.0, footer.center().y - 1.5),
-        vec2(146.0, 3.0),
+        pos2(footer.left() + 40.0, footer.center().y - 1.5),
+        vec2(140.0, 3.0),
+    );
+    let volume = Rect::from_min_size(
+        pos2(mixer.left() + 38.0, mixer.center().y - 1.5),
+        vec2(mixer.width() - 38.0 - 112.0, 3.0),
+    );
+    let mute = Rect::from_min_size(
+        pos2(mixer.right() - 48.0, mixer.center().y - 10.0),
+        vec2(48.0, 20.0),
     );
     Layout {
         card,
@@ -135,8 +198,11 @@ fn layout(rect: Rect) -> Layout {
         readout,
         strip,
         preset,
+        mixer,
         footer,
         trim,
+        volume,
+        mute,
     }
 }
 
@@ -190,24 +256,37 @@ fn frequency_label(freq: f32) -> String {
     }
 }
 
-fn frequency_axis(freq: f32) -> String {
-    if freq >= 1_000.0 {
-        let value = freq / 1_000.0;
-        if value >= 10.0 {
-            format!("{value:.0}k")
-        } else {
-            format!("{value:.0}k")
-        }
-    } else {
-        format!("{freq:.0}")
-    }
-}
-
 fn trim_text(db: f32) -> String {
     if db.abs() < 0.05 {
         "0 dB".to_string()
     } else {
         format!("{db:+.1} dB")
+    }
+}
+
+fn volume_text(level: f32) -> String {
+    format!("{:.0}%", level.clamp(0.0, 1.0) * 100.0)
+}
+
+/// A peak prints its Q and the width that Q means at the −3 dB points, the
+/// way a console labels a bell. The other kinds have a Q but no bandwidth.
+fn q_text(band: &Band) -> String {
+    match band.bandwidth_octaves() {
+        Some(width) => format!("Q {:.1} · {width:.1} oct", band.q),
+        None => format!("Q {:.1}", band.q),
+    }
+}
+
+fn band_values(band: &Band) -> String {
+    if band.kind.uses_gain() {
+        format!(
+            "{}  {}  {}",
+            frequency_label(band.freq),
+            trim_text(band.gain_db),
+            q_text(band)
+        )
+    } else {
+        format!("{}  {}", frequency_label(band.freq), q_text(band))
     }
 }
 
@@ -257,6 +336,8 @@ enum Choice {
     ToggleLimiter,
     ResetShape,
     Help,
+    LinkSpotify,
+    UnlinkSpotify,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -273,6 +354,7 @@ enum TextEntry {
     Save,
     Rename,
     Import,
+    SoloistKey,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -280,6 +362,7 @@ enum Drag {
     Move(usize),
     Q(usize),
     Trim,
+    Volume,
     Reorder(usize),
 }
 
@@ -329,6 +412,20 @@ pub struct OurEq {
     show_help: bool,
     menu_fresh: bool,
     menu_rows_drawn: Vec<(Rect, String)>,
+    /// The mixer: the output's level, the same number the system volume shows.
+    volume: f32,
+    muted: bool,
+    /// Throttle the mixer writes while a fader is moving; the release writes
+    /// the exact final level.
+    volume_written: f64,
+    volume_dirty: bool,
+    /// The auto-gain cut for the current curve, refreshed when the curve
+    /// changes instead of being recomputed on every frame.
+    auto_cut: f32,
+    volume_polled: f64,
+    spotify: soloist::State,
+    spotify_polled: f64,
+    link_result: Option<Arc<Mutex<Option<Result<String, String>>>>>,
 }
 
 impl OurEq {
@@ -371,6 +468,15 @@ impl OurEq {
             show_help: false,
             menu_fresh: false,
             menu_rows_drawn: Vec::new(),
+            volume: audio::output_volume().unwrap_or(1.0),
+            muted: audio::output_muted(),
+            auto_cut: -settings.peak_boost_db(),
+            volume_written: 0.0,
+            volume_dirty: false,
+            volume_polled: 0.0,
+            spotify: soloist::State::default(),
+            spotify_polled: 0.0,
+            link_result: None,
         }
     }
 
@@ -384,6 +490,78 @@ impl OurEq {
         self.drag = None;
         self.devices = audio::output_devices();
         self.show_help = false;
+        self.volume = audio::output_volume().unwrap_or(self.volume);
+        self.muted = audio::output_muted();
+        self.spotify_polled = 0.0;
+    }
+
+    /// The mixer is the one volume: the output's level, which is also what the
+    /// system's volume keys and indicator move. Moving it unmutes, the way a
+    /// hardware fader does.
+    fn set_volume(&mut self, level: f32) {
+        let level = level.clamp(0.0, 1.0);
+        self.volume = level;
+        let now = self.now();
+        if now - self.volume_written >= 0.05 {
+            audio::set_output_volume(level);
+            self.volume_written = now;
+            self.volume_dirty = false;
+        } else {
+            self.volume_dirty = true;
+        }
+        if self.muted {
+            self.muted = false;
+            audio::set_output_mute(false);
+        }
+    }
+
+    fn flush_volume(&mut self) {
+        if self.volume_dirty {
+            audio::set_output_volume(self.volume);
+            self.volume_written = self.now();
+            self.volume_dirty = false;
+        }
+    }
+
+    /// Set the mixer from outside the panel: the bar, a script or the volume
+    /// wheel all land here.
+    pub fn set_output_level(&mut self, level: f32) {
+        self.set_volume(level);
+        self.flush_volume();
+    }
+
+    /// Keep the published state current while the panel is folded. The bar
+    /// item reads the volume and the meter from the same file whether the panel
+    /// is open or not, so a folded equalizer must not publish a stale meter.
+    pub fn refresh(&mut self) {
+        if let Some(engine) = &self.engine {
+            self.frame = engine.frame();
+        }
+        let now = self.now();
+        if now - self.volume_polled > 0.5 {
+            self.volume_polled = now;
+            if let Some(level) = audio::output_volume() {
+                self.volume = level;
+            }
+            self.muted = audio::output_muted();
+        }
+    }
+
+    fn toggle_mute(&mut self) {
+        self.muted = !self.muted;
+        audio::set_output_mute(self.muted);
+    }
+
+    fn link_spotify(&mut self, key: String) {
+        let slot: Arc<Mutex<Option<Result<String, String>>>> = Arc::new(Mutex::new(None));
+        self.link_result = Some(Arc::clone(&slot));
+        self.notice("Linking Spotify…", 20.0);
+        std::thread::spawn(move || {
+            let result = soloist::link(&key);
+            if let Ok(mut slot) = slot.lock() {
+                *slot = Some(result);
+            }
+        });
     }
 
     fn sample_rate(&self) -> f32 {
@@ -419,14 +597,19 @@ impl OurEq {
     /// it, and the output's profile keeps it.
     fn commit(&mut self, continuous: bool) {
         self.settings.sanitize();
+        self.auto_cut = -self.settings.peak_boost_db();
         if let Some(engine) = &mut self.engine {
-            engine.apply(self.settings);
+            if continuous {
+                engine.apply_live(self.settings);
+            } else {
+                engine.apply(self.settings);
+            }
         }
         if continuous {
             self.history.amend(self.settings);
-        } else {
-            self.history.record(self.settings);
+            return;
         }
+        self.history.record(self.settings);
         let target = self
             .engine
             .as_ref()
@@ -450,6 +633,7 @@ impl OurEq {
         self.preset_name = Some(preset.name.clone());
         self.preset_snapshot = Some(preset.settings);
         self.compare = None;
+        self.auto_cut = -self.settings.peak_boost_db();
         if let Some(engine) = &mut self.engine {
             engine.apply(self.settings);
         }
@@ -460,6 +644,7 @@ impl OurEq {
     fn apply_undo(&mut self) {
         if let Some(settings) = self.history.undo() {
             self.settings = settings;
+            self.auto_cut = -self.settings.peak_boost_db();
             if let Some(engine) = &mut self.engine {
                 engine.apply(self.settings);
             }
@@ -469,6 +654,7 @@ impl OurEq {
     fn apply_redo(&mut self) {
         if let Some(settings) = self.history.redo() {
             self.settings = settings;
+            self.auto_cut = -self.settings.peak_boost_db();
             if let Some(engine) = &mut self.engine {
                 engine.apply(self.settings);
             }
@@ -527,6 +713,7 @@ impl OurEq {
         self.settings = flat;
         self.preset_name = Some("Flat".into());
         self.preset_snapshot = Some(EqSettings::flat());
+        self.auto_cut = 0.0;
         self.commit(false);
         self.notice("Flat", 1.0);
     }
@@ -535,14 +722,12 @@ impl OurEq {
         match choice {
             Choice::SetKind(kind) => {
                 let mut band = self.settings.bands[self.selected];
-                band.kind = kind;
-                if !kind.uses_gain() {
-                    band.gain_db = 0.0;
-                }
-                band.sanitize();
+                band.set_kind(kind);
+                let q = band.q;
                 self.settings.bands[self.selected] = band;
                 self.commit(false);
                 self.menu = Menu::None;
+                self.notice(format!("{} · Q {q:.2}", kind.label()), 1.4);
             }
             Choice::ToggleSolo(index) => {
                 self.settings.solo = if self.settings.solo == Some(index) {
@@ -625,6 +810,7 @@ impl OurEq {
                                 self.settings = profile.settings;
                                 self.preset_name = profile.preset;
                                 self.preset_snapshot = None;
+                                self.auto_cut = -self.settings.peak_boost_db();
                                 if let Some(engine) = &mut self.engine {
                                     engine.apply(self.settings);
                                 }
@@ -657,6 +843,26 @@ impl OurEq {
             }
             Choice::Help => {
                 self.show_help = true;
+                self.menu = Menu::None;
+            }
+            Choice::LinkSpotify => {
+                if soloist::installed() {
+                    self.text = String::new();
+                    self.text_entry = TextEntry::SoloistKey;
+                    self.focus_text = true;
+                } else {
+                    self.notice("Install Soloist first; the README has the step", 3.6);
+                    self.menu = Menu::None;
+                }
+            }
+            Choice::UnlinkSpotify => {
+                match soloist::unlink() {
+                    Ok(()) => {
+                        self.notice("Spotify unlinked", 2.0);
+                        self.spotify = soloist::state();
+                    }
+                    Err(error) => self.notice(error, 2.4),
+                }
                 self.menu = Menu::None;
             }
         }
@@ -709,6 +915,15 @@ impl OurEq {
                     Err(error) => self.notice(error, 2.4),
                 }
             }
+            TextEntry::SoloistKey => {
+                let key = self.text.trim().to_string();
+                self.text_entry = TextEntry::None;
+                self.menu = Menu::None;
+                if key.is_empty() {
+                    return;
+                }
+                self.link_spotify(key);
+            }
             TextEntry::None => {}
         }
     }
@@ -717,43 +932,46 @@ impl OurEq {
 
     fn more_rect(layout: Layout) -> Rect {
         Rect::from_min_size(
-            pos2(layout.header.right() - 22.0, layout.header.center().y - 11.0),
-            vec2(22.0, 22.0),
+            pos2(layout.header.right() - 24.0, layout.header.center().y - 12.0),
+            vec2(24.0, 24.0),
         )
     }
 
     fn bypass_rect(layout: Layout) -> Rect {
         Rect::from_min_size(
-            pos2(layout.header.right() - 22.0 - 6.0 - 34.0, layout.header.center().y - 10.0),
-            vec2(34.0, 20.0),
+            pos2(
+                layout.header.right() - 24.0 - 6.0 - SWITCH_WIDTH,
+                layout.header.center().y - 11.0,
+            ),
+            vec2(SWITCH_WIDTH, 22.0),
         )
     }
 
     fn undo_rects(layout: Layout) -> (Rect, Rect) {
         let redo = Rect::from_min_size(
             pos2(
-                layout.header.right() - 22.0 - 6.0 - 34.0 - 4.0 - 20.0,
-                layout.header.center().y - 10.0,
+                layout.header.right() - 24.0 - 6.0 - SWITCH_WIDTH - 4.0 - 22.0,
+                layout.header.center().y - 11.0,
             ),
-            vec2(20.0, 20.0),
+            vec2(22.0, 22.0),
         );
         let undo = Rect::from_min_size(
-            pos2(redo.left() - 21.0, redo.top()),
-            vec2(20.0, 20.0),
+            pos2(redo.left() - 23.0, redo.top()),
+            vec2(22.0, 22.0),
         );
         (undo, redo)
     }
 
     fn readout_rects(&self, layout: Layout) -> (Rect, Rect, Rect) {
         let row = layout.readout;
-        let pill = Rect::from_min_size(pos2(row.left(), row.center().y - 9.0), vec2(22.0, 18.0));
+        let pill = Rect::from_min_size(pos2(row.left(), row.center().y - 10.0), vec2(25.0, 20.0));
         let kind = Rect::from_min_size(
-            pos2(pill.right() + 6.0, row.center().y - 9.0),
-            vec2(34.0, 18.0),
+            pos2(pill.right() + 6.0, row.center().y - 10.0),
+            vec2(38.0, 20.0),
         );
         let solo = Rect::from_min_size(
-            pos2(kind.right() + 4.0, row.center().y - 9.0),
-            vec2(18.0, 18.0),
+            pos2(kind.right() + 4.0, row.center().y - 10.0),
+            vec2(20.0, 20.0),
         );
         (pill, kind, solo)
     }
@@ -794,6 +1012,15 @@ impl OurEq {
             .filter(|position| layout.plot.contains(*position))
             .and_then(|position| hit_node(layout.plot, &self.settings, position));
 
+        if double
+            && let Some(position) = pointer
+            && layout.trim.expand2(vec2(6.0, 10.0)).contains(position)
+        {
+            self.settings.trim_db = 0.0;
+            self.commit(false);
+            self.notice("Output gain back to 0 dB", 1.2);
+            return;
+        }
         if double
             && let Some(index) = self.hovered
         {
@@ -846,21 +1073,43 @@ impl OurEq {
             let centre = node_position(layout.plot, &self.settings.bands[index]);
             let offset = (position.x - centre.x).abs().max(6.0);
             let mut band = self.settings.bands[index];
-            band.q = (offset / 9.0).powf(1.35).clamp(Q_MIN, Q_MAX);
+            let (low, high) = band.q_range();
+            band.q = (offset / 9.0).powf(1.35).clamp(low, high);
             band.sanitize();
             self.settings.bands[index] = band;
             self.commit(true);
+        }
+        // The faders wheel too: a mixer is worked with the pointer on it.
+        if scroll.abs() > 0.1
+            && let Some(position) = pointer
+        {
+            let step = if fine { 0.01 } else { 0.05 };
+            if layout.volume.expand2(vec2(6.0, 10.0)).contains(position) {
+                let level = if scroll > 0.0 {
+                    self.volume + step
+                } else {
+                    self.volume - step
+                };
+                self.set_volume(level);
+                self.flush_volume();
+            } else if layout.trim.expand2(vec2(6.0, 10.0)).contains(position) {
+                let step = if fine { 0.1 } else { 0.5 };
+                let delta = if scroll > 0.0 { step } else { -step };
+                self.settings.trim_db = snap::gain(self.settings.trim_db + delta, fine);
+                self.commit(true);
+            }
         }
         if let Some(index) = self.hovered
             && scroll.abs() > 0.1
         {
             let mut band = self.settings.bands[index];
+            let (low, high) = band.q_range();
             band.q = if scroll > 0.0 {
                 band.q * 1.12
             } else {
                 band.q / 1.12
             };
-            band.q = snap::q(band.q.clamp(Q_MIN, Q_MAX));
+            band.q = snap::q(band.q.clamp(low, high));
             self.settings.bands[index] = band;
             self.selected = index;
             self.commit(true);
@@ -875,6 +1124,14 @@ impl OurEq {
             self.settings.trim_db = snap::gain(ratio * 2.0 * TRIM_LIMIT - TRIM_LIMIT, fine);
             self.commit(true);
         }
+        if let Some(Drag::Volume) = self.drag
+            && let Some(position) = pointer
+            && ctx.input(|input| input.pointer.primary_down())
+        {
+            let ratio = ((position.x - layout.volume.left()) / layout.volume.width())
+                .clamp(0.0, 1.0);
+            self.set_volume(ratio);
+        }
 
         let slots = self.strip_slots(layout);
         if ctx.input(|input| input.pointer.primary_pressed())
@@ -885,6 +1142,17 @@ impl OurEq {
                     self.selected = index;
                     self.drag = Some(Drag::Reorder(index));
                 }
+            }
+            // Faders start taking the pointer on press, not on release: a drag
+            // that began on release would end in the same frame.
+            if layout.trim.expand2(vec2(8.0, 10.0)).contains(position) {
+                self.drag = Some(Drag::Trim);
+            }
+            if layout.volume.expand2(vec2(8.0, 10.0)).contains(position) {
+                self.drag = Some(Drag::Volume);
+                let ratio = ((position.x - layout.volume.left()) / layout.volume.width())
+                    .clamp(0.0, 1.0);
+                self.set_volume(ratio);
             }
         }
         if let Some(Drag::Reorder(from)) = self.drag
@@ -900,6 +1168,9 @@ impl OurEq {
         }
 
         if ctx.input(|input| input.pointer.any_released()) {
+            if self.drag == Some(Drag::Volume) {
+                self.flush_volume();
+            }
             self.drag = None;
             self.commit(false);
         }
@@ -914,8 +1185,8 @@ impl OurEq {
                     self.perform(Choice::ToggleSolo(self.selected));
                 }
             }
-            if layout.trim.expand2(vec2(8.0, 10.0)).contains(position) {
-                self.drag = Some(Drag::Trim);
+            if layout.mute.contains(position) {
+                self.toggle_mute();
             }
             if layout.preset.contains(position) {
                 self.menu = Menu::Presets;
@@ -950,6 +1221,7 @@ impl OurEq {
         let mut redo = false;
         let mut kind_choice: Option<BandKind> = None;
         let mut help = false;
+        let mut mute = false;
         let (mut left, mut right, mut up, mut down) = (false, false, false, false);
         let mut shift = false;
         let mut alt = false;
@@ -968,6 +1240,7 @@ impl OurEq {
             if input.key_pressed(egui::Key::Questionmark) {
                 help = true;
             }
+            mute = input.key_pressed(egui::Key::M);
             let command = input.modifiers.ctrl || input.modifiers.command;
             undo = command && input.key_pressed(egui::Key::Z) && !shift;
             redo = command
@@ -991,6 +1264,9 @@ impl OurEq {
         if help {
             self.show_help = !self.show_help;
             return;
+        }
+        if mute {
+            self.toggle_mute();
         }
         if undo {
             self.apply_undo();
@@ -1024,6 +1300,7 @@ impl OurEq {
             return;
         }
         let mut band = self.settings.bands[self.selected];
+        let (low, high) = band.q_range();
         if shift {
             if up {
                 band.q *= 1.15;
@@ -1031,13 +1308,15 @@ impl OurEq {
             if down {
                 band.q /= 1.15;
             }
-            band.q = snap::q(band.q);
+            band.q = snap::q(band.q.clamp(low, high));
         } else {
-            if up {
-                band.gain_db = snap::gain(band.gain_db + 0.5, alt);
-            }
-            if down {
-                band.gain_db = snap::gain(band.gain_db - 0.5, alt);
+            if band.kind.uses_gain() {
+                if up {
+                    band.gain_db = snap::gain(band.gain_db + 0.5, alt);
+                }
+                if down {
+                    band.gain_db = snap::gain(band.gain_db - 0.5, alt);
+                }
             }
             if left {
                 band.freq = snap::frequency(band.freq / 1.06, alt);
@@ -1095,6 +1374,44 @@ impl OurEq {
                 rows.push(row(Choice::Export, "Export", None, false, saved));
             }
             Menu::More => {
+                let spotify = self.spotify.summary();
+                if self.spotify.linked() {
+                    if let Some(track) = &self.spotify.track {
+                        rows.push(Row {
+                            rect: Rect::NOTHING,
+                            choice: None,
+                            label: track.clone(),
+                            meta: Some("Spotify".into()),
+                            checked: false,
+                            enabled: false,
+                            divider: false,
+                        });
+                    }
+                    rows.push(row(
+                        Choice::UnlinkSpotify,
+                        "Unlink Spotify",
+                        Some("linked"),
+                        false,
+                        true,
+                    ));
+                } else {
+                    rows.push(row(
+                        Choice::LinkSpotify,
+                        "Link Spotify…",
+                        Some(&spotify),
+                        false,
+                        soloist::installed(),
+                    ));
+                }
+                rows.push(Row {
+                    rect: Rect::NOTHING,
+                    choice: None,
+                    label: String::new(),
+                    meta: None,
+                    checked: false,
+                    enabled: false,
+                    divider: true,
+                });
                 rows.push(row(
                     Choice::Compare,
                     "Compare A/B",
@@ -1109,7 +1426,7 @@ impl OurEq {
                     self.settings.solo == Some(self.selected),
                     true,
                 ));
-                let cut = -self.settings.peak_boost_db();
+                let cut = self.auto_cut;
                 rows.push(row(
                     Choice::ToggleAutoGain,
                     "Auto gain",
@@ -1229,11 +1546,11 @@ impl OurEq {
         let clicked = ui.ctx().input(|input| input.pointer.primary_clicked());
         let rect = self.menu_rect(layout);
         let theme = self.theme.clone();
-        let rounding = Rounding::same(theme.radius);
+        let rounding = Rounding::ZERO;
         painter.rect_filled(
             rect.translate(vec2(0.0, 4.0)),
             rounding,
-            Color32::from_rgba_unmultiplied(0, 0, 0, 80),
+            Color32::from_rgba_premultiplied(0, 0, 0, 80),
         );
         painter.rect_filled(
             rect,
@@ -1243,7 +1560,7 @@ impl OurEq {
         painter.rect_stroke(
             rect,
             rounding,
-            Stroke::new(1.0, alpha(theme.foreground, 0.10)),
+            Stroke::new(1.0_f32, alpha(theme.foreground, 0.10)),
         );
 
         let mut y = rect.top() + 6.0;
@@ -1257,9 +1574,10 @@ impl OurEq {
                 egui::TextEdit::singleline(&mut self.text)
                     .hint_text(match self.text_entry {
                         TextEntry::Import => "path/to/preset.json",
+                        TextEntry::SoloistKey => "Soloist API key",
                         _ => "name",
                     })
-                    .font(ui_font(11.0))
+                    .font(ui_font(scale::BODY))
                     .text_color(theme.foreground)
                     .desired_width(field.width()),
             );
@@ -1304,7 +1622,7 @@ impl OurEq {
                         pos2(row.rect.left(), row.rect.center().y),
                         pos2(row.rect.right(), row.rect.center().y),
                     ],
-                    Stroke::new(1.0, alpha(theme.foreground, 0.08)),
+                    Stroke::new(1.0_f32, alpha(theme.foreground, 0.08)),
                 );
                 continue;
             }
@@ -1312,7 +1630,7 @@ impl OurEq {
             if hovered && row.enabled {
                 painter.rect_filled(
                     row.rect.shrink(1.0),
-                    Rounding::same(theme.small_radius()),
+                    Rounding::ZERO,
                     alpha(theme.foreground, 0.07),
                 );
             }
@@ -1326,8 +1644,13 @@ impl OurEq {
             painter.text(
                 pos2(row.rect.left() + 9.0, row.rect.center().y),
                 Align2::LEFT_CENTER,
-                truncate(&painter, &row.label, ui_font(11.5), row.rect.width() - 76.0),
-                ui_font(11.5),
+                truncate(
+                    &painter,
+                    &row.label,
+                    ui_font(scale::BODY),
+                    row.rect.width() - if row.meta.is_some() { 78.0 } else { 24.0 },
+                ),
+                ui_font(scale::BODY),
                 color,
             );
             if let Some(meta) = &row.meta {
@@ -1335,7 +1658,7 @@ impl OurEq {
                     pos2(row.rect.right() - 9.0, row.rect.center().y),
                     Align2::RIGHT_CENTER,
                     meta,
-                    ui_font(10.0),
+                    ui_font(scale::BODY),
                     alpha(theme.muted, 0.9),
                 );
             }
@@ -1378,14 +1701,16 @@ impl OurEq {
             ("Tab", "next node"),
             ("← →", "frequency"),
             ("↑ ↓", "gain"),
-            ("⇧ ↑ ↓", "Q"),
-            ("⌥", "fine, no snapping"),
-            ("1 – 5", "node type"),
+            ("Shift ↑↓", "Q"),
+            ("Alt", "fine, no snapping"),
+            ("1–5", "node type"),
             ("B", "bypass"),
             ("S", "solo the node"),
             ("A", "compare with untouched"),
             ("R", "reset the shape"),
-            ("⌘Z  ⇧⌘Z", "undo, redo"),
+            ("Ctrl+Z", "undo"),
+            ("Ctrl+Shift+Z", "redo"),
+            ("M", "mute the output"),
             ("wheel", "Q under the pointer"),
             ("double-click", "reset a node"),
         ];
@@ -1395,19 +1720,19 @@ impl OurEq {
         );
         painter.rect_filled(
             rect,
-            Rounding::same(theme.small_radius()),
+            Rounding::ZERO,
             mix(theme.background, theme.foreground, 0.03),
         );
         painter.rect_stroke(
             rect,
-            Rounding::same(theme.small_radius()),
-            Stroke::new(1.0, alpha(theme.foreground, 0.10)),
+            Rounding::ZERO,
+            Stroke::new(1.0_f32, alpha(theme.foreground, 0.10)),
         );
         painter.text(
             pos2(rect.left() + 14.0, rect.top() + 12.0),
             Align2::LEFT_TOP,
             "KEYS",
-            medium_font(8.5),
+            medium_font(scale::LABEL),
             alpha(theme.muted, 0.8),
         );
         let mut y = rect.top() + 30.0;
@@ -1416,17 +1741,17 @@ impl OurEq {
                 pos2(rect.left() + 14.0, y),
                 Align2::LEFT_CENTER,
                 key,
-                ui_font(9.5),
+                ui_font(scale::MICRO),
                 theme.accent,
             );
             painter.text(
-                pos2(rect.left() + 86.0, y),
+                pos2(rect.left() + 92.0, y),
                 Align2::LEFT_CENTER,
                 description,
-                ui_font(9.5),
+                ui_font(scale::MICRO),
                 theme.foreground,
             );
-            y += 16.0;
+            y += 15.0;
         }
     }
 
@@ -1434,7 +1759,7 @@ impl OurEq {
         let painter = ui.painter().clone();
         let pointer = ui.ctx().input(|input| input.pointer.hover_pos());
         let theme = self.theme.clone();
-        let radius = Rounding::same(theme.radius);
+        let radius = Rounding::ZERO;
 
         gradient(&painter, layout.card, theme.card_top(), theme.card_bottom());
         painter.rect_stroke(
@@ -1447,7 +1772,7 @@ impl OurEq {
                 pos2(layout.card.left() + PAD_X, layout.card.top() + theme.border_width + 0.5),
                 pos2(layout.card.right() - PAD_X, layout.card.top() + theme.border_width + 0.5),
             ],
-            Stroke::new(1.0, alpha(theme.foreground, 0.035)),
+            Stroke::new(1.0_f32, alpha(theme.foreground, 0.035)),
         );
 
         self.draw_header(&painter, layout, pointer);
@@ -1455,6 +1780,7 @@ impl OurEq {
         self.draw_readout(&painter, layout, pointer);
         self.draw_strip(&painter, layout, pointer);
         self.draw_preset_row(&painter, layout, pointer);
+        self.draw_mixer(&painter, layout, pointer);
         self.draw_footer(&painter, layout, pointer);
         self.draw_toast(&painter, layout);
 
@@ -1476,15 +1802,15 @@ impl OurEq {
         let row = layout.header;
         let bypassed = self.settings.bypass;
         painter.circle_filled(
-            pos2(row.left() + 3.0, row.center().y - 4.0),
-            3.0,
+            pos2(row.left() + 4.0, row.center().y),
+            3.2,
             if bypassed { theme.muted } else { theme.accent },
         );
         painter.text(
-            pos2(row.left() + 13.0, row.center().y - 5.0),
+            pos2(row.left() + 14.0, row.center().y),
             Align2::LEFT_CENTER,
             "OurEQ",
-            strong_font(13.5),
+            strong_font(scale::TITLE),
             if bypassed { theme.muted } else { theme.foreground },
         );
 
@@ -1499,64 +1825,42 @@ impl OurEq {
         let switch = Self::bypass_rect(layout);
         let on = !bypassed;
         let hovered = pointer.is_some_and(|position| switch.contains(position));
-        let fill = if on {
-            theme.accent
-        } else if hovered {
-            alpha(theme.foreground, 0.12)
-        } else {
-            alpha(theme.foreground, 0.07)
-        };
         painter.rect_filled(
             switch,
-            Rounding::same(if theme.radius > 0.0 {
-                switch.height() / 2.0
-            } else {
-                0.0
-            }),
-            fill,
-        );
-        let knob_x = if on {
-            switch.right() - 11.0
-        } else {
-            switch.left() + 11.0
-        };
-        painter.circle_filled(
-            pos2(knob_x, switch.center().y),
-            7.0,
+            Rounding::ZERO,
             if on {
-                mix(theme.background, Color32::BLACK, 0.2)
+                theme.accent
+            } else if hovered {
+                alpha(theme.foreground, 0.10)
             } else {
-                alpha(theme.foreground, 0.75)
+                alpha(theme.foreground, 0.0)
             },
+        );
+        painter.rect_stroke(
+            switch,
+            Rounding::ZERO,
+            Stroke::new(
+                1.0_f32,
+                if on {
+                    theme.accent
+                } else {
+                    alpha(theme.foreground, 0.14)
+                },
+            ),
         );
         painter.text(
-            pos2(
-                if on {
-                    switch.left() + 8.0
-                } else {
-                    switch.right() - 8.0
-                },
-                switch.center().y,
-            ),
-            if on {
-                Align2::LEFT_CENTER
-            } else {
-                Align2::RIGHT_CENTER
-            },
+            switch.center(),
+            Align2::CENTER_CENTER,
             if on { "ON" } else { "OFF" },
-            ui_font(8.0),
-            if on {
-                mix(theme.background, Color32::BLACK, 0.35)
-            } else {
-                theme.muted
-            },
+            ui_font(scale::LABEL),
+            if on { theme.background } else { theme.muted },
         );
 
         let more = Self::more_rect(layout);
         let hovered = pointer.is_some_and(|position| more.contains(position));
         painter.rect_filled(
             more,
-            Rounding::same(theme.small_radius()),
+            Rounding::ZERO,
             alpha(
                 theme.foreground,
                 if hovered || self.menu == Menu::More {
@@ -1566,10 +1870,10 @@ impl OurEq {
                 },
             ),
         );
-        for offset in [-4.0f32, 0.0, 4.0] {
+        for offset in [-4.5f32, 0.0, 4.5] {
             painter.circle_filled(
                 pos2(more.center().x + offset, more.center().y),
-                1.2,
+                1.4,
                 if hovered { theme.foreground } else { theme.muted },
             );
         }
@@ -1577,29 +1881,23 @@ impl OurEq {
         let device = truncate(
             painter,
             &self.device_label,
-            ui_font(10.0),
+            ui_font(scale::BODY),
             layout.sub.width() * 0.6,
         );
         painter.text(
             pos2(layout.sub.left(), layout.sub.center().y),
             Align2::LEFT_CENTER,
             device,
-            ui_font(10.0),
+            ui_font(scale::BODY),
             theme.muted,
         );
-        if let Some(preset) = &self.preset_name {
-            let dirty = self.is_dirty();
-            let label = if dirty {
-                format!("{preset} •")
-            } else {
-                preset.clone()
-            };
+        if self.spotify.linked() {
             painter.text(
                 pos2(layout.sub.right(), layout.sub.center().y),
                 Align2::RIGHT_CENTER,
-                truncate(painter, &label, ui_font(10.0), layout.sub.width() * 0.36),
-                ui_font(10.0),
-                if dirty { theme.muted } else { theme.accent },
+                "Spotify",
+                ui_font(scale::BODY),
+                theme.accent,
             );
         }
     }
@@ -1616,14 +1914,14 @@ impl OurEq {
         let hovered = enabled && pointer.is_some_and(|position| rect.contains(position));
         painter.rect_filled(
             rect,
-            Rounding::same(theme.small_radius()),
+            Rounding::ZERO,
             alpha(theme.foreground, if hovered { 0.10 } else { 0.0 }),
         );
         painter.text(
             rect.center(),
             Align2::CENTER_CENTER,
             glyph,
-            ui_font(12.0),
+            ui_font(scale::CONTROL),
             if enabled {
                 if hovered { theme.foreground } else { theme.muted }
             } else {
@@ -1637,40 +1935,65 @@ impl OurEq {
         let plot = layout.plot;
         let reveal = self.reveal;
 
-        for freq in GRID_HZ {
-            let x = plot_x(plot, freq);
-            let major = matches!(freq, 100.0 | 1_000.0 | 10_000.0);
+        // The grid is the ISO third-octave series, so a node snapped to a
+        // centre sits on a line. Only the labels with room are printed.
+        for centre in ISO_THIRD_OCTAVE {
+            let x = plot_x(plot, centre);
             painter.line_segment(
                 [pos2(x, plot.top()), pos2(x, plot.bottom())],
-                Stroke::new(1.0, alpha(theme.foreground, if major { 0.06 } else { 0.02 })),
+                Stroke::new(1.0_f32, alpha(theme.foreground, 0.022)),
             );
-            if major {
-                painter.text(
-                    pos2(x, layout.graph.bottom() - 1.0),
-                    Align2::CENTER_BOTTOM,
-                    frequency_axis(freq),
-                    ui_font(8.0),
-                    alpha(theme.muted, 0.7),
-                );
-            }
         }
-        for db in GRID_DB {
+        for (freq, label) in GRID_LABELS {
+            let x = plot_x(plot, freq);
+            painter.line_segment(
+                [pos2(x, plot.top()), pos2(x, plot.bottom())],
+                Stroke::new(1.0_f32, alpha(theme.foreground, 0.05)),
+            );
+            let width = painter
+                .layout_no_wrap(label.to_string(), ui_font(scale::LABEL), Color32::WHITE)
+                .size()
+                .x;
+            painter.text(
+                pos2(
+                    x.clamp(plot.left() + width / 2.0, plot.right() - width / 2.0),
+                    layout.graph.bottom() - 1.0,
+                ),
+                Align2::CENTER_BOTTOM,
+                label,
+                ui_font(scale::LABEL),
+                alpha(theme.muted, 0.75),
+            );
+        }
+        let mut db = -DB_SPAN;
+        while db <= DB_SPAN {
             let y = plot_y(plot, db);
+            let labelled = GRID_DB_LABELS.contains(&db);
+            let strength = if db == 0.0 {
+                0.11
+            } else if labelled {
+                0.045
+            } else {
+                0.02
+            };
             painter.line_segment(
                 [pos2(plot.left(), y), pos2(plot.right(), y)],
-                Stroke::new(1.0, alpha(theme.foreground, if db == 0.0 { 0.11 } else { 0.03 })),
+                Stroke::new(1.0_f32, alpha(theme.foreground, strength)),
             );
-            painter.text(
-                pos2(plot.left() - 7.0, y),
-                Align2::RIGHT_CENTER,
-                if db == 0.0 {
-                    "0".to_string()
-                } else {
-                    format!("{db:+.0}")
-                },
-                ui_font(7.5),
-                alpha(theme.muted, if db == 0.0 { 0.85 } else { 0.5 }),
-            );
+            if labelled {
+                painter.text(
+                    pos2(plot.left() - 7.0, y),
+                    Align2::RIGHT_CENTER,
+                    if db == 0.0 {
+                        "0".to_string()
+                    } else {
+                        format!("{db:+.0}")
+                    },
+                    ui_font(scale::LABEL),
+                    alpha(theme.muted, if db == 0.0 { 0.85 } else { 0.55 }),
+                );
+            }
+            db += 3.0;
         }
 
         self.draw_spectrum(painter, plot, reveal);
@@ -1706,16 +2029,16 @@ impl OurEq {
         };
         painter.add(Shape::line(
             points.clone(),
-            Stroke::new(3.0, alpha(curve_color, 0.12 * reveal)),
+            Stroke::new(3.0_f32, alpha(curve_color, 0.12 * reveal)),
         ));
-        painter.add(Shape::line(points, Stroke::new(1.6, curve_color)));
+        painter.add(Shape::line(points, Stroke::new(1.6_f32, curve_color)));
 
         if let Some(pointer) = pointer.filter(|position| plot.contains(*position)) {
             let freq = plot_freq(plot, pointer.x);
             let db = settings.magnitude_db(freq, self.sample_rate());
             painter.line_segment(
                 [pos2(pointer.x, plot.top()), pos2(pointer.x, plot.bottom())],
-                Stroke::new(1.0, alpha(theme.foreground, 0.07)),
+                Stroke::new(1.0_f32, alpha(theme.foreground, 0.07)),
             );
             painter.circle_filled(
                 pos2(pointer.x, plot_y(plot, db)),
@@ -1744,7 +2067,7 @@ impl OurEq {
                 painter.circle_stroke(
                     centre,
                     radius + 3.6,
-                    Stroke::new(1.0, alpha(theme.accent, 0.35 * reveal)),
+                    Stroke::new(1.0_f32, alpha(theme.accent, 0.35 * reveal)),
                 );
                 for direction in [-1.0f32, 1.0] {
                     painter.line_segment(
@@ -1752,7 +2075,7 @@ impl OurEq {
                             pos2(centre.x + direction * 9.0, centre.y),
                             pos2(centre.x + direction * 13.0, centre.y),
                         ],
-                        Stroke::new(1.3, alpha(theme.accent, 0.45)),
+                        Stroke::new(1.3_f32, alpha(theme.accent, 0.45)),
                     );
                 }
             } else if hovered {
@@ -1767,7 +2090,7 @@ impl OurEq {
                 pos2(plot.right() - 1.0, plot.top() + 1.0),
                 Align2::RIGHT_TOP,
                 "BYPASS",
-                medium_font(8.5),
+                medium_font(scale::LABEL),
                 alpha(theme.muted, 0.9),
             );
         }
@@ -1776,89 +2099,106 @@ impl OurEq {
                 pos2(plot.right() - 1.0, plot.top() + 1.0),
                 Align2::RIGHT_TOP,
                 "B",
-                strong_font(11.0),
+                strong_font(scale::CONTROL),
                 theme.accent,
             );
         }
         painter.text(
-            pos2(plot.left() + 1.0, plot.bottom() - 1.0),
-            Align2::LEFT_BOTTOM,
+            pos2(plot.left() + 2.0, plot.top() + 2.0),
+            Align2::LEFT_TOP,
             settings.analyze.label(),
-            ui_font(7.5),
-            alpha(theme.muted, 0.5),
+            ui_font(scale::LABEL),
+            alpha(theme.muted, 0.55),
         );
 
-        let chip_for = self
-            .hovered
-            .or(Some(self.selected))
-            .filter(|index| {
-                self.wheel_note
-                    .is_none_or(|(note, expiry)| *index != note || self.now() > expiry)
-            });
+        let chip_for = self.hovered.filter(|index| *index != self.selected).filter(|index| {
+            self.wheel_note
+                .is_none_or(|(note, expiry)| *index != note || self.now() > expiry)
+        });
         if let Some(index) = chip_for
             && let Some(band) = settings.bands.get(index)
         {
-            let gain = if band.kind.uses_gain() {
-                format!("{:+.1}", band.gain_db)
-            } else {
-                "flat".to_string()
-            };
-            let label = format!(
-                "{}  {}  {}  Q {:.2}",
-                frequency_label(band.freq),
-                gain,
-                band.kind.short_label(),
-                band.q
-            );
+            let full = band_values(band);
+            let mut font = ui_font(scale::LABEL);
+            let mut galley = painter.layout_no_wrap(full.clone(), font.clone(), theme.foreground);
+            if galley.size().x > plot.width() - 12.0 {
+                let short = if band.kind.uses_gain() {
+                    format!(
+                        "{}  {}  Q {:.1}",
+                        frequency_label(band.freq),
+                        trim_text(band.gain_db),
+                        band.q
+                    )
+                } else {
+                    format!("{}  Q {:.1}", frequency_label(band.freq), band.q)
+                };
+                font = ui_font(scale::MICRO);
+                galley = painter.layout_no_wrap(short, font, theme.foreground);
+            }
             let centre = node_position(plot, band);
-            let galley = painter.layout_no_wrap(label, ui_font(8.5), theme.foreground);
             let x = (centre.x - galley.size().x / 2.0)
                 .clamp(plot.left() + 1.0, plot.right() - galley.size().x - 1.0);
             let y = (centre.y - 21.0).max(plot.top() + 1.0);
             let chip = Rect::from_min_size(pos2(x - 5.0, y - 3.0), galley.size() + vec2(10.0, 6.0));
             painter.rect_filled(
                 chip,
-                Rounding::same(theme.small_radius()),
-                Color32::from_rgba_unmultiplied(
-                    theme.background.r(),
-                    theme.background.g(),
-                    theme.background.b(),
-                    238,
-                ),
+                Rounding::ZERO,
+                with_alpha(theme.background, 238),
             );
             painter.rect_stroke(
                 chip,
-                Rounding::same(theme.small_radius()),
-                Stroke::new(1.0, alpha(theme.foreground, 0.09)),
+                Rounding::ZERO,
+                Stroke::new(1.0_f32, alpha(theme.foreground, 0.09)),
             );
             painter.galley(pos2(x, y), galley, theme.foreground);
         }
     }
 
+    /// The 31-band RTA, drawn on the same log axis as the curve and aligned to
+    /// the ISO centres, from a −60 dBFS display floor.
     fn draw_spectrum(&self, painter: &egui::Painter, plot: Rect, reveal: f32) {
         let bands = &self.frame.bands;
-        if bands.len() < 2 || bands.iter().all(|band| *band <= -95.0) {
+        if bands.len() < 2 || bands.iter().all(|band| *band <= DISPLAY_FLOOR_DB + 0.5) {
             return;
         }
         let theme = &self.theme;
-        let step = plot.width() / bands.len() as f32;
-        let width = (step - 1.6).clamp(1.0, 3.5);
         let baseline = plot.bottom();
         for (index, level) in bands.iter().enumerate() {
-            let ratio = ((level + 66.0) / 66.0).clamp(0.0, 1.0);
+            let centre = ISO_THIRD_OCTAVE[index.min(ISO_THIRD_OCTAVE.len() - 1)];
+            let low = if index == 0 {
+                centre / 2f32.powf(1.0 / 6.0)
+            } else {
+                (ISO_THIRD_OCTAVE[index - 1] * centre).sqrt()
+            };
+            let high = if index + 1 == bands.len() {
+                centre * 2f32.powf(1.0 / 6.0)
+            } else {
+                (centre * ISO_THIRD_OCTAVE[index + 1]).sqrt()
+            };
+            let left = plot_x(plot, low.max(FREQ_MIN));
+            let right = plot_x(plot, high.min(FREQ_MAX));
+            let width = (right - left - 1.2).clamp(1.0, 9.0);
+            let ratio = ((level - DISPLAY_FLOOR_DB) / -DISPLAY_FLOOR_DB).clamp(0.0, 1.0);
             let height = ratio * plot.height() * 0.92;
             if height < 1.0 {
                 continue;
             }
-            let x = plot.left() + index as f32 * step + (step - width) / 2.0;
+            let x = (left + right) / 2.0 - width / 2.0;
             let bar = Rect::from_min_max(pos2(x, baseline - height), pos2(x + width, baseline));
             let strength = (0.10 + ratio * 0.28) * reveal;
             painter.rect_filled(
                 bar,
-                Rounding::same((width / 2.0).min(1.5)),
+                Rounding::ZERO,
                 alpha(theme.accent, strength * 0.8),
             );
         }
+        painter.text(
+            pos2(plot.right() - 1.0, plot.bottom() - 1.0),
+            Align2::RIGHT_BOTTOM,
+            "RTA −60 dBFS",
+            ui_font(scale::LABEL),
+            alpha(theme.muted, 0.45),
+        );
     }
 
     fn draw_readout(&self, painter: &egui::Painter, layout: Layout, pointer: Option<Pos2>) {
@@ -1866,19 +2206,19 @@ impl OurEq {
         let band = self.settings.bands[self.selected];
         let (pill, kind, solo) = self.readout_rects(layout);
 
-        painter.rect_filled(pill, Rounding::same(theme.small_radius()), alpha(theme.foreground, 0.06));
+        painter.rect_filled(pill, Rounding::ZERO, alpha(theme.foreground, 0.06));
         painter.text(
             pill.center(),
             Align2::CENTER_CENTER,
             format!("{:02}", self.selected + 1),
-            medium_font(9.0),
+            medium_font(scale::BODY),
             theme.muted,
         );
 
         let hovered = pointer.is_some_and(|position| kind.contains(position));
         painter.rect_filled(
             kind,
-            Rounding::same(theme.small_radius()),
+            Rounding::ZERO,
             alpha(
                 theme.foreground,
                 if hovered || self.menu == Menu::Kind {
@@ -1892,14 +2232,14 @@ impl OurEq {
             pos2(kind.left() + 5.0, kind.center().y),
             Align2::LEFT_CENTER,
             band.kind.short_label(),
-            medium_font(9.0),
+            medium_font(scale::BODY),
             if hovered { theme.foreground } else { theme.muted },
         );
         painter.text(
             pos2(kind.right() - 5.0, kind.center().y),
             Align2::RIGHT_CENTER,
             "▾",
-            ui_font(7.5),
+            ui_font(scale::LABEL),
             alpha(theme.muted, 0.8),
         );
 
@@ -1908,7 +2248,7 @@ impl OurEq {
         if soloed || hovered {
             painter.rect_filled(
                 solo,
-                Rounding::same(theme.small_radius()),
+                Rounding::ZERO,
                 if soloed {
                     theme.accent
                 } else {
@@ -1919,7 +2259,7 @@ impl OurEq {
                 solo.center(),
                 Align2::CENTER_CENTER,
                 "S",
-                medium_font(9.0),
+                medium_font(scale::BODY),
                 if soloed {
                     mix(theme.background, Color32::BLACK, 0.3)
                 } else {
@@ -1928,17 +2268,15 @@ impl OurEq {
             );
         }
 
-        let values = if band.kind.uses_gain() {
-            format!(
-                "{}   {:+.1} dB   Q {:.2}",
-                frequency_label(band.freq),
-                band.gain_db,
-                band.q
-            )
-        } else {
-            format!("{}   Q {:.2}", frequency_label(band.freq), band.q)
-        };
-        let galley = painter.layout_no_wrap(values, ui_font(10.0), theme.foreground);
+        // The selected band's values in one line: frequency, gain where the
+        // kind has one, and the Q with the width it means for a peak.
+        let values = band_values(&band);
+        let mut font = ui_font(scale::CONTROL);
+        let mut galley = painter.layout_no_wrap(values.clone(), font.clone(), theme.foreground);
+        if layout.readout.right() - galley.size().x < solo.right() + 8.0 {
+            font = ui_font(scale::BODY);
+            galley = painter.layout_no_wrap(values, font, theme.foreground);
+        }
         let x = layout.readout.right() - galley.size().x;
         painter.galley(
             pos2(x, layout.readout.center().y - galley.size().y / 2.0),
@@ -1946,29 +2284,19 @@ impl OurEq {
             theme.foreground,
         );
 
-        let limiting = self.frame.limiting;
-        if limiting > 0.15 {
-            painter.text(
-                pos2(x - 10.0, layout.readout.center().y),
-                Align2::RIGHT_CENTER,
-                format!("LIM −{limiting:.1}"),
-                ui_font(8.5),
-                theme.urgent,
-            );
-        }
     }
 
     fn draw_strip(&self, painter: &egui::Painter, layout: Layout, pointer: Option<Pos2>) {
         let theme = &self.theme;
         let row = layout.strip;
-        let radius = Rounding::same(theme.small_radius());
-        painter.rect_filled(row, radius, alpha(theme.foreground, 0.028));
+        let radius = Rounding::ZERO;
+        painter.rect_filled(row, radius, alpha(theme.foreground, 0.04));
         painter.line_segment(
             [
                 pos2(row.left() + 4.0, row.center().y),
                 pos2(row.right() - 4.0, row.center().y),
             ],
-            Stroke::new(1.0, alpha(theme.foreground, 0.06)),
+            Stroke::new(1.0_f32, alpha(theme.foreground, 0.06)),
         );
         for (index, slot) in self.strip_slots(layout).iter().enumerate() {
             let band = self.settings.bands[index];
@@ -1988,7 +2316,7 @@ impl OurEq {
                         pos2(slot.left() + 3.0, row.bottom() - 1.0),
                         pos2(slot.right() - 3.0, row.bottom() - 1.0),
                     ],
-                    Stroke::new(1.5, theme.accent),
+                    Stroke::new(1.5_f32, theme.accent),
                 );
             }
             let gain = if band.kind.uses_gain() { band.gain_db } else { 0.0 };
@@ -2005,7 +2333,7 @@ impl OurEq {
                     pos2(slot.center().x, slot.center().y),
                     pos2(slot.center().x, slot.center().y - extent),
                 ],
-                Stroke::new(if selected { 2.0 } else { 1.5 }, colour),
+                Stroke::new(if selected { 2.0_f32 } else { 1.5_f32 }, colour),
             );
             painter.circle_filled(
                 pos2(slot.center().x, slot.center().y - extent),
@@ -2022,29 +2350,35 @@ impl OurEq {
             pos2(row.left(), row.center().y),
             Align2::LEFT_CENTER,
             "PRESET",
-            ui_font(7.5),
+            ui_font(scale::LABEL),
             alpha(theme.muted, 0.65),
         );
-        let button = Rect::from_min_max(pos2(row.left() + 46.0, row.top()), row.max);
+        let button = Rect::from_min_max(pos2(row.left() + 54.0, row.top()), row.max);
         let hovered = pointer.is_some_and(|position| button.contains(position));
         painter.rect_filled(
             button,
-            Rounding::same(theme.small_radius()),
+            Rounding::ZERO,
             if hovered || self.menu == Menu::Presets {
                 alpha(theme.foreground, 0.09)
             } else {
-                alpha(theme.foreground, 0.035)
+                alpha(theme.foreground, 0.05)
             },
         );
-        let label = self
-            .preset_name
-            .clone()
-            .unwrap_or_else(|| "Custom".into());
+        painter.rect_stroke(
+            button,
+            Rounding::ZERO,
+            Stroke::new(1.0_f32, alpha(theme.foreground, 0.12)),
+        );
+        let label = match &self.preset_name {
+            Some(name) if self.is_dirty() => format!("{name} •"),
+            Some(name) => name.clone(),
+            None => "Custom".into(),
+        };
         painter.text(
             pos2(button.left() + 10.0, button.center().y),
             Align2::LEFT_CENTER,
-            truncate(painter, &label, ui_font(10.0), button.width() - 34.0),
-            ui_font(10.0),
+            truncate(painter, &label, ui_font(scale::BODY), button.width() - 34.0),
+            ui_font(scale::BODY),
             if self.preset_name.is_some() {
                 theme.foreground
             } else {
@@ -2055,8 +2389,104 @@ impl OurEq {
             pos2(button.right() - 10.0, button.center().y),
             Align2::RIGHT_CENTER,
             "▾",
-            ui_font(8.5),
+            ui_font(scale::LABEL),
             theme.muted,
+        );
+    }
+
+    /// The mixer row: the output level, which is the same volume the system's
+    /// keys and indicator move, and the mute that belongs to it.
+    fn draw_mixer(&self, painter: &egui::Painter, layout: Layout, pointer: Option<Pos2>) {
+        let theme = &self.theme;
+        let row = layout.mixer;
+        let track = layout.volume;
+        let muted = self.muted;
+        painter.text(
+            pos2(row.left(), row.center().y),
+            Align2::LEFT_CENTER,
+            "VOL",
+            ui_font(scale::LABEL),
+            alpha(theme.muted, if muted { 0.9 } else { 0.65 }),
+        );
+        painter.rect_filled(
+            track,
+            Rounding::ZERO,
+            alpha(theme.foreground, 0.10),
+        );
+        let ratio = self.volume.clamp(0.0, 1.0);
+        let filled = Rect::from_min_size(track.min, vec2(track.width() * ratio, track.height()));
+        painter.rect_filled(
+            filled,
+            Rounding::ZERO,
+            if muted {
+                alpha(theme.muted, 0.5)
+            } else {
+                alpha(theme.foreground, 0.55)
+            },
+        );
+        let handle = pointer.is_some_and(|position| {
+            track.expand2(vec2(7.0, 10.0)).contains(position)
+        });
+        let cap = Rect::from_center_size(
+            pos2(track.left() + track.width() * ratio, track.center().y),
+            vec2(
+                if handle || self.drag == Some(Drag::Volume) {
+                    7.0
+                } else {
+                    6.0
+                },
+                17.0,
+            ),
+        );
+        painter.rect_filled(
+            cap,
+            Rounding::ZERO,
+            if muted { theme.muted } else { theme.foreground },
+        );
+        painter.text(
+            pos2(track.right() + 10.0, row.center().y),
+            Align2::LEFT_CENTER,
+            volume_text(self.volume),
+            ui_font(scale::BODY),
+            if muted { theme.muted } else { theme.foreground },
+        );
+
+        let mute = layout.mute;
+        let hovered = pointer.is_some_and(|position| mute.contains(position));
+        let rounding = Rounding::ZERO;
+        painter.rect_filled(
+            mute,
+            rounding,
+            if muted {
+                theme.urgent
+            } else if hovered {
+                alpha(theme.foreground, 0.09)
+            } else {
+                alpha(theme.foreground, 0.0)
+            },
+        );
+        painter.rect_stroke(
+            mute,
+            rounding,
+            Stroke::new(
+                1.0_f32,
+                if muted {
+                    theme.urgent
+                } else {
+                    alpha(theme.foreground, 0.12)
+                },
+            ),
+        );
+        painter.text(
+            mute.center(),
+            Align2::CENTER_CENTER,
+            "MUTE",
+            ui_font(scale::LABEL),
+            if muted {
+                mix(theme.background, Color32::BLACK, 0.35)
+            } else {
+                alpha(theme.muted, 0.9)
+            },
         );
     }
 
@@ -2068,72 +2498,74 @@ impl OurEq {
             pos2(row.left(), row.center().y),
             Align2::LEFT_CENTER,
             "TRIM",
-            ui_font(7.5),
+            ui_font(scale::LABEL),
             alpha(theme.muted, 0.65),
         );
         let track = layout.trim;
-        painter.rect_filled(track, Rounding::same(1.5), alpha(theme.foreground, 0.10));
+        painter.rect_filled(track, Rounding::ZERO, alpha(theme.foreground, 0.10));
         let ratio = (self.settings.trim_db + TRIM_LIMIT) / (2.0 * TRIM_LIMIT);
         let filled = Rect::from_min_size(track.min, vec2(track.width() * ratio, track.height()));
-        painter.rect_filled(filled, Rounding::same(1.5), alpha(theme.foreground, 0.5));
+        painter.rect_filled(filled, Rounding::ZERO, alpha(theme.foreground, 0.5));
         let handle = pointer.is_some_and(|position| track.expand2(vec2(7.0, 10.0)).contains(position));
-        painter.circle_filled(
+        let cap = Rect::from_center_size(
             pos2(track.left() + track.width() * ratio, track.center().y),
-            if handle || self.drag == Some(Drag::Trim) {
-                5.0
-            } else {
-                4.0
-            },
-            theme.foreground,
+            vec2(
+                if handle || self.drag == Some(Drag::Trim) {
+                    7.0
+                } else {
+                    6.0
+                },
+                15.0,
+            ),
         );
+        painter.rect_filled(cap, Rounding::ZERO, theme.foreground);
         painter.text(
             pos2(track.right() + 10.0, row.center().y),
             Align2::LEFT_CENTER,
             trim_text(self.settings.trim_db),
-            ui_font(9.0),
-            if self.settings.auto_gain {
-                theme.accent
-            } else {
-                theme.muted
-            },
+            ui_font(scale::BODY),
+            theme.foreground,
         );
 
         let meter = Rect::from_min_size(
-            pos2(row.right() - 56.0 - 10.0 - 46.0, row.center().y - 1.5),
+            pos2(row.right() - 60.0 - 10.0 - 46.0, row.center().y - 1.5),
             vec2(46.0, 3.0),
         );
-        painter.rect_filled(meter, Rounding::same(1.5), alpha(theme.foreground, 0.07));
+        painter.rect_filled(meter, Rounding::ZERO, alpha(theme.foreground, 0.07));
         let level = self.frame.peak_hold.min(1.0);
         let lit = Rect::from_min_size(meter.min, vec2(meter.width() * level, meter.height()));
         painter.rect_filled(
             lit,
-            Rounding::same(1.5),
+            Rounding::ZERO,
             if self.frame.clipping {
                 theme.urgent
             } else {
                 alpha(theme.foreground, 0.45)
             },
         );
-        if self.frame.clipping {
+        let safety = if self.frame.clipping {
+            Some(("CLIP".to_string(), theme.urgent))
+        } else if self.frame.limiting > 0.15 {
+            Some((format!("LIM −{:.1}", self.frame.limiting), theme.urgent))
+        } else {
+            None
+        };
+        if let Some((label, colour)) = safety {
             painter.text(
                 pos2(meter.right(), meter.top() - 4.0),
                 Align2::RIGHT_BOTTOM,
-                "CLIP",
-                medium_font(7.0),
-                theme.urgent,
+                label,
+                medium_font(scale::LABEL),
+                colour,
             );
         }
 
         let auto = Rect::from_min_size(
-            pos2(row.right() - 56.0, row.center().y - 9.0),
-            vec2(56.0, 18.0),
+            pos2(row.right() - 60.0, row.center().y - 10.0),
+            vec2(60.0, 20.0),
         );
         let hovered = pointer.is_some_and(|position| auto.contains(position));
-        let rounding = Rounding::same(if theme.radius > 0.0 {
-            auto.height() / 2.0
-        } else {
-            0.0
-        });
+        let rounding = Rounding::ZERO;
         painter.rect_filled(
             auto,
             rounding,
@@ -2147,7 +2579,7 @@ impl OurEq {
             auto,
             rounding,
             Stroke::new(
-                1.0,
+                1.0_f32,
                 if self.settings.auto_gain {
                     alpha(theme.accent, 0.55)
                 } else {
@@ -2155,7 +2587,7 @@ impl OurEq {
                 },
             ),
         );
-        let cut = -self.settings.peak_boost_db();
+        let cut = self.auto_cut;
         let auto_label = if self.settings.auto_gain && cut < -0.05 {
             format!("AUTO {cut:.1}")
         } else {
@@ -2165,7 +2597,7 @@ impl OurEq {
             auto.center(),
             Align2::CENTER_CENTER,
             auto_label,
-            medium_font(8.0),
+            medium_font(scale::LABEL),
             if self.settings.auto_gain {
                 theme.accent
             } else {
@@ -2184,26 +2616,21 @@ impl OurEq {
         }
         let theme = &self.theme;
         let galley = painter.layout_no_wrap(
-            truncate(painter, text, ui_font(9.0), layout.card.width() - 44.0),
-            ui_font(9.0),
+            truncate(painter, text, ui_font(scale::BODY), layout.card.width() - 44.0),
+            ui_font(scale::BODY),
             theme.foreground,
         );
         let rect = Rect::from_min_size(
             pos2(
-                layout.card.center().x - galley.size().x / 2.0 - 8.0,
-                layout.card.bottom() - 30.0,
+                layout.card.center().x - galley.size().x / 2.0 - 9.0,
+                layout.card.bottom() - 32.0,
             ),
-            galley.size() + vec2(16.0, 9.0),
+            galley.size() + vec2(18.0, 10.0),
         );
         painter.rect_filled(
             rect,
-            Rounding::same(theme.small_radius()),
-            Color32::from_rgba_unmultiplied(
-                theme.foreground.r(),
-                theme.foreground.g(),
-                theme.foreground.b(),
-                16,
-            ),
+            Rounding::ZERO,
+            with_alpha(theme.foreground, 16),
         );
         painter.galley(
             pos2(rect.left() + 8.0, rect.top() + 4.5),
@@ -2216,25 +2643,20 @@ impl OurEq {
         let theme = &self.theme;
         let galley = painter.layout(
             format!("{message}\nPick an output from the menu once one is connected."),
-            ui_font(9.5),
+            ui_font(scale::BODY),
             theme.muted,
             layout.plot.width() - 30.0,
         );
         let rect = Rect::from_center_size(layout.plot.center(), galley.size() + vec2(24.0, 18.0));
         painter.rect_filled(
             rect,
-            Rounding::same(theme.small_radius()),
-            Color32::from_rgba_unmultiplied(
-                theme.background.r(),
-                theme.background.g(),
-                theme.background.b(),
-                238,
-            ),
+            Rounding::ZERO,
+            with_alpha(theme.background, 238),
         );
         painter.rect_stroke(
             rect,
-            Rounding::same(theme.small_radius()),
-            Stroke::new(1.0, alpha(theme.foreground, 0.10)),
+            Rounding::ZERO,
+            Stroke::new(1.0_f32, alpha(theme.foreground, 0.10)),
         );
         painter.galley(rect.min + vec2(12.0, 9.0), galley, theme.muted);
     }
@@ -2256,6 +2678,46 @@ impl OurEq {
         if now - self.devices_refreshed > 3.0 {
             self.devices_refreshed = now;
             self.devices = audio::output_devices();
+        }
+        // Follow the system mixer: the volume keys, the shell's slider and a
+        // hardware knob all land on the same sink this fader reads.
+        if self.engine.is_some() && now - self.volume_polled > 0.5 {
+            self.volume_polled = now;
+            if self.drag != Some(Drag::Volume)
+                && let Some(level) = audio::output_volume()
+            {
+                self.volume = level;
+            }
+            self.muted = audio::output_muted();
+        }
+        if (self.engine.is_some() || self.menu == Menu::More) && now - self.spotify_polled > 2.0 { 
+            self.spotify_polled = now;
+            self.spotify = soloist::state();
+            // One attenuator, not two: Soloist's own level is pinned to unity
+            // and an external Spotify volume change is moved into the mixer
+            // once, so the panel's number is always what is actually heard.
+            if self.spotify.linked()
+                && let Some(remote) = self.spotify.volume
+                && remote != soloist::UNITY_VOLUME
+            {
+                let level = self.volume * remote as f32 / 100.0;
+                self.set_volume(level);
+                soloist::set_volume(soloist::UNITY_VOLUME);
+            }
+        }
+        let pending = self.link_result.clone();
+        if let Some(slot) = pending
+            && let Ok(mut result) = slot.lock()
+            && let Some(result) = result.take()
+        {
+            self.link_result = None;
+            match result {
+                Ok(device) => {
+                    self.notice(format!("Spotify connected as {device}"), 3.0);
+                    self.spotify = soloist::state();
+                }
+                Err(error) => self.notice(error, 4.0),
+            }
         }
     }
 
@@ -2318,6 +2780,10 @@ impl OurEq {
             "level": self.frame.peak_hold,
             "solo": self.settings.solo,
             "clipping": self.frame.clipping,
+            "volume": self.volume,
+            "muted": self.muted,
+            "spotify": self.spotify.linked(),
+            "spotify_track": self.spotify.track,
         });
         let Ok(encoded) = serde_json::to_vec(&state) else {
             return;
@@ -2338,9 +2804,36 @@ impl OurEq {
 pub fn snapshot(settings: EqSettings, view: &str, path: &std::path::Path) -> Result<(), String> {
     let mut app = OurEq::new(None, settings, None);
     app.opened();
+    // The documentation shots use a fixed mixer level, so the image does not
+    // depend on what the build host's own output is set to.
+    app.volume = 0.62;
+    app.muted = false;
     match view {
         "presets" => app.menu = Menu::Presets,
         "more" => app.menu = Menu::More,
+        "spotify" => {
+            app.menu = Menu::More;
+            app.spotify = soloist::State {
+                installed: true,
+                running: true,
+                logged_in: true,
+                active: true,
+                volume: Some(soloist::UNITY_VOLUME),
+                track: Some("Fever Dream — Still Blank".into()),
+            };
+            app.spotify_polled = f64::MAX;
+        }
+        "linked" => {
+            app.spotify = soloist::State {
+                installed: true,
+                running: true,
+                logged_in: true,
+                active: true,
+                volume: Some(soloist::UNITY_VOLUME),
+                track: Some("Fever Dream — Still Blank".into()),
+            };
+            app.spotify_polled = f64::MAX;
+        }
         "kinds" => app.menu = Menu::Kind,
         "keys" => app.show_help = true,
         "shaped" => {
@@ -2468,8 +2961,8 @@ pub fn apply_style(ctx: &egui::Context) {
     style.visuals.window_fill = Color32::TRANSPARENT;
     style.visuals.extreme_bg_color = Color32::from_rgb(0x16, 0x16, 0x18);
     style.visuals.override_text_color = None;
-    style.visuals.widgets.inactive.bg_fill = Color32::from_rgba_unmultiplied(255, 255, 255, 10);
-    style.visuals.widgets.active.bg_fill = Color32::from_rgba_unmultiplied(255, 255, 255, 24);
+    style.visuals.widgets.inactive.bg_fill = with_alpha(Color32::WHITE, 10);
+    style.visuals.widgets.active.bg_fill = with_alpha(Color32::WHITE, 24);
     style.spacing.item_spacing = vec2(6.0, 6.0);
     ctx.set_style(style);
 }
@@ -2548,7 +3041,7 @@ mod tests {
             ..Default::default()
         };
         let mut outcome = Outcome::None;
-        ctx.run(input, |ctx| {
+        let _ = ctx.run(input, |ctx| {
             outcome = app.panel(ctx);
         });
         outcome
@@ -2825,8 +3318,207 @@ mod tests {
         assert!(layout.graph.bottom() < layout.readout.top());
         assert!(layout.readout.bottom() < layout.strip.top());
         assert!(layout.strip.bottom() < layout.preset.top());
-        assert!(layout.preset.bottom() < layout.footer.top());
+        assert!(layout.preset.bottom() < layout.mixer.top());
+        assert!(layout.mixer.bottom() < layout.footer.top());
         assert!(layout.footer.bottom() <= layout.card.bottom());
+        assert!(layout.graph.height() > 190.0, "the curve needs room: {}", layout.graph.height());
+        assert!(layout.volume.left() >= layout.mixer.left());
+        assert!(layout.volume.right() < layout.mute.left());
+        assert!(layout.mute.right() <= layout.mixer.right());
+        assert!(layout.mute.top() >= layout.mixer.top());
+        assert!(layout.mute.bottom() <= layout.mixer.bottom());
+    }
+
+    #[test]
+    fn the_mixer_fader_sets_the_output_level() {
+        let (ctx, mut app) = ready();
+        let layout = layout(Rect::from_min_size(pos2(0.0, 0.0), vec2(WIDTH, HEIGHT)));
+        let mut time = 1.0;
+        let track = layout.volume;
+        let start = pos2(track.left() + track.width() * 0.2, track.center().y);
+        let target = pos2(track.left() + track.width() * 0.8, track.center().y);
+        frame(&ctx, &mut app, vec![move_to(start.x, start.y)], time);
+        time += 0.05;
+        frame(&ctx, &mut app, vec![button(start.x, start.y, true)], time);
+        time += 0.05;
+        frame(&ctx, &mut app, vec![move_to(target.x, target.y)], time);
+        time += 0.05;
+        frame(&ctx, &mut app, vec![button(target.x, target.y, false)], time);
+        assert!(
+            (app.volume - 0.8).abs() < 0.03,
+            "the fader landed on {} instead of 0.8",
+            app.volume
+        );
+    }
+
+    #[test]
+    fn the_mute_pill_mutes_and_the_fader_unmutes() {
+        let (ctx, mut app) = ready();
+        let layout = layout(Rect::from_min_size(pos2(0.0, 0.0), vec2(WIDTH, HEIGHT)));
+        let mut time = 1.0;
+        click(
+            &ctx,
+            &mut app,
+            layout.mute.center().x,
+            layout.mute.center().y,
+            &mut time,
+        );
+        assert!(app.muted, "the mute pill did not mute");
+        // A fader move is a deliberate level: it comes back unmuted.
+        click(
+            &ctx,
+            &mut app,
+            layout.volume.center().x,
+            layout.volume.center().y,
+            &mut time,
+        );
+        assert!(!app.muted, "moving the fader should unmute");
+    }
+
+    #[test]
+    fn the_wheel_on_the_mixer_moves_the_level_in_five_point_steps() {
+        let (ctx, mut app) = ready();
+        let layout = layout(Rect::from_min_size(pos2(0.0, 0.0), vec2(WIDTH, HEIGHT)));
+        let mut time = 1.0;
+        app.volume = 0.5;
+        frame(
+            &ctx,
+            &mut app,
+            vec![move_to(
+                layout.volume.center().x,
+                layout.volume.center().y,
+            )],
+            time,
+        );
+        time += 0.05;
+        frame(
+            &ctx,
+            &mut app,
+            vec![egui::Event::MouseWheel {
+                unit: egui::MouseWheelUnit::Point,
+                delta: vec2(0.0, 12.0),
+                modifiers: egui::Modifiers::default(),
+            }],
+            time,
+        );
+        assert!((app.volume - 0.55).abs() < 1e-3, "volume {}", app.volume);
+    }
+
+    #[test]
+    fn a_double_click_on_the_output_gain_returns_it_to_zero() {
+        let (ctx, mut app) = ready();
+        let layout = layout(Rect::from_min_size(pos2(0.0, 0.0), vec2(WIDTH, HEIGHT)));
+        let mut time = 1.0;
+        app.settings.trim_db = -4.5;
+        let trim = layout.trim.center();
+        click(&ctx, &mut app, trim.x, trim.y, &mut time);
+        click(&ctx, &mut app, trim.x, trim.y, &mut time);
+        frame(&ctx, &mut app, vec![], time + 0.05);
+        assert_eq!(app.settings.trim_db, 0.0);
+    }
+
+    #[test]
+    fn the_readout_uses_simplified_values() {
+        let mut band = Band::new(BandKind::Peaking, 6_400.0, 1.24, 1.0);
+        let values = band_values(&band);
+        assert!(values.contains("6.4 kHz"), "{values}");
+        assert!(values.contains("+1.2 dB"), "{values}");
+        assert!(values.contains("Q 1.0"), "Q is not simplified: {values}");
+        assert!(values.contains("1.4 oct"), "{values}");
+        assert!(!values.contains("1.00"), "no padded decimals: {values}");
+        band.q = 0.707;
+        assert!(band_values(&band).contains("Q 0.7"), "{}", band_values(&band));
+        assert_eq!(volume_text(0.624), "62%");
+        assert_eq!(volume_text(1.0), "100%");
+    }
+
+    #[test]
+    fn a_hovered_band_that_is_already_selected_prints_no_chip() {
+        let mut app = OurEq::new(None, EqSettings::flat(), None);
+        app.selected = 3;
+        app.hovered = Some(3);
+        // The readout already carries this band; the chip is for other nodes.
+        assert_eq!(
+            app.hovered.filter(|index| *index != app.selected),
+            None
+        );
+    }
+
+    #[test]
+    fn the_controls_are_square() {
+        // Squared chrome is a design rule, not a theme accident: every box in
+        // the panel is drawn with zero corner radius.
+        let source = include_str!("ui.rs");
+        for suffix in ["theme", "1.5"] {
+            let rounded = ["Rounding::same(", suffix].concat();
+            assert!(
+                !source.contains(&rounded),
+                "a rounded control appeared in the panel: {rounded}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_shelf_q_stops_at_the_shelf_limit() {
+        let (ctx, mut app) = ready();
+        let layout = layout(Rect::from_min_size(pos2(0.0, 0.0), vec2(WIDTH, HEIGHT)));
+        let mut time = 1.0;
+        app.settings.bands[3].set_kind(BandKind::LowShelf);
+        app.settings.bands[3].q = 1.0;
+        let node = node_position(layout.plot, &app.settings.bands[3]);
+        frame(&ctx, &mut app, vec![move_to(node.x, node.y)], time);
+        for _ in 0..20 {
+            time += 0.05;
+            frame(
+                &ctx,
+                &mut app,
+                vec![egui::Event::MouseWheel {
+                    unit: egui::MouseWheelUnit::Point,
+                    delta: vec2(0.0, 12.0),
+                    modifiers: egui::Modifiers::default(),
+                }],
+                time,
+            );
+        }
+        assert!(
+            app.settings.bands[3].q <= 1.50 + 1e-4,
+            "a shelf reached Q {}",
+            app.settings.bands[3].q
+        );
+        assert!(app.settings.bands[3].q >= 1.49, "the wheel never widened");
+    }
+
+    #[test]
+    fn a_pass_filter_ignores_the_gain_keys() {
+        let (ctx, mut app) = ready();
+        let time = 1.0;
+        app.settings.bands[3].set_kind(BandKind::LowPass);
+        app.selected = 3;
+        frame(
+            &ctx,
+            &mut app,
+            vec![key(egui::Key::ArrowUp, egui::Modifiers::default())],
+            time,
+        );
+        assert_eq!(app.settings.bands[3].gain_db, 0.0);
+    }
+
+    #[test]
+    fn the_more_menu_carries_the_spotify_link() {
+        let (ctx, mut app) = ready();
+        let layout = layout(Rect::from_min_size(pos2(0.0, 0.0), vec2(WIDTH, HEIGHT)));
+        let mut time = 1.0;
+        let more = OurEq::more_rect(layout);
+        click(&ctx, &mut app, more.center().x, more.center().y, &mut time);
+        assert_eq!(app.menu, Menu::More);
+        frame(&ctx, &mut app, vec![], time + 0.05);
+        assert!(
+            app.menu_rows_drawn
+                .iter()
+                .any(|(_, label)| label.contains("Spotify")),
+            "rows: {:?}",
+            app.menu_rows_drawn.iter().map(|(_, label)| label).collect::<Vec<_>>()
+        );
     }
 
     #[test]

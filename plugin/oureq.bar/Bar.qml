@@ -25,6 +25,7 @@ BarWidget {
   readonly property bool running: state.engine === true
   readonly property bool bypassed: state.bypass === true
   readonly property bool shaping: running && !bypassed
+  readonly property int volumePercent: Math.round((state.volume === undefined ? 1 : state.volume) * 100)
 
   implicitWidth: button.implicitWidth
   implicitHeight: button.implicitHeight
@@ -52,11 +53,19 @@ BarWidget {
     Quickshell.execDetached(["oureq-open", "--bypass"])
   }
 
+  // The wheel is the mixer: five points a notch, the same volume the panel's
+  // fader and the system's own keys move.
+  function nudgeVolume(delta) {
+    var next = Math.max(0, Math.min(100, root.volumePercent + (delta > 0 ? 5 : -5)))
+    Quickshell.execDetached(["oureq-open", "--volume", String(next)])
+  }
+
   BarIconButton {
     id: button
     anchors.fill: parent
     bar: root.bar
     tooltipText: "OurEQ — " + (root.bypassed ? "bypassed" : root.shaping ? "on" : "off")
+      + (root.running ? " · " + root.volumePercent + "%" : "")
     iconComponent: Component {
       Item {
         implicitWidth: 16
@@ -76,6 +85,9 @@ BarWidget {
     onPressed: function(buttonCode) {
       if (buttonCode === Qt.RightButton) root.bypass()
       else root.toggle()
+    }
+    onWheelMoved: function(delta) {
+      root.nudgeVolume(delta)
     }
   }
 

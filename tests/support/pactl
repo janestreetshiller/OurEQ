@@ -10,12 +10,49 @@ sinks=$(line_of sinks)
 module=$(line_of module)
 printf 'pactl %s\n' "$*" >>"$log"
 
+# Read a per-sink value: `vol.<sink>` and `mute.<sink>` live in the state file.
+sink_key() {
+  local kind="$1" sink="$2"
+  [ "$sink" = "@DEFAULT_SINK@" ] && sink="$default"
+  line_of "$kind.$sink"
+}
+set_sink_key() {
+  local kind="$1" sink="$2" value="$3"
+  [ "$sink" = "@DEFAULT_SINK@" ] && sink="$default"
+  if grep -q "^$kind\\.$sink=" "$state"; then
+    sed -i "s|^$kind\\.$sink=.*|$kind.$sink=$value|" "$state"
+  else
+    printf '%s.%s=%s\n' "$kind" "$sink" "$value" >>"$state"
+  fi
+}
+
 case "${1:-}" in
   get-default-sink)
     printf '%s\n' "$default"
     ;;
   set-default-sink)
     sed -i "s/^default=.*/default=${2:-}/" "$state"
+    ;;
+  get-sink-volume)
+    level=$(sink_key vol "${2:-}")
+    printf 'Volume: front-left: 30000 / %s%% / -9.29 dB,   front-right: 30000 / %s%% / -9.29 dB\n' \
+      "${level:-50}" "${level:-50}"
+    printf '        balance 0.00\n'
+    ;;
+  set-sink-volume)
+    level="${3:-0}"
+    set_sink_key vol "${2:-}" "${level%\%}"
+    ;;
+  get-sink-mute)
+    mute=$(sink_key mute "${2:-}")
+    printf 'Mute: %s\n' "${mute:-no}"
+    ;;
+  set-sink-mute)
+    # 1/yes is muted, 0/no is not.
+    case "${3:-0}" in
+      1|yes|true|on) set_sink_key mute "${2:-}" yes ;;
+      *) set_sink_key mute "${2:-}" no ;;
+    esac
     ;;
   list)
     case "${2:-}" in

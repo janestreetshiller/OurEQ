@@ -7,6 +7,6 @@ pub mod spectrum;
 
 pub use eq::{
     Analysis, BAND_COUNT, Band, BandKind, EqProcessor, EqSettings, FREQ_MAX, FREQ_MIN, GAIN_LIMIT,
-    Q_MAX, Q_MIN, TRIM_LIMIT,
+    TRIM_LIMIT,
 };
-pub use spectrum::{Analyzer, BAND_BINS, FLOOR_DB};
+pub use spectrum::{Analyzer, BAND_BINS, DISPLAY_FLOOR_DB, FLOOR_DB, ISO_THIRD_OCTAVE};

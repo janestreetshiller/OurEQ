@@ -16,6 +16,7 @@ pub struct BiquadState {
 }
 
 impl BiquadState {
+    #[allow(dead_code)]
     pub fn reset(&mut self) {
         self.z1 = 0.0;
         self.z2 = 0.0;
@@ -68,6 +69,7 @@ impl Biquad {
         a2: 0.0,
     };
 
+    #[allow(dead_code)]
     pub fn is_identity(&self) -> bool {
         *self == Self::IDENTITY
     }

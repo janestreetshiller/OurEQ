@@ -9,8 +9,13 @@ pub const FREQ_MAX: f32 = 20_000.0;
 
 pub const GAIN_LIMIT: f32 = 18.0;
 
-pub const Q_MIN: f32 = 0.15;
-pub const Q_MAX: f32 = 12.0;
+/// The outer Q limits any band can reach. Each kind narrows this further:
+/// a shelf that is narrower than a third of an octave is a peak, and a pass
+/// filter above a couple of octaves rings. The panel asks the band for the
+/// range it may use, so a control can never be dragged into a value the kind
+/// does not have.
+pub const Q_MIN: f32 = 0.20;
+pub const Q_MAX: f32 = 18.0;
 
 pub const TRIM_LIMIT: f32 = 18.0;
 
@@ -65,6 +70,27 @@ impl BandKind {
     pub fn uses_gain(self) -> bool {
         matches!(self, Self::LowShelf | Self::Peaking | Self::HighShelf)
     }
+
+    /// The Q values this kind is allowed to take. Peaks use the whole musical
+    /// range; shelves are a transition, so their Q is a slope between gentle
+    /// and a third of an octave; pass filters stop short of resonance.
+    pub fn q_range(self) -> (f32, f32) {
+        match self {
+            Self::Peaking => (Q_MIN, Q_MAX),
+            Self::LowShelf | Self::HighShelf => (0.30, 1.50),
+            Self::LowPass | Self::HighPass => (0.30, 8.00),
+        }
+    }
+
+    /// Where a kind starts when it is switched in: a musical peak, a gentle
+    /// shelf, and a Butterworth (0.707) pass filter.
+    pub fn default_q(self) -> f32 {
+        match self {
+            Self::Peaking => 1.0,
+            Self::LowShelf | Self::HighShelf => 0.70,
+            Self::LowPass | Self::HighPass => 0.71,
+        }
+    }
 }
 
 /// Which side of the DSP the analyzer watches.
@@ -113,13 +139,49 @@ impl Band {
         } else {
             0.0
         };
+        let (low, high) = self.kind.q_range();
         self.q = if self.q.is_finite() {
-            self.q.clamp(Q_MIN, Q_MAX)
+            self.q.clamp(low, high)
         } else {
-            1.0
+            self.kind.default_q()
         };
     }
 
+    /// Switch the node's type without leaving it outside the new type's
+    /// constraints: a peak dragged to 12 becomes a shelf at the shelf's
+    /// narrowest, and a node that stops using gain is flat.
+    pub fn set_kind(&mut self, kind: BandKind) {
+        if self.kind == kind {
+            return;
+        }
+        self.kind = kind;
+        if !kind.uses_gain() {
+            self.gain_db = 0.0;
+        }
+        let (low, high) = kind.q_range();
+        self.q = if (low..=high).contains(&self.q) {
+            self.q
+        } else {
+            kind.default_q()
+        };
+        self.sanitize();
+    }
+
+    /// The peak's width in octaves, the way a console prints it: for a bell of
+    /// Q, the −3 dB points sit `2/ln2 · asinh(1/2Q)` octaves apart. Shelves and
+    /// pass filters do not have a bandwidth, so they return nothing.
+    pub fn bandwidth_octaves(&self) -> Option<f32> {
+        matches!(self.kind, BandKind::Peaking).then(|| {
+            let q = f64::from(self.q.clamp(Q_MIN, Q_MAX));
+            ((2.0 / std::f64::consts::LN_2) * (0.5 / q).asinh()) as f32
+        })
+    }
+
+    pub fn q_range(&self) -> (f32, f32) {
+        self.kind.q_range()
+    }
+
+    #[allow(dead_code)]
     pub fn is_flat(&self) -> bool {
         !self.kind.uses_gain() || self.gain_db == 0.0
     }
@@ -211,6 +273,7 @@ impl EqSettings {
         self
     }
 
+    #[allow(dead_code)]
     pub fn is_flat(&self) -> bool {
         self.bands.iter().all(Band::is_flat) && self.trim_db == 0.0
     }
@@ -278,6 +341,7 @@ impl EqSettings {
         self.trim_db + self.auto_trim_db()
     }
 
+    #[allow(dead_code)]
     pub fn curve(&self, sample_rate: f32, points: usize) -> Vec<[f32; 2]> {
         let points = points.clamp(2, 4_096);
         let span = (FREQ_MAX / FREQ_MIN).ln();
@@ -354,6 +418,11 @@ pub struct EqProcessor {
     limiter_gain: f32,
     reduction_db: f32,
     release: f32,
+    /// The trim plus auto gain, computed when the settings change. Deriving it
+    /// per block would run the whole curve's peak search a hundred times a
+    /// second on the audio thread for a number that only changes with the
+    /// curve.
+    output_gain: f32,
 }
 
 impl EqProcessor {
@@ -362,6 +431,7 @@ impl EqProcessor {
         let channels = channels.max(1);
         let wet_target = if settings.bypass { 0.0 } else { 1.0 };
         let release = 1.0 - (-1.0f32 / (0.160 * sample_rate)).exp();
+        let output_gain = settings.trim_gain();
         Self {
             current: (0..channels)
                 .map(|_| Cascade::new(&settings.bands, sample_rate, settings.solo))
@@ -378,19 +448,12 @@ impl EqProcessor {
             limiter_gain: 1.0,
             reduction_db: 0.0,
             release,
+            output_gain,
         }
     }
 
     pub fn settings(&self) -> &EqSettings {
         &self.settings
-    }
-
-    pub fn sample_rate(&self) -> f32 {
-        self.sample_rate
-    }
-
-    pub fn channels(&self) -> usize {
-        self.channels
     }
 
     pub fn set_settings(&mut self, settings: EqSettings) {
@@ -403,6 +466,7 @@ impl EqProcessor {
         let gain_changed = settings.output_gain_db() != self.settings.output_gain_db();
         self.wet_target = if settings.bypass { 0.0 } else { 1.0 };
         self.settings = settings;
+        self.output_gain = self.settings.trim_gain();
         if shape_changed {
             let fresh: Vec<Cascade> = (0..self.channels)
                 .map(|_| Cascade::new(&settings.bands, self.sample_rate, settings.solo))
@@ -416,20 +480,6 @@ impl EqProcessor {
         }
     }
 
-    pub fn reconfigure(&mut self, channels: usize, sample_rate: f32) {
-        if channels == self.channels && sample_rate == self.sample_rate {
-            return;
-        }
-        self.channels = channels.max(1);
-        self.sample_rate = sample_rate;
-        self.release = 1.0 - (-1.0f32 / (0.160 * sample_rate)).exp();
-        self.current = (0..self.channels)
-            .map(|_| Cascade::new(&self.settings.bands, sample_rate, self.settings.solo))
-            .collect();
-        self.retired = None;
-        self.fade_remaining = 0;
-    }
-
     pub fn take_report(&mut self) -> Report {
         Report {
             peak: std::mem::take(&mut self.peak),
@@ -437,16 +487,12 @@ impl EqProcessor {
         }
     }
 
-    pub fn take_peak(&mut self) -> f32 {
-        std::mem::take(&mut self.peak)
-    }
-
     pub fn process_interleaved(&mut self, samples: &mut [f32]) {
         if samples.is_empty() {
             return;
         }
         let channels = self.channels;
-        let trim = self.settings.trim_gain();
+        let trim = self.output_gain;
         let limiter = self.settings.limiter;
         let threshold = 10f32.powf(LIMIT_THRESHOLD_DB / 20.0);
         let step = 1.0 / self.fade_total.max(1) as f32;
@@ -749,6 +795,90 @@ mod tests {
         assert!((clean.bands[2].freq - 1_000.0).abs() < f32::EPSILON);
         assert_eq!(clean.trim_db, 0.0);
         assert_eq!(clean.solo, None);
+    }
+
+    #[test]
+    fn each_kind_keeps_its_own_q_range() {
+        // A peak may be as narrow as 1/18 of an octave-ish and as wide as a
+        // broad tone control; a shelf is a slope; a pass filter stops short of
+        // a resonant ring.
+        assert_eq!(BandKind::Peaking.q_range(), (Q_MIN, Q_MAX));
+        assert_eq!(BandKind::LowShelf.q_range(), (0.30, 1.50));
+        assert_eq!(BandKind::HighShelf.q_range(), (0.30, 1.50));
+        assert_eq!(BandKind::LowPass.q_range(), (0.30, 8.00));
+        assert_eq!(BandKind::HighPass.q_range(), (0.30, 8.00));
+
+        for kind in BandKind::ALL {
+            let (low, high) = kind.q_range();
+            for q in [-5.0, 0.0, 0.01, 0.5, 1.0, 12.0, 100.0, f32::NAN, f32::INFINITY] {
+                let mut band = Band::new(kind, 1_000.0, 0.0, q);
+                band.sanitize();
+                assert!(
+                    (low..=high).contains(&band.q),
+                    "{kind:?} kept {q} as {}",
+                    band.q
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn switching_kind_replaces_an_out_of_range_q_with_the_new_default() {
+        let mut band = Band::new(BandKind::Peaking, 1_000.0, 9.0, 12.0);
+        band.set_kind(BandKind::LowShelf);
+        assert_eq!(band.q, 0.70);
+        assert_eq!(band.gain_db, 9.0, "a shelf keeps the gain");
+        band.set_kind(BandKind::LowPass);
+        assert_eq!(band.gain_db, 0.0, "a pass filter has no gain");
+        assert_eq!(band.q, 0.70, "0.70 is already inside the pass range");
+        band.set_kind(BandKind::Peaking);
+        assert_eq!(band.q, 0.70, "0.70 is a valid peak width too");
+    }
+
+    #[test]
+    fn a_peak_reports_its_width_in_octaves() {
+        // Q 1.0 is 1.387 octaves at the −3 dB points; Q 0.5 is wider, Q 2
+        // narrower. The numbers are the console formula, not an estimate.
+        let widths = [0.5f32, 1.0, 2.0].map(|q| {
+            Band::new(BandKind::Peaking, 1_000.0, 6.0, q)
+                .bandwidth_octaves()
+                .expect("a peak has a width")
+        });
+        assert!((widths[0] - 2.5431).abs() < 0.002, "Q 0.5 → {}", widths[0]);
+        assert!((widths[1] - 1.3874).abs() < 0.002, "Q 1.0 → {}", widths[1]);
+        assert!((widths[2] - 0.7145).abs() < 0.002, "Q 2.0 → {}", widths[2]);
+        assert!(widths[0] > widths[1] && widths[1] > widths[2]);
+        assert_eq!(
+            Band::new(BandKind::LowShelf, 100.0, 3.0, 0.7).bandwidth_octaves(),
+            None
+        );
+    }
+
+    #[test]
+    fn every_kind_and_extreme_stays_finite_and_bounded() {
+        for kind in BandKind::ALL {
+            for (freq, gain, q) in [
+                (20.0, -18.0, 0.2),
+                (20.0, 18.0, 18.0),
+                (20_000.0, -18.0, 18.0),
+                (20_000.0, 18.0, 0.2),
+                (1_000.0, 0.0, 1.0),
+            ] {
+                let mut settings = measured(EqSettings::flat());
+                settings.bands[4] = Band::new(kind, freq, gain, q);
+                let mut processor = EqProcessor::new(settings, 2, RATE);
+                let mut block = sine(440.0, 9_600, 0.9);
+                processor.process_interleaved(&mut block);
+                assert!(
+                    block.iter().all(|sample| sample.is_finite()),
+                    "{kind:?} at {freq} Hz / {gain} dB / Q {q} produced a non-finite sample"
+                );
+                let peak = block.iter().fold(0f32, |peak, sample| peak.max(sample.abs()));
+                assert!(peak < 64.0, "{kind:?} ran away to {peak}");
+                let curve = settings.curve(RATE, 64);
+                assert!(curve.iter().all(|point| point[1].is_finite()));
+            }
+        }
     }
 
     #[test]

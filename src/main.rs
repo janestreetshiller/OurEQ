@@ -8,6 +8,7 @@ mod audio;
 mod dsp;
 mod paint;
 mod shell;
+mod soloist;
 mod theme;
 mod ui;
 
@@ -43,6 +44,25 @@ fn main() {
     if flag("--status") {
         let state = audio::read_state();
         println!("{state}");
+        return;
+    }
+
+    if let Some(value) = argument_value(&arguments, "--volume") {
+        let percent = value.trim().trim_end_matches('%').parse::<f32>();
+        match percent {
+            Ok(percent) => {
+                let percent = percent.clamp(0.0, 100.0);
+                let message = format!("volume {}", percent.round() as u8);
+                if audio::ask_running_instance(&message).is_err() {
+                    audio::set_output_volume(percent / 100.0);
+                }
+                println!("volume {:.0}%", percent);
+            }
+            Err(_) => {
+                eprintln!("oureq: --volume needs a percentage, 0 to 100");
+                std::process::exit(2);
+            }
+        }
         return;
     }
 
@@ -89,8 +109,9 @@ fn main() {
 }
 
 /// Held for the life of the process, so a second launch that races the first
-/// hands its arguments over instead of starting a second engine.
-struct InstanceLock(std::fs::File);
+/// hands its arguments over instead of starting a second engine. The file is
+/// never read again; holding it is the lock.
+struct InstanceLock(#[allow(dead_code)] std::fs::File);
 
 impl InstanceLock {
     fn path() -> std::path::PathBuf {
@@ -153,9 +174,9 @@ fn start(anchor: Option<Anchor>, hidden: bool) {
         .and_then(|engine| Guard::spawn(engine.target_name()));
 
     let headless = headless_requested();
-    let app = ui::OurEq::new(engine, settings, error);
+    let mut app = ui::OurEq::new(engine, settings, error);
     let outcome = if headless {
-        headless_loop(&control)
+        headless_loop(&control, &mut app)
     } else {
         shell::run(app, control, !hidden, anchor)
     };
@@ -176,12 +197,22 @@ fn headless_requested() -> bool {
     std::env::args().any(|argument| argument == "--headless")
 }
 
-fn headless_loop(control: &Control) -> Result<(), String> {
+fn headless_loop(control: &Control, app: &mut ui::OurEq) -> Result<(), String> {
+    let mut published = std::time::Instant::now();
     loop {
         std::thread::sleep(std::time::Duration::from_millis(100));
+        // The bar item and `--status` read the same file whether or not a panel
+        // exists, so a headless run still reports that the engine is live.
+        if published.elapsed() >= std::time::Duration::from_millis(400) {
+            published = std::time::Instant::now();
+            app.refresh();
+            app.write_state(false);
+        }
         match control.take() {
             Command::Quit => return Ok(()),
-            Command::Toggle(_) | Command::Hide | Command::Show(_) | Command::Bypass => {}
+            Command::Volume(percent) => app.set_output_level(percent as f32 / 100.0),
+            Command::Bypass => app.toggle_bypass(),
+            Command::Toggle(_) | Command::Hide | Command::Show(_) => {}
             Command::None => {}
         }
     }
@@ -241,6 +272,11 @@ fn control_socket(control: Arc<Control>) -> Result<std::path::PathBuf, ()> {
                 "show" => control.send(Command::Show(anchor)),
                 "hide" => control.send(Command::Hide),
                 "bypass" => control.send(Command::Bypass),
+                "volume" => {
+                    if let Ok(percent) = rest.parse::<u8>() {
+                        control.send(Command::Volume(percent.min(100)));
+                    }
+                }
                 "quit" => control.send(Command::Quit),
                 "status" => {
                     let _ = stream.write_all(audio::read_state().as_bytes());

@@ -1,12 +1,32 @@
+//! The analyzer: a 31-band one-third-octave RTA, the measurement an engineer
+//! reads next to an EQ.
+//!
+//! The bands are the ISO 266 / IEC 61260 preferred one-third-octave centres, so
+//! a 1 kHz tone lights the 1 kHz band and a 63 Hz tone lights 63 — not whatever
+//! a hand-spaced grid happened to land on. Each FFT bin belongs to exactly one
+//! band, band power is summed (not peak-picked), and the level is calibrated in
+//! dBFS RMS: a full-scale sine reads −3.0 dBFS, a half-scale sine −9.0 dBFS.
 
+/// 8192 points at 48 kHz is 5.9 Hz per bin: enough to resolve the 31.5 Hz and
+/// 40 Hz third-octave bands, and still a 171 ms window, which is the update
+/// rate an RTA should have.
+pub const FFT_SIZE: usize = 8192;
 
-pub const FFT_SIZE: usize = 2048;
-
-pub const BAND_BINS: usize = 48;
+/// The 31 one-third-octave centres from 20 Hz to 20 kHz.
+pub const BAND_BINS: usize = 31;
 
 pub const FLOOR_DB: f32 = -96.0;
 
-pub const SPAN_DB: f32 = 96.0;
+/// The bottom of the RTA's visible scale. The analyzer still measures to
+/// `FLOOR_DB`; 60 dB is what a screen can show usefully.
+pub const DISPLAY_FLOOR_DB: f32 = -60.0;
+
+/// ISO 266 preferred one-third-octave centre frequencies.
+pub const ISO_THIRD_OCTAVE: [f32; BAND_BINS] = [
+    20.0, 25.0, 31.5, 40.0, 50.0, 63.0, 80.0, 100.0, 125.0, 160.0, 200.0, 250.0, 315.0, 400.0,
+    500.0, 630.0, 800.0, 1_000.0, 1_250.0, 1_600.0, 2_000.0, 2_500.0, 3_150.0, 4_000.0, 5_000.0,
+    6_300.0, 8_000.0, 10_000.0, 12_500.0, 16_000.0, 20_000.0,
+];
 
 const ATTACK: f32 = 0.55;
 const RELEASE: f32 = 0.16;
@@ -63,12 +83,17 @@ fn transform(re: &mut [f32], im: &mut [f32]) {
 }
 
 pub struct Analyzer {
+    #[allow(dead_code)]
     sample_rate: f32,
     window: Vec<f32>,
     buffer: Vec<f32>,
     re: Vec<f32>,
     im: Vec<f32>,
-    edges: Vec<(usize, usize)>,
+    /// The band index for each FFT bin, so no bin is counted twice and none is
+    /// dropped between two bands.
+    bin_band: Vec<usize>,
+    /// The power-to-dBFS-RMS factor for this window and transform size.
+    calibration: f32,
     bands: [f32; BAND_BINS],
     peaks: [f32; BAND_BINS],
     frames: u64,
@@ -82,16 +107,16 @@ impl Analyzer {
             48_000.0
         };
         let window: Vec<f32> = (0..FFT_SIZE).map(hann).collect();
-        let edges: Vec<(usize, usize)> = (0..BAND_BINS)
-            .map(|band| {
-                let position = band as f32 / BAND_BINS as f32;
-                let next = (band + 1) as f32 / BAND_BINS as f32;
-                let low = 20.0 * (1_000.0f32).powf(position);
-                let high = 20.0 * (1_000.0f32).powf(next);
-                (
-                    bin_of(low, sample_rate),
-                    bin_of(high, sample_rate).max(bin_of(low, sample_rate) + 1),
-                )
+        // Band boundaries sit at the geometric mean between neighbouring
+        // centres, which is the standard one-third-octave band edge.
+        let edges: Vec<f32> = ISO_THIRD_OCTAVE
+            .windows(2)
+            .map(|pair| (pair[0] * pair[1]).sqrt())
+            .collect();
+        let bin_band: Vec<usize> = (0..=FFT_SIZE / 2)
+            .map(|bin| {
+                let freq = bin as f32 * sample_rate / FFT_SIZE as f32;
+                edges.partition_point(|edge| *edge <= freq)
             })
             .collect();
         Self {
@@ -100,21 +125,27 @@ impl Analyzer {
             buffer: Vec::with_capacity(FFT_SIZE),
             re: vec![0.0; FFT_SIZE],
             im: vec![0.0; FFT_SIZE],
-            edges,
+            bin_band,
+            // 2/(N²·mean(w²)) with Hann's mean(w²) = 3/8, for the one-sided
+            // spectrum. A full-scale sine then reads −3.01 dBFS RMS.
+            calibration: 2.0 / (FFT_SIZE as f32 * FFT_SIZE as f32 * 0.375),
             bands: [FLOOR_DB; BAND_BINS],
             peaks: [FLOOR_DB; BAND_BINS],
             frames: 0,
         }
     }
 
+    #[allow(dead_code)]
     pub fn sample_rate(&self) -> f32 {
         self.sample_rate
     }
 
+    #[allow(dead_code)]
     pub fn frames(&self) -> u64 {
         self.frames
     }
 
+    #[allow(dead_code)]
     pub fn set_sample_rate(&mut self, sample_rate: f32) {
         if sample_rate > 0.0 && sample_rate != self.sample_rate {
             *self = Self::new(sample_rate);
@@ -139,21 +170,17 @@ impl Analyzer {
             self.im[index] = 0.0;
         }
         self.buffer.clear();
-        let bin_count = FFT_SIZE / 2;
         transform(&mut self.re, &mut self.im);
-        let scale = 4.0 / FFT_SIZE as f32;
-        for (band, &(low, high)) in self.edges.iter().enumerate() {
-            let high = high.min(bin_count);
-            let low = low.min(high.saturating_sub(1));
-            let mut power: f32 = 0.0;
-            for bin in low..high {
-                let re = self.re[bin];
-                let im = self.im[bin];
-                power = power.max(re * re + im * im);
-            }
-            let magnitude = power.sqrt() * scale;
-            let target = if magnitude > 0.0 {
-                (20.0 * magnitude.log10()).clamp(FLOOR_DB, 0.0)
+        let mut power = [0f32; BAND_BINS];
+        for bin in 0..=FFT_SIZE / 2 {
+            let re = self.re[bin];
+            let im = self.im[bin];
+            power[self.bin_band[bin]] += re * re + im * im;
+        }
+        for (band, power) in power.iter().enumerate() {
+            let energy = power * self.calibration;
+            let target = if energy > 0.0 {
+                (10.0 * energy.log10()).clamp(FLOOR_DB, 0.0)
             } else {
                 FLOOR_DB
             };
@@ -175,41 +202,80 @@ impl Analyzer {
     }
 }
 
-fn bin_of(freq: f32, sample_rate: f32) -> usize {
-    let bin = (freq as f64 * FFT_SIZE as f64 / sample_rate as f64).round();
-    (bin.max(1.0) as usize).min(FFT_SIZE / 2 - 1)
-}
-
+#[allow(dead_code)]
 pub fn band_freq(index: usize) -> f32 {
-    20.0 * (1_000.0f32).powf((index as f32 + 0.5) / BAND_BINS as f32)
+    ISO_THIRD_OCTAVE[index.min(BAND_BINS - 1)]
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    #[test]
-    fn a_sine_lands_in_the_band_around_its_frequency() {
-        let mut analyzer = Analyzer::new(48_000.0);
-        let sine: Vec<f32> = (0..FFT_SIZE * 10)
-            .map(|index| (std::f32::consts::TAU * 1_000.0 * index as f32 / 48_000.0).sin() * 0.5)
+    fn feed(analyzer: &mut Analyzer, freq: f32, amplitude: f32, frames: usize) {
+        let sine: Vec<f32> = (0..frames)
+            .map(|index| {
+                amplitude * (std::f32::consts::TAU * freq * index as f32 / 48_000.0).sin()
+            })
             .collect();
         for chunk in sine.chunks(256) {
             analyzer.push(chunk);
         }
+    }
+
+    fn loudest(analyzer: &Analyzer) -> (usize, f32) {
         let bands = analyzer.bands();
-        let loudest = bands
+        bands
             .iter()
             .enumerate()
             .max_by(|left, right| left.1.total_cmp(right.1))
-            .map(|(index, _)| index)
-            .unwrap();
-        let centre = band_freq(loudest);
+            .map(|(index, level)| (index, *level))
+            .unwrap()
+    }
+
+    #[test]
+    fn the_bands_are_the_iso_third_octave_centres() {
+        assert_eq!(BAND_BINS, 31);
+        assert_eq!(ISO_THIRD_OCTAVE[0], 20.0);
+        assert_eq!(ISO_THIRD_OCTAVE[17], 1_000.0);
+        assert_eq!(ISO_THIRD_OCTAVE[30], 20_000.0);
+        for pair in ISO_THIRD_OCTAVE.windows(2) {
+            let ratio = pair[1] / pair[0];
+            // The preferred numbers are rounded (125 → 160 is 1.28, not
+            // 1.2599); the series never drifts more than a few percent.
+            assert!(
+                (ratio - 2f32.powf(1.0 / 3.0)).abs() < 0.06,
+                "{:?} is not a third of an octave apart (ratio {ratio})",
+                pair
+            );
+        }
+        assert_eq!(band_freq(17), 1_000.0);
+    }
+
+    #[test]
+    fn a_sine_lands_in_its_own_band_and_reads_dbfs_rms() {
+        let mut analyzer = Analyzer::new(48_000.0);
+        feed(&mut analyzer, 1_000.0, 0.5, FFT_SIZE * 10);
+        let (index, level) = loudest(&analyzer);
+        assert_eq!(band_freq(index), 1_000.0, "a 1 kHz tone lit {}", band_freq(index));
+        // Half scale is −9.03 dBFS RMS; the smoothing settles within a dB.
         assert!(
-            (centre - 1_000.0).abs() < 260.0,
-            "loudest band centred at {centre} Hz"
+            (level - -9.03).abs() < 1.0,
+            "half-scale 1 kHz read {level} dBFS"
         );
-        assert!(bands[loudest] > -12.0, "level {}", bands[loudest]);
+    }
+
+    #[test]
+    fn every_iso_centre_is_measured_where_it_is_drawn() {
+        for (index, centre) in ISO_THIRD_OCTAVE.iter().enumerate() {
+            if *centre < 35.0 || *centre > 18_000.0 {
+                continue;
+            }
+            let mut analyzer = Analyzer::new(48_000.0);
+            feed(&mut analyzer, *centre, 0.5, FFT_SIZE * 8);
+            let (found, level) = loudest(&analyzer);
+            assert_eq!(found, index, "{centre} Hz lit {}", band_freq(found));
+            assert!(level > -20.0, "{centre} Hz read only {level} dBFS");
+        }
     }
 
     #[test]
@@ -224,13 +290,15 @@ mod tests {
     #[test]
     fn bands_never_exceed_full_scale() {
         let mut analyzer = Analyzer::new(44_100.0);
-        let loud: Vec<f32> = (0..FFT_SIZE * 3)
+        let loud: Vec<f32> = (0..FFT_SIZE * 20)
             .map(|index| (std::f32::consts::TAU * 100.0 * index as f32 / 44_100.0).sin())
             .collect();
         for chunk in loud.chunks(512) {
             analyzer.push(chunk);
         }
         assert!(analyzer.bands().iter().all(|band| *band <= 0.0));
+        let (_, level) = loudest(&analyzer);
+        assert!((level - -3.01).abs() < 0.7, "a full-scale sine read {level} dBFS");
     }
 
     #[test]

@@ -38,7 +38,9 @@ impl Lab {
             directory,
             child: None,
         };
-        lab.write_state(&format!("default={DEVICE}\nsinks={DEVICE}\nmodule=0\n"));
+        lab.write_state(&format!(
+            "default={DEVICE}\nsinks={DEVICE}\nmodule=0\nvol.{DEVICE}=31\nmute.{DEVICE}=no\n"
+        ));
         lab
     }
 
@@ -219,6 +221,65 @@ fn a_killed_process_still_restores_the_output() {
         let _ = child.wait();
     }
     lab.wait_for("the watchdog to restore the output", Lab::released);
+}
+
+#[test]
+fn the_mixer_is_the_device_volume() {
+    let mut lab = Lab::new("mixer");
+    lab.start();
+    lab.wait_for("the equalizer sink", Lab::engaged);
+    // The device is held at unity while the equalizer owns the output, and the
+    // mixer adopts the level the device was playing at, so nothing jumps.
+    lab.wait_for("the device held at unity", |lab| {
+        lab.field(&format!("vol.{DEVICE}")) == "100"
+    });
+    lab.wait_for("the mixer adopting the device level", |lab| {
+        lab.field("vol.ouros_eq") == "31"
+    });
+
+    lab.wait_until_listening();
+    let output = lab.run(&["--volume", "65"]);
+    assert!(
+        output.status.success(),
+        "volume failed: {:?}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    lab.wait_for("the mixer at 65%", |lab| lab.field("vol.ouros_eq") == "65");
+
+    lab.quit();
+    lab.wait_for("the output to be restored", Lab::released);
+    // The one number the owner set follows the output, so quitting at 65%
+    // leaves the device at 65% rather than at full scale.
+    assert_eq!(lab.field(&format!("vol.{DEVICE}")), "65");
+    assert_eq!(lab.field(&format!("mute.{DEVICE}")), "no");
+    assert!(
+        lab.log()
+            .contains(&format!("set-sink-volume ouros_eq 65%")),
+        "the mixer was never set: {:?}",
+        lab.log()
+    );
+}
+
+#[test]
+fn a_mute_is_not_left_behind_on_the_device() {
+    let mut lab = Lab::new("mute");
+    lab.start();
+    lab.wait_for("the equalizer sink", Lab::engaged);
+    lab.wait_until_listening();
+    // Mute the mixer the way the panel does, then quit.
+    Command::new(lab.path("bin").join("pactl"))
+        .env("LAB", &lab.directory)
+        .args(["set-sink-mute", "ouros_eq", "1"])
+        .output()
+        .unwrap();
+    assert_eq!(lab.field("mute.ouros_eq"), "yes");
+    lab.quit();
+    lab.wait_for("the output to be restored", Lab::released);
+    assert_eq!(
+        lab.field(&format!("mute.{DEVICE}")),
+        "no",
+        "quitting while muted must not leave the device silent"
+    );
 }
 
 #[test]

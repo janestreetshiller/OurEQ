@@ -13,6 +13,11 @@ runtime=${MEASURE_RUNTIME:-/tmp/oureq-measure}
 probe=oureq_probe
 export XDG_RUNTIME_DIR=$runtime
 export XDG_DATA_HOME=$runtime/data
+# Changing the runtime directory hides the session's PulseAudio socket; keep
+# talking to the server that is already running.
+if [ -z "${PULSE_SERVER:-}" ] && [ -S "/run/user/$(id -u)/pulse/native" ]; then
+  export PULSE_SERVER="unix:/run/user/$(id -u)/pulse/native"
+fi
 mkdir -p "$runtime" "$XDG_DATA_HOME"
 
 pkill -x oureq 2>/dev/null || true

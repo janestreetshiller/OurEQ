@@ -27,7 +27,6 @@ pub struct Theme {
     pub urgent: Color32,
     pub border: Color32,
     pub border_width: f32,
-    pub radius: f32,
 }
 
 fn state_home() -> PathBuf {
@@ -36,14 +35,6 @@ fn state_home() -> PathBuf {
     }
     let home = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_default();
     home.join(".local/state")
-}
-
-fn config_home() -> PathBuf {
-    if let Some(config) = std::env::var_os("XDG_CONFIG_HOME") {
-        return PathBuf::from(config);
-    }
-    let home = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_default();
-    home.join(".config")
 }
 
 fn theme_directory() -> PathBuf {
@@ -103,12 +94,16 @@ fn parse_color(text: &str) -> Option<Color32> {
             channel(2..4)?,
             channel(4..6)?,
         )),
-        8 => Some(Color32::from_rgba_unmultiplied(
-            channel(0..2)?,
-            channel(2..4)?,
-            channel(4..6)?,
-            channel(6..8)?,
-        )),
+        8 => {
+            let alpha = channel(6..8)?;
+            let scale = |value: u8| ((value as u16 * alpha as u16 + 127) / 255) as u8;
+            Some(Color32::from_rgba_premultiplied(
+                scale(channel(0..2)?),
+                scale(channel(2..4)?),
+                scale(channel(4..6)?),
+                alpha,
+            ))
+        }
         _ => None,
     }
 }
@@ -155,94 +150,16 @@ fn number(values: &HashMap<String, String>, key: &str, fallback: f32) -> f32 {
         .unwrap_or(fallback)
 }
 
-/// The effective value Hyprland is running with. The panel is launched from the
-/// bar, so it inherits the compositor's environment and can ask the same
-/// question the shell asks.
-fn hyprland_option(option: &str) -> Option<f32> {
-    let output = Command::new("hyprctl")
-        .args(["getoption", option])
-        .output()
-        .ok()?;
-    if !output.status.success() {
-        return None;
-    }
-    let text = String::from_utf8_lossy(&output.stdout);
-    for line in text.lines() {
-        let line = line.trim();
-        if let Some(value) = line.strip_prefix("int:") {
-            return value.trim().parse().ok();
-        }
-        if let Some(value) = line.strip_prefix("float:") {
-            return value.trim().parse().ok();
-        }
-        if let Some(value) = line.strip_prefix("custom type:") {
-            return value.trim().parse().ok();
-        }
-    }
-    None
-}
-
-/// A number out of the Hyprland config the shell mirrors (rounding, gaps).
-fn hyprland_number(pattern: &str, fallback: f32) -> f32 {
-    if let Ok(value) = std::env::var("OUREQ_RADIUS")
-        && pattern == "decoration:rounding"
-        && let Ok(parsed) = value.trim().parse::<f32>()
-    {
-        return parsed;
-    }
-    if let Some(value) = hyprland_option(pattern) {
-        return value;
-    }
-    let mut candidates = Vec::new();
-    candidates.push(config_home().join("hypr/looknfeel.lua"));
-    candidates.push(config_home().join("hypr/hyprland.conf"));
-    if let Ok(entries) = std::fs::read_dir(config_home().join("hypr")) {
-        for entry in entries.flatten() {
-            let path = entry.path();
-            if path.extension().is_some_and(|extension| extension == "lua"
-                || extension == "conf")
-            {
-                candidates.push(path);
-            }
-        }
-    }
-    let key = pattern
-        .split_once('=')
-        .map(|(left, _)| left.trim().to_string())
-        .unwrap_or_else(|| pattern.to_string());
-    for path in candidates {
-        let Ok(text) = std::fs::read_to_string(&path) else {
-            continue;
-        };
-        for line in text.lines() {
-            let line = line.split("--").next().unwrap_or(line).split('#').next().unwrap_or(line);
-            let Some((left, right)) = line.split_once('=') else {
-                continue;
-            };
-            if left.trim().replace(' ', "") != key.replace(' ', "") {
-                continue;
-            }
-            let value = right
-                .trim()
-                .trim_end_matches(',')
-                .trim_matches('"')
-                .split_whitespace()
-                .next()
-                .unwrap_or("");
-            if let Ok(parsed) = value.trim_end_matches(',').parse::<f32>() {
-                return parsed;
-            }
-        }
-    }
-    fallback
-}
-
 fn with_alpha(color: Color32, alpha: f32) -> Color32 {
-    Color32::from_rgba_unmultiplied(
-        color.r(),
-        color.g(),
-        color.b(),
-        (alpha.clamp(0.0, 1.0) * 255.0) as u8,
+    let alpha = (alpha.clamp(0.0, 1.0) * 255.0).round() as u8;
+    let scale = |channel: u8| -> u8 {
+        ((channel as u16 * alpha as u16 + 127) / 255) as u8
+    };
+    Color32::from_rgba_premultiplied(
+        scale(color.r()),
+        scale(color.g()),
+        scale(color.b()),
+        alpha,
     )
 }
 
@@ -271,14 +188,7 @@ impl Theme {
             urgent,
             border: with_alpha(border, border_alpha),
             border_width,
-            radius: hyprland_number("decoration:rounding", 0.0).max(0.0),
         }
-    }
-
-    /// Chrome smaller than a panel follows the window rounding, capped so a pill
-    /// never becomes a stadium when the theme rounds hard.
-    pub fn small_radius(&self) -> f32 {
-        self.radius.min(4.0)
     }
 
     /// The card background: the theme's popup surface, lifted very slightly at
@@ -296,7 +206,7 @@ fn lift(color: Color32, amount: f32) -> Color32 {
     let lift = |channel: u8| -> u8 {
         (channel as f32 + (255.0 - channel as f32) * amount).round() as u8
     };
-    Color32::from_rgba_unmultiplied(lift(color.r()), lift(color.g()), lift(color.b()), color.a())
+    Color32::from_rgba_premultiplied(lift(color.r()), lift(color.g()), lift(color.b()), color.a())
 }
 
 /// Load the shell's typeface, so the panel sets in the same face as the bar.
@@ -375,7 +285,6 @@ mod tests {
             urgent: FALLBACK_URGENT,
             border: with_alpha(FALLBACK_ACCENT, 1.0),
             border_width: 2.0,
-            radius: 0.0,
         };
         assert_eq!(theme.background, FALLBACK_BACKGROUND);
         assert_ne!(theme.card_top(), theme.card_bottom());

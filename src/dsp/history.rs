@@ -96,6 +96,7 @@ impl History {
         self.amending = false;
     }
 
+    #[allow(dead_code)]
     pub fn depth(&self) -> usize {
         self.entries.len()
     }

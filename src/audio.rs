@@ -54,6 +54,9 @@ impl Default for Frame {
 pub struct Session {
     pub settings: EqSettings,
     pub target: String,
+    /// The volume the device had before the equalizer took it. Recovery uses
+    /// it when the mixer's own level cannot be read.
+    pub device_volume: Option<f32>,
 }
 
 /// The shape an output keeps for itself, so the Volt 1 and the built-in
@@ -107,16 +110,24 @@ pub fn load_session() -> Option<Session> {
     }
     Some(Session {
         settings: serde_json::from_value(value.get("settings")?.clone()).ok()?,
+        device_volume: value
+            .get("device_volume")
+            .and_then(|level| level.as_f64())
+            .map(|level| level as f32),
         target,
     })
 }
 
-pub fn save_session(settings: &EqSettings, target: &str) {
+pub fn save_session(settings: &EqSettings, target: &str, device_volume: Option<f32>) {
     let directory = data_directory();
     if fs::create_dir_all(&directory).is_err() {
         return;
     }
-    let body = serde_json::json!({ "settings": settings, "target": target });
+    let body = serde_json::json!({
+        "settings": settings,
+        "target": target,
+        "device_volume": device_volume,
+    });
     let Ok(encoded) = serde_json::to_vec_pretty(&body) else {
         return;
     };
@@ -205,6 +216,105 @@ fn default_sink() -> Option<String> {
         .ok()
         .map(|output| output.trim().to_string())
         .filter(|name| !name.is_empty())
+}
+
+/// Read a percentage out of `pactl get-sink-volume`:
+/// `Volume: front-left: 45875 /  70% / -9.29 dB, ...`.
+fn parse_percent(text: &str) -> Option<f32> {
+    let head = text.split('%').next()?;
+    let number = head
+        .rsplit(|character: char| character.is_whitespace() || character == '/')
+        .find(|token| !token.is_empty())?;
+    let percent = number.trim().parse::<f32>().ok()?;
+    percent.is_finite().then(|| (percent / 100.0).clamp(0.0, 1.0))
+}
+
+fn sink_volume(name: &str) -> Option<f32> {
+    parse_percent(&pactl(&["get-sink-volume", name]).ok()?)
+}
+
+fn set_sink_volume(name: &str, level: f32) -> Option<()> {
+    let percent = (level.clamp(0.0, 1.0) * 100.0).round() as u32;
+    pactl(&["set-sink-volume", name, &format!("{percent}%")]).ok()?;
+    Some(())
+}
+
+fn sink_mute(name: &str) -> Option<bool> {
+    Some(pactl(&["get-sink-mute", name]).ok()?.contains("yes"))
+}
+
+fn set_sink_mute(name: &str, muted: bool) -> Option<()> {
+    pactl(&["set-sink-mute", name, if muted { "1" } else { "0" }]).ok()?;
+    Some(())
+}
+
+/// Panel unit tests run without an audio server and must never move the build
+/// host's mixer. The release tests exercise the real calls against a stand-in.
+#[cfg(test)]
+fn mixing_available() -> bool {
+    false
+}
+
+#[cfg(not(test))]
+fn mixing_available() -> bool {
+    true
+}
+
+/// The mixer: the default sink's level. While the equalizer runs, that is the
+/// equalizer sink, so this is the same number the volume keys and the shell's
+/// own volume indicator show.
+pub fn output_volume() -> Option<f32> {
+    if !mixing_available() {
+        return None;
+    }
+    default_sink().and_then(|sink| sink_volume(&sink))
+}
+
+pub fn set_output_volume(level: f32) {
+    let level = level.clamp(0.0, 1.0);
+    if mixing_available() {
+        if let Some(sink) = default_sink() {
+            let _ = set_sink_volume(&sink, level);
+        }
+        save_mixer_level(level);
+    }
+}
+
+pub fn output_muted() -> bool {
+    if !mixing_available() {
+        return false;
+    }
+    default_sink()
+        .and_then(|sink| sink_mute(&sink))
+        .unwrap_or(false)
+}
+
+pub fn set_output_mute(muted: bool) {
+    if mixing_available()
+        && let Some(sink) = default_sink()
+    {
+        let _ = set_sink_mute(&sink, muted);
+    }
+}
+
+fn mixer_path() -> PathBuf {
+    data_directory().join("mixer")
+}
+
+/// Remember the last mixer level on disk, so a crash cannot leave the device
+/// at full scale when the watchdog or `--restore` puts the output back.
+fn save_mixer_level(level: f32) {
+    let path = mixer_path();
+    if let Some(directory) = path.parent() {
+        let _ = fs::create_dir_all(directory);
+    }
+    let _ = fs::write(&path, format!("{}", (level.clamp(0.0, 1.0) * 100.0).round() as u32));
+}
+
+fn read_mixer_level() -> Option<f32> {
+    let text = fs::read_to_string(mixer_path()).ok()?;
+    let percent = text.trim().parse::<f32>().ok()?;
+    percent.is_finite().then(|| (percent / 100.0).clamp(0.0, 1.0))
 }
 
 fn unload_sink() {
@@ -329,6 +439,8 @@ pub struct AudioEngine {
     capture: Option<Child>,
     playback: Option<Child>,
     settings: EqSettings,
+    /// The device's own level before it was set to unity, kept for recovery.
+    device_volume: Option<f32>,
     restored: bool,
 }
 
@@ -485,7 +597,16 @@ impl AudioEngine {
         let remembered = load_session().map(|session| session.target);
         let target = choose_target(remembered)
             .ok_or("Connect a speaker, headphones or interface first.")?;
+        // The mixer is the single volume: the device itself runs at unity while
+        // the equalizer owns the output, and the equalizer sink starts at the
+        // level the device was playing at. Quitting writes the mixer's level
+        // back onto the device, so the loudness never jumps.
+        let device_volume = sink_volume(&target);
         install_sink()?;
+        let _ = set_sink_volume(&target, 1.0);
+        if let Some(level) = device_volume {
+            let _ = set_sink_volume(SINK, level);
+        }
         pactl(&["set-default-sink", SINK])?;
         // Everything that was already playing moves across, so the equalizer
         // owns the whole output instead of shaping a copy beside it.
@@ -495,18 +616,28 @@ impl AudioEngine {
         let revision = Arc::new(AtomicU64::new(1));
         let frame = Arc::new(Mutex::new(Frame::default()));
         let stop = Arc::new(AtomicBool::new(false));
-        let pipeline = spawn_pipeline(
+        let pipeline = match spawn_pipeline(
             &target,
             Arc::clone(&shared),
             Arc::clone(&revision),
             Arc::clone(&frame),
             Arc::clone(&stop),
             settings,
-        )?;
+        ) {
+            Ok(pipeline) => pipeline,
+            Err(error) => {
+                // The sink is already installed and the default already moved:
+                // put the machine back before reporting, or a failure would
+                // leave it pointing at a sink with nothing behind it.
+                restore_output(&target);
+                return Err(error);
+            }
+        };
 
-        save_session(&settings, &target);
+        save_session(&settings, &target, device_volume);
         remember_target(&target);
         Ok(Self {
+            device_volume,
             target,
             shared,
             revision,
@@ -537,26 +668,73 @@ impl AudioEngine {
             let _ = playback.kill();
             let _ = playback.wait();
         }
+        // The mixer keeps its level across the switch; the old device gets that
+        // level back on its own slider and the new one runs at unity.
+        let mixer = sink_volume(SINK).or_else(read_mixer_level);
+        let _ = set_sink_volume(&self.target, mixer.unwrap_or(1.0));
+        let device_volume = sink_volume(target);
+        let _ = set_sink_volume(target, 1.0);
+        if let Some(level) = mixer {
+            let _ = set_sink_volume(SINK, level);
+            save_mixer_level(level);
+        }
         let stop = Arc::new(AtomicBool::new(false));
-        let pipeline = spawn_pipeline(
+        let pipeline = match spawn_pipeline(
             target,
             Arc::clone(&self.shared),
             Arc::clone(&self.revision),
             Arc::clone(&self.frame),
             Arc::clone(&stop),
             self.settings,
-        )?;
+        ) {
+            Ok(pipeline) => pipeline,
+            Err(error) => {
+                // The old device is already released and at the mixer level.
+                // Try to bring it back so a failed switch is not a silent
+                // machine, then report the failure.
+                let recovery = spawn_pipeline(
+                    &self.target,
+                    Arc::clone(&self.shared),
+                    Arc::clone(&self.revision),
+                    Arc::clone(&self.frame),
+                    Arc::clone(&stop),
+                    self.settings,
+                );
+                match recovery {
+                    Ok(pipeline) => {
+                        self.stop = stop;
+                        self.capture = Some(pipeline.capture);
+                        self.playback = Some(pipeline.playback);
+                    }
+                    Err(_) => restore_output(&self.target),
+                }
+                return Err(error);
+            }
+        };
         pactl(&["set-default-sink", SINK])?;
         self.stop = stop;
         self.capture = Some(pipeline.capture);
         self.playback = Some(pipeline.playback);
         self.target = target.to_string();
+        self.device_volume = device_volume;
         remember_target(target);
-        save_session(&self.settings, target);
+        save_session(&self.settings, target, device_volume);
         Ok(())
     }
 
+    /// Hand a new shape to the audio thread. A continuous gesture calls
+    /// `apply_live`, which skips the session write; the release calls `apply`,
+    /// which persists. Disk is not a place to be sixty times a second.
     pub fn apply(&mut self, settings: EqSettings) {
+        self.update(settings);
+        save_session(&self.settings, &self.target, self.device_volume);
+    }
+
+    pub fn apply_live(&mut self, settings: EqSettings) {
+        self.update(settings);
+    }
+
+    fn update(&mut self, settings: EqSettings) {
         let settings = settings.sanitized();
         if settings == self.settings {
             return;
@@ -566,7 +744,6 @@ impl AudioEngine {
             shared.1 = settings;
         }
         self.revision.fetch_add(1, Ordering::Relaxed);
-        save_session(&settings, &self.target);
     }
 
     pub fn frame(&self) -> Frame {
@@ -611,10 +788,21 @@ impl Drop for AudioEngine {
 }
 
 pub fn restore_output(target: &str) {
+    // The mixer's last level moves onto the device before the mixer goes away,
+    // so the owner hears the same loudness after the equalizer stops.
+    let mixer = sink_volume(SINK)
+        .or_else(read_mixer_level)
+        .or_else(|| load_session().and_then(|session| session.device_volume));
     // Streams go back first, then the default, so the system is never pointed
     // at a sink that is about to be unloaded.
     if !target.is_empty() {
         release_streams(target);
+        if let Some(level) = mixer {
+            let _ = set_sink_volume(target, level);
+        }
+        // A muted mixer should not leave the device silent with no mixer left
+        // to unmute it.
+        let _ = set_sink_mute(target, false);
         let _ = pactl(&["set-default-sink", target]);
     }
     unload_sink();
@@ -629,6 +817,10 @@ pub fn recover_output() {
             .or_else(|| sinks().into_iter().find(|name| name != SINK));
         if let Some(target) = &target {
             release_streams(target);
+            if let Some(level) = sink_volume(SINK).or_else(read_mixer_level) {
+                let _ = set_sink_volume(target, level);
+            }
+            let _ = set_sink_mute(target, false);
             let _ = pactl(&["set-default-sink", target]);
         }
     }
@@ -646,6 +838,13 @@ pub fn force_restore() -> String {
     match target {
         Some(target) => {
             release_streams(&target);
+            let mixer = sink_volume(SINK)
+                .or_else(read_mixer_level)
+                .or_else(|| load_session().and_then(|session| session.device_volume));
+            if let Some(level) = mixer {
+                let _ = set_sink_volume(&target, level);
+            }
+            let _ = set_sink_mute(&target, false);
             let _ = pactl(&["set-default-sink", &target]);
             unload_sink();
             target

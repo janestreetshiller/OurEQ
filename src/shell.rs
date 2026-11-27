@@ -78,6 +78,7 @@ pub enum Command {
     Show(Option<Anchor>),
     Hide,
     Bypass,
+    Volume(u8),
     Quit,
 }
 
@@ -206,7 +207,7 @@ pub fn run(app: OurEq, control: Control, open: bool, anchor: Option<Anchor>) -> 
     let shm: wl_shm::WlShm = globals
         .bind(&qh, 1..=1, ())
         .map_err(|error| format!("wl_shm: {error}"))?;
-    let seat: Option<wl_seat::WlSeat> = globals.bind(&qh, 5..=9, ()).ok();
+    let _seat: Option<wl_seat::WlSeat> = globals.bind(&qh, 5..=9, ()).ok();
 
     let mut sink = Sink {
         queue: qh.clone(),
@@ -323,6 +324,9 @@ pub fn run(app: OurEq, control: Control, open: bool, anchor: Option<Anchor>) -> 
                 sink.app.toggle_bypass();
                 sink.control.open.store(false, Ordering::Relaxed);
             }
+            Command::Volume(percent) => {
+                sink.app.set_output_level(percent as f32 / 100.0);
+            }
             Command::None => {}
         }
 
@@ -363,6 +367,7 @@ pub fn run(app: OurEq, control: Control, open: bool, anchor: Option<Anchor>) -> 
 
         if sink.last_state_write.elapsed() > Duration::from_millis(400) {
             sink.last_state_write = Instant::now();
+            sink.app.refresh();
             sink.app.write_state(open);
         }
 

@@ -1,11 +1,65 @@
 # OurEQ design notes
 
+## One mixer, one volume
+
+The panel has exactly one volume: `VOL`. It is the output's level — the same
+sink the system volume keys and the shell's indicator move. The device itself is
+held at unity while the equalizer runs, and the mixer's level is written back to
+the device when the equalizer stops, so starting, working and quitting never
+change the loudness.
+
+`TRIM` is not a second volume. It is the equalizer's output gain, the preamp a
+boosted shape needs, and `AUTO` prints the cut auto gain is applying. They are
+labelled apart and live apart.
+
+## Squared chrome
+
+Cards, menus, buttons, switches, fader caps and the bar mark are square. The
+panel is part of the bar's chrome; it does not imitate a floating window and it
+does not borrow the compositor's window rounding. One corner constant: zero.
+
+## One type scale
+
+Every string in the panel is set from five sizes:
+
+| Size | Role |
+| --- | --- |
+| 9 px | uppercase section labels, axis numbers, safety flags |
+| 10 px | menu metadata, status, help rows |
+| 11 px | values, menu rows, device line |
+| 12 px | the selected band's readout |
+| 14 px | the product name |
+
+No ad-hoc size is allowed outside that list. Spacing sits on a 4 px rhythm;
+rows are 22, 24, 26 or 28 px.
+
+## One place per value
+
+A value is printed once, where it belongs:
+
+- the selected band's frequency, gain and Q live on the readout line; a chip
+  over another node prints that node's values while the pointer is on it, and a
+  chip never prints the band the readout already carries;
+- the preset's name appears in the preset row only — the sub line carries the
+  output and the Spotify source, not a second copy of the preset;
+- the limiter and clip flags live over the meter they describe;
+- the auto-gain cut lives on the `AUTO` control that applies it.
+
+Nothing overlaps: each row owns its rectangle, labels are truncated to their
+own width, and hover feedback never draws a second copy of a printed value.
+
+## Simplified values
+
+Values are printed at the precision a person can use, not at the precision the
+float happens to have: integer percent for volume, one decimal for dB, one
+decimal for Q and for a peak's width in octaves, one decimal for kilohertz under
+10 kHz and whole kilohertz above. Zero is printed as `0 dB`, not `+0.0 dB`.
+
 ## One status line, not tips
 
-Anything that explains a control — a node's frequency, gain and Q, the value
-under the pointer, a preset's device, a shortcut — belongs on a single status
-line at the bottom of the panel, left of the meter. It reads out whatever the
-pointer is over, falls back to the current selection, then to nothing.
-
-No floating tips, no info cards, no boxes that open to explain a control. The
-panel stays quiet: graph, rail, one line of type at the bottom.
+Anything that explains a control — a node's frequency, gain, Q and width, the
+level under the pointer, a preset's device, a shortcut — belongs on the readout
+line above the band strip, or on the node chip while another node is under the
+pointer. It falls back to the selected band. No floating tips, no info cards, no
+boxes that open to explain a control. The panel stays quiet: graph, mixer, one
+line of type.

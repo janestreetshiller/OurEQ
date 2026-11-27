@@ -1,0 +1,32 @@
+#!/usr/bin/env bash
+# Show or hide OurEQ, launching it the first time.
+#
+# Arguments pass straight through: the bar sends `--toggle --at x,y,w,h,screen`
+# so the first click starts the panel open underneath the bar item, and a later
+# click only asks the running instance to fold.
+set -euo pipefail
+
+if pgrep -x oureq >/dev/null; then
+  exec oureq "$@"
+fi
+
+log="${XDG_RUNTIME_DIR:-/tmp}/oureq.log"
+socket="${XDG_RUNTIME_DIR:-/tmp}/oureq.sock"
+
+for argument in "$@"; do
+  if [ "$argument" = "--bypass" ] || [ "$argument" = "--volume" ]; then
+    # Nothing to talk to yet: start folded, then hand over the command.
+    setsid oureq --hidden >"$log" 2>&1 &
+    for _ in $(seq 120); do
+      [ -S "$socket" ] && break
+      sleep 0.05
+    done
+    exec oureq "$@"
+  fi
+done
+
+setsid oureq "$@" >"$log" 2>&1 &
+for _ in $(seq 120); do
+  pgrep -x oureq >/dev/null && exit 0
+  sleep 0.05
+done
