@@ -3231,70 +3231,10 @@ mod tests {
     #[test]
     #[ignore]
     fn panel_frame_budget() {
-        let preset = builtin_presets()
-            .into_iter()
-            .find(|preset| preset.name == "Headphones")
-            .expect("a preset");
-        let mut app = OurEq::new(None, preset.settings, None);
-        app.preset_name = Some(preset.name);
-        app.just_opened = false;
-        let frames = 240;
-        let bands = std::thread::available_parallelism()
-            .map(|threads| threads.get().min(8))
-            .unwrap_or(1);
         for scale in [1.0f32, 2.0] {
-        let ctx = egui::Context::default();
-        install_fonts(&ctx);
-        apply_style(&ctx);
-        let mut textures = Textures::default();
-        let mut canvas = Canvas::new((WIDTH * scale) as usize, (HEIGHT * scale) as usize);
-        canvas.scale = scale;
-        ctx.set_pixels_per_point(scale);
-        let (mut run_time, mut tess_time, mut draw_time) = (0.0, 0.0, 0.0);
-        let mut primitives = Vec::new();
-        let start = std::time::Instant::now();
-        for _ in 0..frames {
-            let input = egui::RawInput {
-                screen_rect: Some(Rect::from_min_size(
-                    pos2(0.0, 0.0),
-                    vec2(WIDTH, HEIGHT),
-                )),
-                ..Default::default()
-            };
-            let before = std::time::Instant::now();
-            let output = ctx.run(input, |ctx| {
-                app.panel(ctx);
-            });
-            run_time += before.elapsed().as_secs_f64();
-            textures.apply(&output.textures_delta);
-            let before = std::time::Instant::now();
-            primitives = ctx.tessellate(output.shapes, 1.0);
-            tess_time += before.elapsed().as_secs_f64();
-            let before = std::time::Instant::now();
-            canvas.clear();
-            canvas.draw_parallel(&primitives, &textures, bands);
-            draw_time += before.elapsed().as_secs_f64();
-        }
-        let each = start.elapsed().as_secs_f64() * 1000.0 / frames as f64;
-        println!(
-            "scale {scale}: {each:.2} ms ({:.0} fps ceiling); run {:.2} ms, tessellate {:.2} ms, raster {:.2} ms",
-            1000.0 / each,
-            run_time * 1000.0 / frames as f64,
-            tess_time * 1000.0 / frames as f64,
-            draw_time * 1000.0 / frames as f64,
-        );
-        let mut single_time = 0.0;
-        for _ in 0..20 {
-            let before = std::time::Instant::now();
-            canvas.clear();
-            canvas.draw(&primitives, &textures);
-            single_time += before.elapsed().as_secs_f64();
-        }
-        println!(
-            "scale {scale}: single-thread raster {:.2} ms",
-            single_time * 1000.0 / 20.0
-        );
-        assert!(each < 16.0, "a frame costs {each:.2} ms");
+            let (ms, fps) = benchmark(EqSettings::flat(), 240, scale).expect("a benchmark");
+            println!("scale {scale}: {ms:.2} ms/frame, {fps:.0} fps");
+            assert!(ms < 16.0, "a {scale}x frame costs {ms:.2} ms");
         }
     }
 
