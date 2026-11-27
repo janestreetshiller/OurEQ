@@ -9,6 +9,8 @@ use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 const DEVICE: &str = "alsa_output.fake_speakers";
@@ -16,6 +18,7 @@ const DEVICE: &str = "alsa_output.fake_speakers";
 struct Lab {
     directory: PathBuf,
     child: Option<Child>,
+    soloist: Option<(Arc<AtomicBool>, std::thread::JoinHandle<()>)>,
 }
 
 impl Lab {
@@ -37,6 +40,7 @@ impl Lab {
         let lab = Self {
             directory,
             child: None,
+            soloist: None,
         };
         lab.write_state(&format!(
             "default={DEVICE}\nsinks={DEVICE}\nmodule=0\nvol.{DEVICE}=31\nmute.{DEVICE}=no\n"
@@ -112,6 +116,9 @@ impl Lab {
     /// Start the audio path without a panel: the same engine, guard, control
     /// socket and recovery the drop-down runs, then wait.
     fn start(&mut self) {
+        if self.path("soloist.volume").exists() && self.soloist.is_none() {
+            self.start_soloist();
+        }
         let log = fs::OpenOptions::new()
             .create(true)
             .append(true)
@@ -126,6 +133,96 @@ impl Lab {
             .spawn()
             .expect("the equalizer starts");
         self.child = Some(child);
+    }
+
+    fn start_soloist(&mut self) {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let directory = self.path("data/soloist");
+        fs::create_dir_all(&directory).unwrap();
+        fs::write(directory.join("ws.addr"), "127.0.0.1").unwrap();
+        fs::write(directory.join("ws.port"), listener.local_addr().unwrap().port().to_string()).unwrap();
+        let lab = self.directory.clone();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stopped = Arc::clone(&stop);
+        let worker = std::thread::spawn(move || {
+            use std::io::Write;
+            use tungstenite::Message;
+            let mut socket = None;
+            let mut volume = None;
+            while !stopped.load(Ordering::Relaxed) {
+                if socket.is_none() {
+                    match listener.accept() {
+                        Ok((stream, _)) => {
+                            stream.set_read_timeout(Some(Duration::from_millis(50))).unwrap();
+                            stream.set_write_timeout(Some(Duration::from_millis(100))).unwrap();
+                            let mut log = fs::OpenOptions::new().create(true).append(true)
+                                .open(lab.join("soloist.log")).unwrap();
+                            writeln!(log, "ws connected").unwrap();
+                            let mut connected = tungstenite::accept(stream).unwrap();
+                            connected.send(Message::Text(serde_json::json!({
+                                "type": "auth_state", "logged_in": true, "is_active": true
+                            }).to_string().into())).unwrap();
+                            socket = Some(connected);
+                            volume = None;
+                        }
+                        Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                            std::thread::sleep(Duration::from_millis(10));
+                            continue;
+                        }
+                        Err(error) => panic!("fake Soloist listener: {error}"),
+                    }
+                }
+                let Some(current) = fs::read_to_string(lab.join("soloist.volume"))
+                    .ok().and_then(|value| value.trim().parse::<u8>().ok()) else {
+                    std::thread::sleep(Duration::from_millis(5));
+                    continue;
+                };
+                let connected = socket.as_mut().unwrap();
+                if volume != Some(current) {
+                    let event = if volume.is_none() {
+                        serde_json::json!({
+                            "type": "playback_state", "status": "playing",
+                            "is_active": true, "volume": current,
+                            "item": {"uri": "spotify:track:regression", "decorations": {
+                                "identity": {"name": "Regression track"}
+                            }}
+                        })
+                    } else {
+                        serde_json::json!({"type": "volume_changed", "volume": current})
+                    };
+                    if connected.send(Message::Text(event.to_string().into())).is_err() {
+                        socket = None;
+                        continue;
+                    }
+                    volume = Some(current);
+                }
+                match connected.read() {
+                    Ok(Message::Text(text)) => {
+                        let event: serde_json::Value = serde_json::from_str(&text).unwrap();
+                        let name = event["command"].as_str().unwrap();
+                        let mut log = fs::OpenOptions::new().create(true).append(true)
+                            .open(lab.join("soloist.log")).unwrap();
+                        writeln!(log, "ws {name}").unwrap();
+                        assert!(matches!(name, "get_state" | "get_auth_state"),
+                            "observation sent a control command: {name}");
+                        if name == "get_auth_state" {
+                            connected.send(Message::Text(serde_json::json!({
+                                "type": "auth_state", "logged_in": true, "is_active": true
+                            }).to_string().into())).unwrap();
+                        } else {
+                            volume = None;
+                        }
+                    }
+                    Ok(Message::Close(_)) => socket = None,
+                    Ok(_) => {}
+                    Err(tungstenite::Error::Io(error)) if matches!(error.kind(),
+                        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut) => {}
+                    Err(_) => socket = None,
+                }
+            }
+        });
+        self.soloist = Some((stop, worker));
     }
 
     fn app_log(&self) -> String {
@@ -200,6 +297,10 @@ impl Drop for Lab {
         if let Some(child) = &mut self.child {
             let _ = child.kill();
             let _ = child.wait();
+        }
+        if let Some((stop, worker)) = self.soloist.take() {
+            stop.store(true, Ordering::Relaxed);
+            worker.join().unwrap();
         }
         fs::remove_dir_all(&self.directory).ok();
     }
@@ -499,17 +600,13 @@ fn unified_unplug_mutes_a_fallback_before_routing_without_writing_levels() {
 }
 
 #[test]
-fn unified_headless_spotify_polling_never_repeatedly_lowers_or_pins_source() {
+fn unified_headless_spotify_events_never_lower_or_pin_the_source() {
     let mut lab = Lab::new("spotify-observation");
     fs::write(lab.path("soloist.volume"), "30").unwrap();
     lab.start();
     lab.wait_until_listening();
     lab.wait_for("the separately reported Spotify source level", |lab| {
         lab.published()["spotify"] == true && lab.published()["spotify_volume"] == 30
-    });
-    lab.wait_for("three source observations", |lab| {
-        fs::read_to_string(lab.path("soloist.log")).unwrap_or_default()
-            .lines().filter(|line| *line == "soloist ctl now").count() >= 3
     });
     fs::write(lab.path("soloist.volume"), "60").unwrap();
     lab.wait_for("the changed source level", |lab| {
@@ -520,7 +617,10 @@ fn unified_headless_spotify_polling_never_repeatedly_lowers_or_pins_source() {
     assert!(!lab.log().contains("set-sink-volume"));
     assert!(!lab.log().contains("set-sink-mute"));
     let log = fs::read_to_string(lab.path("soloist.log")).unwrap();
+    assert_eq!(log.lines().filter(|line| *line == "ws connected").count(), 1,
+        "source observation did not keep one persistent connection: {log}");
     assert!(!log.contains("ctl volume"), "observation wrote the source: {log}");
+    assert!(!log.contains("set_volume"), "observation wrote the source: {log}");
 }
 
 #[test]

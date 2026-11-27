@@ -155,8 +155,14 @@ decode. The equalizer runs on the float mix after it; nothing is re-encoded.
   Relabeling the source or resetting its slider would not solve that constraint.
 - `Unlink Spotify` clears the key and stops the service. Playback hands back to
   whatever Spotify last used.
-- The panel's `Spotify` line appears only while linked; the ⋯ menu shows the
-  current track.
+- `Spotify` sits beside `OurEQ` in the header, followed by previous, play/pause
+  and next controls. Track and artist share the existing output line; the
+  physical output remains visible at its right. No extra player card or volume.
+- Playback comes from Soloist's local WebSocket events on one background
+  worker, not blocking CLI calls during rendering. Buttons follow observed
+  state, disable while a command is pending, and show command failures rather
+  than pretending playback changed. Play on an inactive receiver activates it
+  before starting playback. Link and unlink also run outside the drawing thread.
 
 ## Presets and outputs
 

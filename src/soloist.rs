@@ -10,8 +10,14 @@
 //! panel calls this only when the owner asks, never on its own: restarting the
 //! daemon interrupts playback.
 
-use std::path::PathBuf;
+use serde_json::Value;
+use std::net::{IpAddr, SocketAddr, TcpStream};
+use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, mpsc};
+use std::time::{Duration, Instant};
+use tungstenite::{Message, WebSocket};
 
 /// Numeric unity for the synthetic preview; never enforced on a live player.
 pub const UNITY_VOLUME: u8 = 100;
@@ -22,6 +28,7 @@ pub struct State {
     pub running: bool,
     pub logged_in: bool,
     pub active: bool,
+    pub playing: bool,
     pub volume: Option<u8>,
     pub track: Option<String>,
 }
@@ -46,6 +53,437 @@ impl State {
         }
     }
 }
+/// Only transport is exposed: observing Connect volume must never write it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Transport {
+    Previous,
+    Play,
+    Pause,
+    Next,
+}
+
+#[derive(Clone, Debug)]
+pub struct Update {
+    pub state: State,
+    pub pending: bool,
+    pub error: Option<String>,
+}
+
+struct Shared {
+    // Coalesce snapshots while a hidden panel is not polling, rather than
+    // accumulating an unbounded event history or dropping the newest state.
+    latest: Mutex<Option<Update>>,
+    refresh: AtomicBool,
+    inflight: AtomicBool,
+    stop: AtomicBool,
+}
+
+/// One owned worker does all endpoint discovery, socket I/O and reconnection.
+/// Construction is deliberately explicit so previews need not start a worker.
+pub struct Client {
+    commands: mpsc::SyncSender<Transport>,
+    shared: Arc<Shared>,
+}
+
+impl Client {
+    pub fn new() -> Self {
+        Self::start(None)
+    }
+
+    fn start(directory: Option<PathBuf>) -> Self {
+        let (commands, receiver) = mpsc::sync_channel(8);
+        let shared = Arc::new(Shared {
+            latest: Mutex::new(None),
+            refresh: AtomicBool::new(false),
+            inflight: AtomicBool::new(false),
+            stop: AtomicBool::new(false),
+        });
+        let worker_shared = Arc::clone(&shared);
+        if let Err(error) = std::thread::Builder::new()
+            .name("soloist".into())
+            .spawn(move || worker(directory, receiver, worker_shared))
+        {
+            *shared.latest.lock().unwrap() = Some(Update {
+                state: State::default(),
+                pending: false,
+                error: Some(format!("Could not start the Spotify worker: {error}")),
+            });
+        }
+        Self { commands, shared }
+    }
+
+    pub fn send(&self, action: Transport) -> Result<(), String> {
+        if self.shared.inflight.compare_exchange(false, true, Ordering::AcqRel, Ordering::Relaxed).is_err() {
+            return Err("Spotify is still completing the previous command.".into());
+        }
+        self.commands.try_send(action).map_err(|error| {
+            self.shared.inflight.store(false, Ordering::Release);
+            match error {
+                mpsc::TrySendError::Full(_) => "Spotify command queue is full.".into(),
+                mpsc::TrySendError::Disconnected(_) => "Spotify worker is not available.".into(),
+            }
+        })
+    }
+
+    pub fn refresh(&self) {
+        self.shared.refresh.store(true, Ordering::Relaxed);
+    }
+
+    pub fn poll(&self) -> Option<Update> {
+        self.shared.latest.try_lock().ok()?.take()
+    }
+}
+
+impl Drop for Client {
+    fn drop(&mut self) {
+        // Never join on the UI thread. Socket operations have fixed deadlines;
+        // this sole worker releases its socket at the next deadline.
+        self.shared.stop.store(true, Ordering::Relaxed);
+    }
+}
+
+const IO_TIMEOUT: Duration = Duration::from_millis(100);
+const RECONNECT_DELAY: Duration = Duration::from_secs(1);
+const COMMAND_TIMEOUT: Duration = Duration::from_secs(5);
+
+fn data_directory() -> PathBuf {
+    std::env::var_os("XDG_DATA_HOME")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| home().join(".local/share"))
+        .join("soloist")
+}
+
+fn endpoint(directory: &Path) -> Result<SocketAddr, String> {
+    let address = std::fs::read_to_string(directory.join("ws.addr"))
+        .map_err(|_| "Spotify local API is unavailable. Start Soloist with --ws enabled.".to_string())?;
+    let port = std::fs::read_to_string(directory.join("ws.port"))
+        .map_err(|_| "Spotify local API has no listening port.".to_string())?;
+    let mut address: IpAddr = address.trim().parse()
+        .map_err(|_| "Spotify local API address is invalid.".to_string())?;
+    if address.is_unspecified() {
+        address = match address {
+            IpAddr::V4(_) => IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
+            IpAddr::V6(_) => IpAddr::V6(std::net::Ipv6Addr::LOCALHOST),
+        };
+    }
+    if !address.is_loopback() {
+        return Err("Spotify local API must listen on a loopback address.".into());
+    }
+    let port = port.trim().parse::<u16>().ok().filter(|port| *port != 0)
+        .ok_or("Spotify local API port is invalid.")?;
+    Ok(SocketAddr::new(address, port))
+}
+
+fn connect(directory: &Path) -> Result<WebSocket<TcpStream>, String> {
+    let address = endpoint(directory)?;
+    let stream = TcpStream::connect_timeout(&address, Duration::from_millis(250))
+        .map_err(|error| format!("Spotify local API: {error}"))?;
+    stream.set_read_timeout(Some(IO_TIMEOUT)).map_err(|error| error.to_string())?;
+    stream.set_write_timeout(Some(IO_TIMEOUT)).map_err(|error| error.to_string())?;
+    let config = tungstenite::protocol::WebSocketConfig::default()
+        .max_message_size(Some(64 * 1024))
+        .max_frame_size(Some(64 * 1024));
+    tungstenite::client::client_with_config(format!("ws://{address}/"), stream, Some(config))
+        .map(|(socket, _)| socket)
+        .map_err(|error| format!("Spotify local API handshake: {error}"))
+}
+
+fn command(socket: &mut WebSocket<TcpStream>, name: &str) -> Result<(), String> {
+    socket.send(Message::Text(
+        serde_json::json!({"type": "command", "command": name}).to_string().into()
+    )).map_err(|error| format!("Spotify command {name}: {error}"))
+}
+
+fn track(item: &Value) -> Option<String> {
+    let title = item.pointer("/decorations/identity/name")?.as_str()?.trim();
+    if title.is_empty() {
+        return None;
+    }
+    let mut text = title.to_string();
+    if let Some(creators) = item.pointer("/decorations/creators").and_then(Value::as_array) {
+        let mut first = true;
+        for name in creators.iter().filter_map(|creator| {
+            creator.pointer("/entity/decorations/identity/name").and_then(Value::as_str)
+                .map(str::trim).filter(|name| !name.is_empty())
+        }) {
+            text.push_str(if first { " — " } else { ", " });
+            text.push_str(name);
+            first = false;
+        }
+    }
+    Some(text)
+}
+
+/// Shared by the persistent client and the explicit CLI login helper.
+fn apply_event(state: &mut State, event: &Value) -> bool {
+    let kind = event["type"].as_str().unwrap_or("");
+    match kind {
+        "auth_state" => {
+            state.logged_in = event["logged_in"].as_bool().unwrap_or(false);
+            state.active = event["is_active"].as_bool().unwrap_or(false);
+            if !state.logged_in {
+                state.playing = false;
+                state.track = None;
+                state.volume = None;
+            }
+        }
+        "playback_state" | "playback_changed" => {
+            state.playing = matches!(event["status"].as_str(), Some("playing" | "buffering"));
+            if kind == "playback_state" {
+                state.track = track(&event["item"]);
+                state.volume = event["volume"].as_u64()
+                    .filter(|volume| *volume <= 100).map(|volume| volume as u8);
+                state.active = event["is_active"].as_bool().unwrap_or(false);
+            }
+        }
+        "track_changed" => state.track = track(&event["item"]),
+        "volume_changed" => {
+            state.volume = event["volume"].as_u64()
+                .filter(|volume| *volume <= 100).map(|volume| volume as u8);
+        }
+        "device_changed" => {
+            state.active = event["is_active"].as_bool().unwrap_or(false);
+            if !state.active {
+                state.playing = false;
+            }
+        }
+        _ => return false,
+    }
+    true
+}
+
+struct Pending {
+    action: Transport,
+    started: Instant,
+    activating: bool,
+    accepted: bool,
+    item_uri: Option<String>,
+}
+
+fn publish(shared: &Shared, state: &State, pending: &Option<Pending>, error: &mut Option<String>) {
+    let mut latest = shared.latest.lock().unwrap();
+    // Do not lose an unconsumed command failure when subsequent live events
+    // replace its snapshot. Once polled, it is delivered only once.
+    let error = error.take().or_else(|| latest.as_mut().and_then(|update| update.error.take()));
+    *latest = Some(Update {
+        state: state.clone(),
+        pending: pending.is_some() || shared.inflight.load(Ordering::Acquire),
+        error,
+    });
+}
+
+fn disconnected(state: &mut State, pending: &mut Option<Pending>, shared: &Shared) {
+    *state = State { installed: state.installed, ..State::default() };
+    if pending.take().is_some() {
+        shared.inflight.store(false, Ordering::Release);
+    }
+}
+
+fn worker(directory: Option<PathBuf>, receiver: mpsc::Receiver<Transport>, shared: Arc<Shared>) {
+    let directory = directory.unwrap_or_else(data_directory);
+    let mut state = State::default();
+    let mut socket = None;
+    let mut pending: Option<Pending> = None;
+    let mut error = None;
+    let mut connection_error = None;
+    let mut item_uri = None;
+    let mut retry_at = Instant::now();
+    while !shared.stop.load(Ordering::Relaxed) {
+        let refresh = shared.refresh.swap(false, Ordering::Relaxed);
+        if socket.is_none() && (refresh || Instant::now() >= retry_at) {
+            state.installed = installed();
+            match connect(&directory) {
+                Ok(connected) => {
+                    socket = Some(connected);
+                    state.installed = true;
+                    state.running = true;
+                    error = None;
+                    connection_error = None;
+                }
+                Err(reason) => {
+                    disconnected(&mut state, &mut pending, &shared);
+                    connection_error = Some(reason);
+                }
+            }
+            retry_at = Instant::now() + RECONNECT_DELAY;
+            publish(&shared, &state, &pending, &mut error);
+        }
+
+        let mut socket_error = None;
+        if refresh && let Some(socket) = socket.as_mut() {
+            let result = command(socket, "get_auth_state").and_then(|()| {
+                if state.logged_in { command(socket, "get_state") } else { Ok(()) }
+            });
+            if let Err(reason) = result {
+                socket_error = Some(reason);
+            }
+        }
+        // The input queue is bounded; process at most one queue's worth before
+        // reading events, even if a caller keeps submitting commands.
+        for _ in 0..8 {
+            let Ok(action) = receiver.try_recv() else { break };
+            if pending.is_some() {
+                error = Some("Spotify is still completing the previous command.".into());
+            } else if !state.logged_in {
+                error = Some(if state.running {
+                    "Spotify is not logged in.".into()
+                } else {
+                    connection_error.clone().unwrap_or_else(|| "Spotify local API is not connected.".into())
+                });
+            } else if !state.active && !matches!(action, Transport::Play) {
+                error = Some("Spotify is playing on another device.".into());
+            } else if let Some(socket) = socket.as_mut() {
+                let activating = matches!(action, Transport::Play) && !state.active;
+                let name = if activating { "activate" } else {
+                    match action {
+                        Transport::Previous => "skip_prev",
+                        Transport::Play => "play",
+                        Transport::Pause => "pause",
+                        Transport::Next => "skip_next",
+                    }
+                };
+                match command(socket, name) {
+                    Ok(()) => {
+                        pending = Some(Pending {
+                            action, started: Instant::now(), activating, item_uri: item_uri.clone(),
+                            accepted: false,
+                        });
+                        error = None;
+                    }
+                    Err(reason) => {
+                        error = Some(reason.clone());
+                        socket_error = Some(reason);
+                    }
+                }
+            }
+            if pending.is_none() {
+                shared.inflight.store(false, Ordering::Release);
+            }
+            publish(&shared, &state, &pending, &mut error);
+        }
+        if let Some(reason) = socket_error {
+            socket = None;
+            item_uri = None;
+            let was_pending = pending.is_some();
+            disconnected(&mut state, &mut pending, &shared);
+            connection_error = Some(reason.clone());
+            error = was_pending.then_some(reason);
+            retry_at = Instant::now() + RECONNECT_DELAY;
+            publish(&shared, &state, &pending, &mut error);
+        }
+        if pending.as_ref().is_some_and(|pending| pending.started.elapsed() >= COMMAND_TIMEOUT) {
+            pending = None;
+            shared.inflight.store(false, Ordering::Release);
+            error = Some("Spotify did not confirm the requested playback change.".into());
+            publish(&shared, &state, &pending, &mut error);
+        }
+        let Some(connected) = socket.as_mut() else {
+            std::thread::sleep(IO_TIMEOUT);
+            continue;
+        };
+        let result = match connected.read() {
+            Ok(Message::Text(text)) => {
+                match serde_json::from_str::<Value>(&text) {
+                    Ok(event) => {
+                        let kind = event["type"].as_str().unwrap_or("");
+                        if kind == "error" {
+                            pending = None;
+                            shared.inflight.store(false, Ordering::Release);
+                            error = Some(event["message"].as_str()
+                                .unwrap_or("Spotify rejected the command.").to_string());
+                            publish(&shared, &state, &pending, &mut error);
+                            Ok(())
+                        } else {
+                            let changed = apply_event(&mut state, &event);
+                            if matches!(kind, "playback_state" | "track_changed") {
+                                item_uri = event.pointer("/item/uri").and_then(Value::as_str)
+                                    .map(str::to_string);
+                            }
+                            let mut result = Ok(());
+                            if kind == "command_result" && let Some(operation) = pending.as_mut() {
+                                let expected = if operation.activating { "activate" } else {
+                                    match operation.action {
+                                        Transport::Previous => "skip_prev",
+                                        Transport::Play => "play",
+                                        Transport::Pause => "pause",
+                                        Transport::Next => "skip_next",
+                                    }
+                                };
+                                if event["command"].as_str() == Some(expected) {
+                                    operation.accepted = true;
+                                    // A fresh query after dispatch prevents buffered,
+                                    // pre-command events from completing an operation.
+                                    // Its actual state, not the ack, is authoritative.
+                                    result = command(connected, "get_state");
+                                }
+                            }
+                            if let Some(operation) = pending.as_mut() {
+                                if kind == "auth_state" && !state.logged_in {
+                                    pending = None;
+                                    shared.inflight.store(false, Ordering::Release);
+                                    error = Some("Spotify logged out before completing the command.".into());
+                                } else if operation.activating {
+                                    // An acceptance acknowledgement is not activation.
+                                    // Wait for the receiver to actually become local.
+                                    if state.active && matches!(kind, "device_changed" | "auth_state" | "playback_state") {
+                                        result = command(connected, "play");
+                                        operation.activating = false;
+                                        operation.accepted = false;
+                                    }
+                                } else if operation.accepted {
+                                    let confirmed = match operation.action {
+                                        Transport::Play => state.active && state.playing
+                                            && matches!(kind, "playback_changed" | "playback_state"),
+                                        Transport::Pause => !state.playing
+                                            && matches!(kind, "playback_changed" | "playback_state"),
+                                        Transport::Next | Transport::Previous => {
+                                            kind == "track_changed"
+                                                || (kind == "playback_state" && item_uri != operation.item_uri)
+                                                || (matches!(operation.action, Transport::Previous)
+                                                    && ((kind == "position_sync"
+                                                        && event.pointer("/position/position_ms")
+                                                            .and_then(Value::as_u64).is_some_and(|position| position <= 5000))
+                                                        || (kind == "playback_state"
+                                                            && event.pointer("/position/position_ms")
+                                                                .and_then(Value::as_u64) == Some(0))))
+                                        }
+                                    };
+                                    if confirmed {
+                                        pending = None;
+                                        shared.inflight.store(false, Ordering::Release);
+                                        error = None;
+                                    }
+                                }
+                            }
+                            if changed || kind == "position_sync" {
+                                publish(&shared, &state, &pending, &mut error);
+                            }
+                            result
+                        }
+                    }
+                    Err(reason) => Err(format!("Spotify sent invalid JSON: {reason}")),
+                }
+            }
+            Ok(Message::Close(_)) => Err("Spotify local API disconnected.".into()),
+            Ok(Message::Ping(_)) => connected.flush().map_err(|error| error.to_string()),
+            Ok(_) => Ok(()),
+            Err(tungstenite::Error::Io(reason))
+                if matches!(reason.kind(), std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock) => Ok(()),
+            Err(reason) => Err(format!("Spotify local API disconnected: {reason}")),
+        };
+        if let Err(reason) = result {
+            socket = None;
+            item_uri = None;
+            let was_pending = pending.is_some();
+            disconnected(&mut state, &mut pending, &shared);
+            connection_error = Some(reason.clone());
+            error = was_pending.then_some(reason);
+            retry_at = Instant::now() + RECONNECT_DELAY;
+            publish(&shared, &state, &pending, &mut error);
+        }
+    }
+}
+
 
 fn home() -> PathBuf {
     std::env::var_os("HOME")
@@ -87,12 +525,6 @@ fn run(arguments: &[&str]) -> Option<String> {
     Some(String::from_utf8_lossy(&output.stdout).to_string())
 }
 
-fn percent(text: &str) -> Option<u8> {
-    let start = text.find("vol ")? + 4;
-    let rest = &text[start..];
-    let end = rest.find('%')?;
-    rest[..end].trim().parse::<u8>().ok()
-}
 
 pub fn installed() -> bool {
     binary().is_some()
@@ -123,17 +555,10 @@ pub fn state() -> State {
         ..State::default()
     };
     if logged_in
-        && let Some(now) = run(&["ctl", "now"])
+        && let Some(now) = run(&["ctl", "now", "--json"])
+        && let Ok(event) = serde_json::from_str::<Value>(&now)
     {
-        let mut lines = now.lines();
-        let first = lines.next().unwrap_or("").trim();
-        if !first.is_empty() && !first.starts_with("error") {
-            state.track = Some(first.to_string());
-        }
-        state.volume = lines.next().and_then(percent);
-        if state.volume.is_none() {
-            state.volume = percent(&now);
-        }
+        apply_event(&mut state, &event);
     }
     state
 }
@@ -265,10 +690,18 @@ mod tests {
     }
 
     #[test]
-    fn the_volume_comes_out_of_the_now_line() {
-        assert_eq!(percent("  playing | 1:01 / 4:05 | vol 94%"), Some(94));
-        assert_eq!(percent("  paused | 0:00 / 3:20 | vol 0%"), Some(0));
-        assert_eq!(percent("no volume here"), None);
+    fn playback_json_uses_the_documented_entity_envelope() {
+        let mut state = State::default();
+        apply_event(&mut state, &serde_json::json!({
+            "type": "playback_state", "status": "buffering", "is_active": true, "volume": 94,
+            "item": {"decorations": {
+                "identity": {"name": "Get It Together"},
+                "creators": [{"entity": {"decorations": {"identity": {"name": "Artist"}}}}]
+            }}
+        }));
+        assert_eq!(state.track.as_deref(), Some("Get It Together — Artist"));
+        assert_eq!(state.volume, Some(94));
+        assert!(state.playing);
     }
 
     #[test]
@@ -279,5 +712,283 @@ mod tests {
         assert!(unit.contains("SOLOIST_API_KEY"));
         assert!(unit.contains("Restart=on-failure"));
         assert!(unit.contains("WantedBy=default.target"));
+    }
+
+    enum PeerAction {
+        Event(Value),
+        Close,
+    }
+
+    struct Peer {
+        directory: PathBuf,
+        events: mpsc::Sender<PeerAction>,
+        commands: mpsc::Receiver<String>,
+        stop: Arc<AtomicBool>,
+        thread: Option<std::thread::JoinHandle<()>>,
+    }
+
+    impl Peer {
+        fn new(directory: Option<PathBuf>) -> Self {
+            static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+            let directory = directory.unwrap_or_else(|| std::env::temp_dir().join(format!(
+                "oureq-soloist-{}-{}", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed)
+            )));
+            std::fs::create_dir_all(&directory).unwrap();
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            listener.set_nonblocking(true).unwrap();
+            std::fs::write(directory.join("ws.addr"), "127.0.0.1").unwrap();
+            std::fs::write(directory.join("ws.port"), listener.local_addr().unwrap().port().to_string()).unwrap();
+            let (events, incoming) = mpsc::channel();
+            let (outgoing, commands) = mpsc::channel();
+            let stop = Arc::new(AtomicBool::new(false));
+            let stopped = Arc::clone(&stop);
+            let thread = std::thread::spawn(move || {
+                let stream = loop {
+                    if stopped.load(Ordering::Relaxed) { return; }
+                    match listener.accept() {
+                        Ok((stream, _)) => break stream,
+                        Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                            std::thread::sleep(Duration::from_millis(5));
+                        }
+                        Err(error) => panic!("fake Soloist accept: {error}"),
+                    }
+                };
+                stream.set_read_timeout(Some(Duration::from_millis(30))).unwrap();
+                stream.set_write_timeout(Some(IO_TIMEOUT)).unwrap();
+                let mut socket = tungstenite::accept(stream).unwrap();
+                while !stopped.load(Ordering::Relaxed) {
+                    while let Ok(action) = incoming.try_recv() {
+                        match action {
+                            PeerAction::Event(event) => {
+                                if socket.send(Message::Text(event.to_string().into())).is_err() { return; }
+                            }
+                            PeerAction::Close => {
+                                let _ = socket.close(None);
+                                return;
+                            }
+                        }
+                    }
+                    match socket.read() {
+                        Ok(Message::Text(text)) => {
+                            let event: Value = serde_json::from_str(&text).unwrap();
+                            assert_eq!(event["type"], "command");
+                            let name = event["command"].as_str().unwrap();
+                            assert!(matches!(name, "get_auth_state" | "get_state" | "activate"
+                                | "play" | "pause" | "skip_prev" | "skip_next"),
+                                "unexpected command (especially volume): {name}");
+                            let _ = outgoing.send(name.to_string());
+                        }
+                        Ok(Message::Close(_)) => return,
+                        Ok(_) => {}
+                        Err(tungstenite::Error::Io(error)) if matches!(error.kind(),
+                            std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock) => {}
+                        Err(_) => return,
+                    }
+                }
+            });
+            Self { directory, events, commands, stop, thread: Some(thread) }
+        }
+
+        fn emit(&self, event: Value) {
+            self.events.send(PeerAction::Event(event)).unwrap();
+        }
+
+        fn command(&self, expected: &str) {
+            let deadline = Instant::now() + Duration::from_secs(2);
+            loop {
+                let name = self.commands.recv_timeout(deadline.saturating_duration_since(Instant::now()))
+                    .unwrap_or_else(|error| panic!("expected {expected}: {error}"));
+                if name == expected { return; }
+                assert!(matches!(name.as_str(), "get_auth_state" | "get_state"),
+                    "expected {expected}, got {name}");
+            }
+        }
+
+        fn snapshot(&self, active: bool, status: &str, uri: &str, name: &str, volume: u8) {
+            self.emit(serde_json::json!({
+                "type": "playback_state", "status": status, "is_active": active, "volume": volume,
+                "item": {"uri": uri, "decorations": {
+                    "identity": {"name": name},
+                    "creators": [{"entity": {"decorations": {"identity": {"name": "Artist"}}}}]
+                }}
+            }));
+        }
+
+        fn login(&self, active: bool) {
+            self.emit(serde_json::json!({
+                "type": "auth_state", "logged_in": true, "is_active": active
+            }));
+            self.snapshot(active, "paused", "spotify:track:one", "One", 37);
+        }
+    }
+
+    impl Drop for Peer {
+        fn drop(&mut self) {
+            self.stop.store(true, Ordering::Relaxed);
+            self.thread.take().unwrap().join().unwrap();
+        }
+    }
+
+    fn observed(client: &Client, predicate: impl Fn(&Update) -> bool) -> Update {
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let mut last = None;
+        while Instant::now() < deadline {
+            if let Some(update) = client.poll() {
+                if predicate(&update) { return update; }
+                last = Some(update);
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        panic!("Spotify update not observed; last={last:?}");
+    }
+
+    #[test]
+    fn client_observes_live_events_without_polling_subprocesses_or_writing_volume() {
+        let peer = Peer::new(None);
+        let client = Client::start(Some(peer.directory.clone()));
+        peer.login(true);
+        let update = observed(&client, |update| update.state.volume == Some(37));
+        assert_eq!(update.state.track.as_deref(), Some("One — Artist"));
+        assert!(update.state.logged_in && update.state.active && !update.state.playing);
+        peer.emit(serde_json::json!({"type":"playback_changed", "status":"buffering"}));
+        observed(&client, |update| update.state.playing);
+        peer.emit(serde_json::json!({"type":"volume_changed", "volume":0}));
+        observed(&client, |update| update.state.volume == Some(0));
+        peer.emit(serde_json::json!({"type":"track_changed", "item":{
+            "uri":"spotify:track:two", "decorations":{"identity":{"name":"Two"}}
+        }}));
+        observed(&client, |update| update.state.track.as_deref() == Some("Two"));
+        peer.emit(serde_json::json!({"type":"device_changed", "is_active":false}));
+        let update = observed(&client, |update| !update.state.active);
+        assert!(!update.state.playing);
+        peer.emit(serde_json::json!({"type":"auth_state", "logged_in":false, "is_active":false}));
+        let update = observed(&client, |update| !update.state.logged_in);
+        assert!(update.state.track.is_none() && update.state.volume.is_none());
+        drop(client);
+        std::fs::remove_dir_all(&peer.directory).unwrap();
+    }
+
+    #[test]
+    fn acknowledgement_never_predicts_playback_and_only_one_command_can_be_inflight() {
+        let peer = Peer::new(None);
+        let client = Client::start(Some(peer.directory.clone()));
+        peer.login(true);
+        observed(&client, |update| update.state.volume == Some(37));
+        client.send(Transport::Play).unwrap();
+        assert!(client.send(Transport::Next).is_err());
+        peer.command("play");
+        // Even a playback frame buffered before command acceptance cannot
+        // complete the operation.
+        peer.emit(serde_json::json!({"type":"playback_changed", "status":"playing"}));
+        let update = observed(&client, |update| update.state.playing);
+        assert!(update.pending);
+        peer.emit(serde_json::json!({"type":"playback_changed", "status":"paused"}));
+        observed(&client, |update| !update.state.playing);
+        peer.emit(serde_json::json!({"type":"command_result", "command":"play"}));
+        peer.command("get_state");
+        peer.emit(serde_json::json!({"type":"volume_changed", "volume":38}));
+        let update = observed(&client, |update| update.state.volume == Some(38));
+        assert!(update.pending && !update.state.playing);
+        peer.emit(serde_json::json!({"type":"playback_changed", "status":"playing"}));
+        let update = observed(&client, |update| update.state.playing);
+        assert!(!update.pending);
+        drop(client);
+        std::fs::remove_dir_all(&peer.directory).unwrap();
+    }
+
+    #[test]
+    fn inactive_play_activates_locally_and_transports_finish_on_observed_changes() {
+        let peer = Peer::new(None);
+        let client = Client::start(Some(peer.directory.clone()));
+        peer.login(false);
+        observed(&client, |update| update.state.volume == Some(37));
+        client.send(Transport::Play).unwrap();
+        peer.command("activate");
+        peer.emit(serde_json::json!({"type":"command_result", "command":"activate"}));
+        peer.command("get_state");
+        peer.emit(serde_json::json!({"type":"volume_changed", "volume":39}));
+        let update = observed(&client, |update| update.state.volume == Some(39));
+        assert!(update.pending && !update.state.playing && !update.state.active);
+        peer.emit(serde_json::json!({"type":"device_changed", "is_active":true}));
+        peer.command("play");
+        peer.emit(serde_json::json!({"type":"command_result", "command":"play"}));
+        peer.command("get_state");
+        peer.emit(serde_json::json!({"type":"playback_changed", "status":"playing"}));
+        observed(&client, |update| update.state.playing && !update.pending);
+        client.send(Transport::Pause).unwrap();
+        peer.command("pause");
+        peer.emit(serde_json::json!({"type":"command_result", "command":"pause"}));
+        peer.command("get_state");
+        peer.emit(serde_json::json!({"type":"playback_changed", "status":"paused"}));
+        observed(&client, |update| !update.state.playing && !update.pending);
+        client.send(Transport::Next).unwrap();
+        peer.command("skip_next");
+        peer.emit(serde_json::json!({"type":"command_result", "command":"skip_next"}));
+        peer.command("get_state");
+        peer.snapshot(true, "paused", "spotify:track:two", "Two", 39);
+        observed(&client, |update| update.state.track.as_deref() == Some("Two — Artist") && !update.pending);
+        client.send(Transport::Previous).unwrap();
+        peer.command("skip_prev");
+        peer.emit(serde_json::json!({"type":"command_result", "command":"skip_prev"}));
+        peer.command("get_state");
+        peer.emit(serde_json::json!({
+            "type":"playback_state", "status":"paused", "is_active":true, "volume":39,
+            "position":{"position_ms":0},
+            "item":{"uri":"spotify:track:two", "decorations":{"identity":{"name":"Two"}}}
+        }));
+        observed(&client, |update| !update.pending);
+        drop(client);
+        std::fs::remove_dir_all(&peer.directory).unwrap();
+    }
+
+    #[test]
+    fn rejected_commands_and_disconnects_clear_pending_and_restart_recovers_without_volume_writes() {
+        let peer = Peer::new(None);
+        let directory = peer.directory.clone();
+        let client = Client::start(Some(directory.clone()));
+        peer.login(true);
+        observed(&client, |update| update.state.volume == Some(37));
+        client.send(Transport::Play).unwrap();
+        peer.command("play");
+        peer.emit(serde_json::json!({"type":"error", "message":"receiver refused playback"}));
+        let update = observed(&client, |update| update.error.is_some());
+        assert!(!update.pending && !update.state.playing);
+        peer.emit(serde_json::json!({"type":"playback_changed", "status":"playing"}));
+        observed(&client, |update| update.state.playing);
+        client.send(Transport::Pause).unwrap();
+        peer.command("pause");
+        peer.events.send(PeerAction::Close).unwrap();
+        let update = observed(&client, |update| !update.state.running);
+        assert!(!update.pending && !update.state.playing && update.state.track.is_none());
+        assert!(update.error.is_some());
+        drop(peer);
+        let peer = Peer::new(Some(directory.clone()));
+        client.refresh();
+        peer.login(true);
+        let update = observed(&client, |update| update.state.volume == Some(37));
+        assert!(update.state.logged_in && update.error.is_none());
+        drop(client);
+        drop(peer);
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn absent_websocket_is_quiet_until_a_user_command_fails_and_can_recover() {
+        static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let directory = std::env::temp_dir().join(format!("oureq-no-soloist-{}-{}",
+            std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed)));
+        let client = Client::start(Some(directory.clone()));
+        let update = observed(&client, |_| true);
+        assert!(!update.state.running && update.error.is_none());
+        client.send(Transport::Play).unwrap();
+        let update = observed(&client, |update| update.error.is_some());
+        assert!(!update.pending && !update.state.playing);
+        let peer = Peer::new(Some(directory.clone()));
+        client.refresh();
+        peer.login(true);
+        observed(&client, |update| update.state.logged_in);
+        drop(client);
+        drop(peer);
+        std::fs::remove_dir_all(directory).unwrap();
     }
 }

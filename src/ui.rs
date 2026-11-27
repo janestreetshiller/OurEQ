@@ -453,11 +453,13 @@ pub struct OurEq {
     auto_cut: f32,
     volume_polled: f64,
     spotify: soloist::State,
-    spotify_polled: f64,
+    spotify_client: Option<soloist::Client>,
+    spotify_pending: bool,
+    spotify_enabled: bool,
     /// The draw rate the shell achieved over its last window; published so the
     /// panel's smoothness can be checked from `--status`.
     fps: f32,
-    link_result: Option<Arc<Mutex<Option<Result<String, String>>>>>,
+    player_result: Option<Arc<Mutex<Option<Result<String, String>>>>>,
 }
 
 impl OurEq {
@@ -519,9 +521,11 @@ impl OurEq {
             volume_dirty: false,
             volume_polled: 0.0,
             spotify: soloist::State::default(),
-            spotify_polled: 0.0,
+            spotify_client: None,
+            spotify_pending: false,
+            spotify_enabled: !cfg!(test),
             fps: 0.0,
-            link_result: None,
+            player_result: None,
         }
     }
 
@@ -538,7 +542,9 @@ impl OurEq {
             self.volume = engine.volume().unwrap_or(self.volume);
             self.muted = engine.muted().unwrap_or(self.muted);
         }
-        self.spotify_polled = 0.0;
+        if let Some(client) = &self.spotify_client {
+            client.refresh();
+        }
     }
 
     /// The physical output owns both level and mute. Moving the fader must not
@@ -643,14 +649,47 @@ impl OurEq {
 
     fn link_spotify(&mut self, key: String) {
         let slot: Arc<Mutex<Option<Result<String, String>>>> = Arc::new(Mutex::new(None));
-        self.link_result = Some(Arc::clone(&slot));
+        self.player_result = Some(Arc::clone(&slot));
         self.notice("Linking Spotify…", 20.0);
         std::thread::spawn(move || {
-            let result = soloist::link(&key);
+            let result = soloist::link(&key).map(|device| format!("Spotify connected as {device}"));
             if let Ok(mut slot) = slot.lock() {
                 *slot = Some(result);
             }
         });
+    }
+
+    fn unlink_spotify(&mut self) {
+        let slot: Arc<Mutex<Option<Result<String, String>>>> = Arc::new(Mutex::new(None));
+        self.player_result = Some(Arc::clone(&slot));
+        self.notice("Unlinking Spotify…", 20.0);
+        std::thread::spawn(move || {
+            let result = soloist::unlink().map(|()| "Spotify unlinked".to_string());
+            if let Ok(mut slot) = slot.lock() {
+                *slot = Some(result);
+            }
+        });
+    }
+
+    fn transport_action(&self, index: usize) -> Option<soloist::Transport> {
+        if !self.spotify.linked() || self.spotify_pending || self.player_result.is_some() {
+            return None;
+        }
+        match index {
+            0 if self.spotify.active && self.spotify.track.is_some() => Some(soloist::Transport::Previous),
+            1 => Some(if self.spotify.active && self.spotify.playing { soloist::Transport::Pause } else { soloist::Transport::Play }),
+            2 if self.spotify.active && self.spotify.track.is_some() => Some(soloist::Transport::Next),
+            _ => None,
+        }
+    }
+
+    fn request_transport(&mut self, index: usize) {
+        let Some(action) = self.transport_action(index) else { return };
+        let client = self.spotify_client.get_or_insert_with(soloist::Client::new);
+        match client.send(action) {
+            Ok(()) => self.spotify_pending = true,
+            Err(error) => self.notice(error, 2.4),
+        }
     }
 
     fn sample_rate(&self) -> f32 {
@@ -948,13 +987,7 @@ impl OurEq {
                 }
             }
             Choice::UnlinkSpotify => {
-                match soloist::unlink() {
-                    Ok(()) => {
-                        self.notice("Spotify unlinked", 2.0);
-                        self.spotify = soloist::state();
-                    }
-                    Err(error) => self.notice(error, 2.4),
-                }
+                self.unlink_spotify();
                 self.menu = Menu::None;
             }
         }
@@ -1052,6 +1085,13 @@ impl OurEq {
             vec2(22.0, 22.0),
         );
         (undo, redo)
+    }
+
+    fn transport_rects(layout: Layout) -> [Rect; 3] {
+        std::array::from_fn(|index| Rect::from_min_size(
+            pos2(layout.header.left() + 160.0 + index as f32 * 28.0, layout.header.center().y - 12.0),
+            vec2(24.0, 24.0),
+        ))
     }
 
     fn readout_rects(&self, layout: Layout) -> (Rect, Rect, Rect) {
@@ -1299,6 +1339,9 @@ impl OurEq {
         }
 
         if clicked && let Some(position) = pointer {
+            if let Some(index) = Self::transport_rects(layout).iter().position(|slot| slot.contains(position)) {
+                self.request_transport(index);
+            }
             if layout.readout.contains(position) {
                 let (_, _, solo) = self.readout_rects(layout);
                 if let Some(index) = self.kind_slots(layout).iter().position(|slot| slot.contains(position)) {
@@ -1503,12 +1546,12 @@ impl OurEq {
             Menu::More => {
                 let spotify = self.spotify.summary();
                 if self.spotify.linked() {
-                    if let Some(track) = &self.spotify.track {
+                    if let Some(level) = self.spotify.volume {
                         rows.push(Row {
                             rect: Rect::NOTHING,
                             choice: None,
-                            label: track.clone(),
-                            meta: Some("Spotify".into()),
+                            label: "Source level".into(),
+                            meta: Some(format!("{level}%")),
                             checked: false,
                             enabled: false,
                             divider: false,
@@ -1519,7 +1562,7 @@ impl OurEq {
                         "Unlink Spotify",
                         Some("linked"),
                         false,
-                        true,
+                        self.player_result.is_none(),
                     ));
                 } else {
                     rows.push(row(
@@ -1527,7 +1570,7 @@ impl OurEq {
                         "Link Spotify…",
                         Some(&spotify),
                         false,
-                        soloist::installed(),
+                        soloist::installed() && self.player_result.is_none(),
                     ));
                 }
                 rows.push(Row {
@@ -1904,7 +1947,7 @@ impl OurEq {
             Stroke::new(1.0_f32, alpha(theme.foreground, 0.035)),
         );
 
-        self.draw_header(&painter, layout, pointer);
+        self.draw_header(ui, &painter, layout, pointer);
         self.draw_graph(&painter, layout, pointer);
         self.draw_readout(ui, layout, pointer);
         self.draw_strip(&painter, layout, pointer);
@@ -1932,7 +1975,7 @@ impl OurEq {
         }
     }
 
-    fn draw_header(&self, painter: &egui::Painter, layout: Layout, pointer: Option<Pos2>) {
+    fn draw_header(&self, ui: &mut egui::Ui, painter: &egui::Painter, layout: Layout, pointer: Option<Pos2>) {
         let theme = &self.theme;
         let ui_font = |size| ui_font(theme.font_size(size));
         let strong_font = |size| strong_font(theme.font_size(size));
@@ -1950,6 +1993,26 @@ impl OurEq {
             strong_font(scale::TITLE),
             if bypassed { theme.muted } else { theme.foreground },
         );
+        if self.spotify.linked() {
+            painter.text(
+                pos2(row.left() + 84.0, row.center().y), Align2::LEFT_CENTER,
+                "Spotify", ui_font(scale::MICRO),
+                if self.spotify.active { theme.accent } else { theme.muted },
+            );
+            for (index, rect) in Self::transport_rects(layout).into_iter().enumerate() {
+                let enabled = self.transport_action(index).is_some();
+                self.draw_transport(painter, rect, index, enabled, pointer);
+                let label = match index {
+                    0 => "Previous",
+                    1 if self.spotify.active && self.spotify.playing => "Pause",
+                    1 if self.spotify.active => "Play",
+                    1 => "Play here",
+                    _ => "Next",
+                };
+                ui.interact(rect, ui.id().with(("transport", index)), egui::Sense::hover())
+                    .on_hover_text(label);
+            }
+        }
 
         let (undo, redo) = Self::undo_rects(layout);
         if self.history.can_undo() {
@@ -2015,26 +2078,23 @@ impl OurEq {
             );
         }
 
-        let device = truncate(
-            painter,
-            &self.device_label,
-            ui_font(scale::BODY),
-            layout.sub.width() * if self.spotify.linked() { 0.48 } else { 1.0 },
-        );
-        painter.text(
-            pos2(layout.sub.left(), layout.sub.center().y),
-            Align2::LEFT_CENTER,
-            device,
-            ui_font(scale::BODY),
-            theme.muted,
-        );
-        if self.spotify.linked() {
+        if let Some(track) = self.spotify.track.as_deref().filter(|_| self.spotify.linked()) {
+            let device_width = 140.0;
             painter.text(
-                pos2(layout.sub.right(), layout.sub.center().y),
-                Align2::RIGHT_CENTER,
-                self.spotify.volume.map(|level| format!("Spotify {level}%")).unwrap_or_else(|| "Spotify —".into()),
-                ui_font(scale::MICRO),
-                theme.accent,
+                pos2(layout.sub.left(), layout.sub.center().y), Align2::LEFT_CENTER,
+                truncate(painter, track, ui_font(scale::BODY), layout.sub.width() - device_width - 12.0),
+                ui_font(scale::BODY), theme.muted,
+            );
+            painter.text(
+                pos2(layout.sub.right(), layout.sub.center().y), Align2::RIGHT_CENTER,
+                truncate(painter, &self.device_label, ui_font(scale::MICRO), device_width),
+                ui_font(scale::MICRO), alpha(theme.muted, 0.7),
+            );
+        } else {
+            painter.text(
+                pos2(layout.sub.left(), layout.sub.center().y), Align2::LEFT_CENTER,
+                truncate(painter, &self.device_label, ui_font(scale::BODY), layout.sub.width()),
+                ui_font(scale::BODY), theme.muted,
             );
         }
     }
@@ -2066,6 +2126,40 @@ impl OurEq {
                 alpha(theme.muted, 0.28)
             },
         );
+    }
+
+    fn draw_transport(
+        &self, painter: &egui::Painter, rect: Rect, index: usize,
+        enabled: bool, pointer: Option<Pos2>,
+    ) {
+        let theme = &self.theme;
+        let hovered = enabled && pointer.is_some_and(|position| rect.contains(position));
+        painter.rect_filled(rect, Rounding::ZERO, alpha(theme.foreground, if hovered { 0.10 } else { 0.0 }));
+        let ink = if enabled {
+            if hovered { theme.accent } else { theme.foreground }
+        } else { alpha(theme.muted, 0.28) };
+        let centre = rect.center();
+        if index == 1 && self.spotify.active && self.spotify.playing {
+            for x in [-3.5, 1.5] {
+                painter.rect_filled(
+                    Rect::from_min_size(centre + vec2(x, -4.5), vec2(2.0, 9.0)),
+                    Rounding::ZERO, ink,
+                );
+            }
+        } else {
+            let direction = if index == 0 { -1.0 } else { 1.0 };
+            painter.add(Shape::convex_polygon(vec![
+                centre + vec2(4.0 * direction, 0.0),
+                centre + vec2(-3.0 * direction, -4.5),
+                centre + vec2(-3.0 * direction, 4.5),
+            ], ink, Stroke::NONE));
+            if index != 1 {
+                painter.rect_filled(
+                    Rect::from_min_size(centre + vec2(6.0 * direction - 0.75, -4.5), vec2(1.5, 9.0)),
+                    Rounding::ZERO, ink,
+                );
+            }
+        }
     }
 
     fn draw_graph(&self, painter: &egui::Painter, layout: Layout, pointer: Option<Pos2>) {
@@ -2857,20 +2951,30 @@ impl OurEq {
             self.volume_polled = now;
             self.mirror_mixer();
         }
-        if now - self.spotify_polled > 2.0 {
-            self.spotify_polled = now;
-            self.spotify = soloist::state();
+        if self.spotify_enabled {
+            self.spotify_client.get_or_insert_with(soloist::Client::new);
+            loop {
+                let update = self.spotify_client.as_ref().and_then(|client| client.poll());
+                let Some(update) = update else { break };
+                self.spotify = update.state;
+                self.spotify_pending = update.pending;
+                if let Some(error) = update.error {
+                    self.notice(error, 2.4);
+                }
+            }
         }
-        let pending = self.link_result.clone();
+        let pending = self.player_result.clone();
         if let Some(slot) = pending
             && let Ok(mut result) = slot.lock()
             && let Some(result) = result.take()
         {
-            self.link_result = None;
+            self.player_result = None;
             match result {
-                Ok(device) => {
-                    self.notice(format!("Spotify connected as {device}"), 3.0);
-                    self.spotify = soloist::state();
+                Ok(message) => {
+                    self.notice(message, 3.0);
+                    if let Some(client) = &self.spotify_client {
+                        client.refresh();
+                    }
                 }
                 Err(error) => self.notice(error, 4.0),
             }
@@ -2948,6 +3052,8 @@ impl OurEq {
             "spotify": self.spotify.linked(),
             "spotify_track": self.spotify.track,
             "spotify_volume": self.spotify.volume,
+            "spotify_playing": self.spotify.playing,
+            "spotify_pending": self.spotify_pending,
         });
         let Ok(encoded) = serde_json::to_vec(&state) else {
             return;
@@ -2967,6 +3073,7 @@ impl OurEq {
 /// states the panel can be in: menu open, keys overlay, a shaped curve.
 pub fn snapshot(settings: EqSettings, view: &str, path: &std::path::Path) -> Result<(), String> {
     let mut app = OurEq::new(None, settings, None);
+    app.spotify_enabled = false;
     app.opened();
     // The documentation shots use a fixed mixer level, so the image does not
     // depend on what the build host's own output is set to.
@@ -2982,10 +3089,10 @@ pub fn snapshot(settings: EqSettings, view: &str, path: &std::path::Path) -> Res
                 running: true,
                 logged_in: true,
                 active: true,
+                playing: true,
                 volume: Some(soloist::UNITY_VOLUME),
                 track: Some("Fever Dream — Still Blank".into()),
             };
-            app.spotify_polled = f64::MAX;
         }
         "linked" => {
             app.spotify = soloist::State {
@@ -2993,10 +3100,10 @@ pub fn snapshot(settings: EqSettings, view: &str, path: &std::path::Path) -> Res
                 running: true,
                 logged_in: true,
                 active: true,
+                playing: true,
                 volume: Some(soloist::UNITY_VOLUME),
                 track: Some("Fever Dream — Still Blank".into()),
             };
-            app.spotify_polled = f64::MAX;
         }
         "hover" => {
             let preset = builtin_presets()
@@ -3008,7 +3115,6 @@ pub fn snapshot(settings: EqSettings, view: &str, path: &std::path::Path) -> Res
             app.settings.bands[2].gain_db = 10.0;
             app.preset_name = None;
             app.preset_snapshot = None;
-            app.spotify_polled = f64::MAX;
         }
         "keys" => app.show_help = true,
         "shaped" => {
@@ -3083,6 +3189,7 @@ pub fn benchmark(settings: EqSettings, frames: u32, scale: f32) -> Result<(f64, 
         .find(|preset| preset.name == "Headphones")
         .ok_or("no built-in preset to draw")?;
     let mut app = OurEq::new(None, settings, None);
+    app.spotify_enabled = false;
     app.settings = preset.settings;
     app.preset_name = Some(preset.name);
     app.preset_snapshot = None;
@@ -3372,7 +3479,7 @@ mod tests {
         let mut app = OurEq::new(None, EqSettings::flat(), None);
         // Interaction fixtures own their device state, not the host's mixer.
         app.volume_polled = f64::MAX;
-        app.spotify_polled = f64::MAX;
+        app.spotify_enabled = false;
         app.devices_refreshed = f64::MAX;
         (ctx, app)
     }
@@ -3388,6 +3495,31 @@ mod tests {
         // The click that opened the menu must not also land on a row.
         assert!(app.text_entry == TextEntry::None);
         assert_eq!(app.preset_name, None);
+    }
+
+    #[test]
+    fn transport_controls_follow_observed_playback_and_connection_state() {
+        let (_, mut app) = ready();
+        assert!(app.transport_action(1).is_none());
+        app.spotify = soloist::State {
+            installed: true, running: true, logged_in: true, ..Default::default()
+        };
+        assert_eq!(app.transport_action(1), Some(soloist::Transport::Play));
+        assert!(app.transport_action(0).is_none());
+        assert!(app.transport_action(2).is_none());
+        app.spotify.playing = true;
+        assert_eq!(app.transport_action(1), Some(soloist::Transport::Play),
+            "an inactive receiver should offer Play here, not Pause elsewhere");
+        app.spotify_pending = true;
+        assert!(app.transport_action(1).is_none());
+        app.spotify_pending = false;
+        app.spotify.active = true;
+        app.spotify.playing = true;
+        app.spotify.track = Some("Observed track".into());
+        assert_eq!(app.transport_action(1), Some(soloist::Transport::Pause));
+        assert!(app.transport_action(0).is_some() && app.transport_action(2).is_some());
+        app.spotify.logged_in = false;
+        assert!(app.transport_action(1).is_none());
     }
 
     #[test]

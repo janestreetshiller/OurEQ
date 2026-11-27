@@ -10,8 +10,8 @@ case "$*" in
       exit 1
     fi
     ;;
-  'ctl now')
-    printf 'Regression track\n  playing | 0:00 / 3:00 | vol %s%%\n' "$(cat "$LAB/soloist.volume")"
+  'ctl now --json')
+    printf '{"type":"playback_state","status":"playing","is_active":true,"volume":%s,"item":{"uri":"spotify:track:regression","decorations":{"identity":{"name":"Regression track"}}}}\n' "$(cat "$LAB/soloist.volume")"
     ;;
   'ctl volume '*)
     # Exercise a failed acknowledgement without touching a live daemon.

@@ -102,6 +102,11 @@ Four direct modes (Flat, Bass, Voice, Night) and five direct filter-type choices
 replace routine menu navigation. The graph has six points. Static explanatory
 captions are omitted; units and values remain in their controls.
 
+Spotify is a source label beside OurEQ, not a second product panel. Three
+quiet header controls own transport; the existing subline owns track and output.
+Player events arrive off the drawing thread. An accepted command is not an
+observed playback change, so no optimistic play/pause state is drawn.
+
 ## OurMixer
 
 OurMixer is the next product expansion: reverb, FX and broader auditory shaping
