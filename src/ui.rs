@@ -3076,7 +3076,6 @@ pub fn benchmark(settings: EqSettings, frames: u32, scale: f32) -> Result<(f64, 
     let bands = std::thread::available_parallelism()
         .map(|threads| threads.get().min(8))
         .unwrap_or(1);
-    let mut primitives = Vec::new();
     let frames = frames.max(1);
     let mut total = 0.0;
     for index in 0..frames {
@@ -3089,7 +3088,7 @@ pub fn benchmark(settings: EqSettings, frames: u32, scale: f32) -> Result<(f64, 
             app.panel(ctx);
         });
         textures.apply(&output.textures_delta);
-        primitives = ctx.tessellate(output.shapes, scale);
+        let primitives = ctx.tessellate(output.shapes, scale);
         canvas.clear();
         canvas.draw_parallel(&primitives, &textures, bands);
         let each = start.elapsed().as_secs_f64();
