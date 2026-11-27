@@ -249,6 +249,69 @@ fn install_sink() -> Result<(), String> {
     Err("the equalizer sink did not appear".into())
 }
 
+/// Sink indexes read from `pactl`, so a stream's `sink` column can be named.
+fn sinks_with_index() -> Vec<(u32, String)> {
+    pactl(&["list", "short", "sinks"])
+        .map(|text| {
+            text.lines()
+                .filter_map(|line| {
+                    let mut fields = line.split_whitespace();
+                    Some((fields.next()?.parse().ok()?, fields.next()?.to_string()))
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// Playback streams as (stream id, sink index).
+fn sink_inputs() -> Vec<(u32, u32)> {
+    pactl(&["list", "short", "sink-inputs"])
+        .map(|text| {
+            text.lines()
+                .filter_map(|line| {
+                    let mut fields = line.split_whitespace();
+                    Some((fields.next()?.parse().ok()?, fields.next()?.parse().ok()?))
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn sink_index(name: &str) -> Option<u32> {
+    sinks_with_index()
+        .into_iter()
+        .find(|(_, sink)| sink == name)
+        .map(|(index, _)| index)
+}
+
+/// Route every playing stream into the equalizer sink, so nothing is heard
+/// around it. Run this before the playback child exists: that one stream has to
+/// stay on the real device, or the output would be captured again.
+fn intercept_streams() {
+    let Some(equalizer) = sink_index(SINK) else {
+        return;
+    };
+    let names: BTreeMap<u32, String> = sinks_with_index().into_iter().collect();
+    for (id, sink) in sink_inputs() {
+        if sink != equalizer && names.contains_key(&sink) {
+            let _ = pactl(&["move-sink-input", &id.to_string(), SINK]);
+        }
+    }
+}
+
+/// Give the streams back to the real device before it becomes the default
+/// again, so nothing is left playing into a sink that is about to go away.
+fn release_streams(target: &str) {
+    let Some(equalizer) = sink_index(SINK) else {
+        return;
+    };
+    for (id, sink) in sink_inputs() {
+        if sink == equalizer {
+            let _ = pactl(&["move-sink-input", &id.to_string(), target]);
+        }
+    }
+}
+
 fn choose_target(remembered: Option<String>) -> Option<String> {
     let live = sinks();
     remembered
@@ -424,6 +487,9 @@ impl AudioEngine {
             .ok_or("Connect a speaker, headphones or interface first.")?;
         install_sink()?;
         pactl(&["set-default-sink", SINK])?;
+        // Everything that was already playing moves across, so the equalizer
+        // owns the whole output instead of shaping a copy beside it.
+        intercept_streams();
 
         let shared = Arc::new(Mutex::new((1u64, settings.sanitized())));
         let revision = Arc::new(AtomicU64::new(1));
@@ -545,9 +611,10 @@ impl Drop for AudioEngine {
 }
 
 pub fn restore_output(target: &str) {
-    // Restoring the default first means the system is never pointed at a sink
-    // that is about to be unloaded.
+    // Streams go back first, then the default, so the system is never pointed
+    // at a sink that is about to be unloaded.
     if !target.is_empty() {
+        release_streams(target);
         let _ = pactl(&["set-default-sink", target]);
     }
     unload_sink();
@@ -560,8 +627,9 @@ pub fn recover_output() {
             .map(|session| session.target)
             .filter(|name| name != SINK && sinks().contains(name))
             .or_else(|| sinks().into_iter().find(|name| name != SINK));
-        if let Some(target) = target {
-            let _ = pactl(&["set-default-sink", &target]);
+        if let Some(target) = &target {
+            release_streams(target);
+            let _ = pactl(&["set-default-sink", target]);
         }
     }
     if sinks().iter().any(|name| name == SINK) {
@@ -577,6 +645,7 @@ pub fn force_restore() -> String {
         .or_else(default_sink);
     match target {
         Some(target) => {
+            release_streams(&target);
             let _ = pactl(&["set-default-sink", &target]);
             unload_sink();
             target

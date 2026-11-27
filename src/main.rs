@@ -114,24 +114,26 @@ impl InstanceLock {
 }
 
 fn start(anchor: Option<Anchor>, hidden: bool) {
-    // Another process may already own the engine; hand the command over rather
-    // than starting a second one.
+    // Another process may already own the engine, whether or not it knows about
+    // the lock: hand the command over rather than starting a second one.
+    let message = match &anchor {
+        Some(anchor) => format!("toggle at={}", encode_anchor(anchor)),
+        None => "toggle".to_string(),
+    };
+    if audio::ask_running_instance(&message).is_ok() {
+        return;
+    }
+    // A held lock means a live owner (the kernel drops it with the process), so
+    // wait for that owner to answer instead of racing it for the device.
     let mut lock = InstanceLock::acquire();
-    if lock.is_none() {
-        let message = match &anchor {
-            Some(anchor) => format!("toggle at={}", encode_anchor(anchor)),
-            None => "toggle".to_string(),
-        };
-        if audio::ask_running_instance(&message).is_ok() {
+    let mut waited = 0;
+    while lock.is_none() {
+        if audio::ask_running_instance(&message).is_ok() || waited >= 40 {
             return;
         }
-        // The lock outlived its owner: take it over.
-        let _ = std::fs::remove_file(InstanceLock::path());
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        waited += 1;
         lock = InstanceLock::acquire();
-        if lock.is_none() {
-            eprintln!("OurEQ: another instance is still starting");
-            return;
-        }
     }
     let _lock = lock;
     audio::install_cleanup();
