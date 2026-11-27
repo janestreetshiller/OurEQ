@@ -1,6 +1,7 @@
-
-
 use super::eq::{BAND_COUNT, Band, BandKind, EqSettings};
+use serde::{Deserialize, Serialize};
+use std::fs;
+use std::path::{Path, PathBuf};
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Preset {
@@ -9,7 +10,7 @@ pub struct Preset {
 }
 
 impl Preset {
-    fn new(name: &str, settings: EqSettings) -> Self {
+    pub fn new(name: &str, settings: EqSettings) -> Self {
         Self {
             name: name.to_string(),
             settings: settings.sanitized(),
@@ -79,9 +80,176 @@ pub fn builtin_presets() -> Vec<Preset> {
     ]
 }
 
+/// The names a preset may take on disk: anything that cannot escape the preset
+/// directory or confuse a shell.
+pub fn sanitized_name(name: &str) -> Option<String> {
+    let trimmed = name.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > 64
+        || trimmed.contains('/')
+        || trimmed.contains('\\')
+        || trimmed.contains("..")
+    {
+        return None;
+    }
+    let cleaned: String = trimmed
+        .chars()
+        .filter(|character| {
+            character.is_alphanumeric() || matches!(character, ' ' | '-' | '_' | '.' | '&' | '+')
+        })
+        .collect();
+    let cleaned = cleaned.trim().trim_matches('.').to_string();
+    if cleaned.is_empty() || cleaned.to_lowercase() == "flat" {
+        // Flat is the hardware state; saving over it would be confusing.
+        return None;
+    }
+    Some(cleaned)
+}
+
+#[derive(Serialize, Deserialize)]
+struct PresetFile {
+    name: String,
+    settings: EqSettings,
+}
+
+/// Saved presets on disk. Kept separate from the panel so the file rules can be
+/// tested without a window.
+#[derive(Clone, Debug)]
+pub struct PresetStore {
+    directory: PathBuf,
+}
+
+impl PresetStore {
+    pub fn new(directory: PathBuf) -> Self {
+        Self { directory }
+    }
+
+    fn path(&self, name: &str) -> Option<PathBuf> {
+        sanitized_name(name).map(|name| self.directory.join(format!("{name}.json")))
+    }
+
+    pub fn list(&self) -> Vec<Preset> {
+        let Ok(entries) = fs::read_dir(&self.directory) else {
+            return Vec::new();
+        };
+        let mut saved: Vec<Preset> = entries
+            .flatten()
+            .filter(|entry| {
+                entry
+                    .path()
+                    .extension()
+                    .is_some_and(|extension| extension == "json")
+            })
+            .filter_map(|entry| {
+                let name = entry.path().file_stem()?.to_string_lossy().to_string();
+                let text = fs::read_to_string(entry.path()).ok()?;
+                let settings = read_settings(&text)?;
+                Some(Preset::new(&name, settings))
+            })
+            .collect();
+        saved.sort_by_key(|preset| preset.name.to_lowercase());
+        saved
+    }
+
+    pub fn save(&self, name: &str, settings: &EqSettings) -> Result<String, String> {
+        let name = sanitized_name(name).ok_or("Give the preset a name")?;
+        fs::create_dir_all(&self.directory).map_err(|error| error.to_string())?;
+        let body = serde_json::to_vec_pretty(&PresetFile {
+            name: name.clone(),
+            settings: settings.sanitized(),
+        })
+        .map_err(|error| error.to_string())?;
+        let path = self.directory.join(format!("{name}.json"));
+        let temporary = path.with_extension("json.tmp");
+        fs::write(&temporary, body).map_err(|error| error.to_string())?;
+        fs::rename(&temporary, &path).map_err(|error| error.to_string())?;
+        Ok(name)
+    }
+
+    pub fn rename(&self, from: &str, to: &str) -> Result<String, String> {
+        let source = self.path(from).ok_or("That preset has no file")?;
+        let name = sanitized_name(to).ok_or("Give the preset a name")?;
+        if !source.exists() {
+            return Err("That preset is not saved on disk".into());
+        }
+        let destination = self.directory.join(format!("{name}.json"));
+        if destination.exists() {
+            return Err("A preset already has that name".into());
+        }
+        fs::rename(&source, &destination).map_err(|error| error.to_string())?;
+        Ok(name)
+    }
+
+    pub fn delete(&self, name: &str) -> Result<(), String> {
+        let path = self.path(name).ok_or("That preset has no file")?;
+        fs::remove_file(path).map_err(|error| error.to_string())
+    }
+
+    pub fn export(&self, name: &str, destination: &Path) -> Result<PathBuf, String> {
+        let preset = self
+            .list()
+            .into_iter()
+            .find(|preset| preset.name == name)
+            .ok_or("That preset is not saved on disk")?;
+        let body = serde_json::to_vec_pretty(&PresetFile {
+            name: preset.name.clone(),
+            settings: preset.settings,
+        })
+        .map_err(|error| error.to_string())?;
+        let target = if destination.is_dir() {
+            destination.join(format!("{}.json", preset.name))
+        } else {
+            destination.to_path_buf()
+        };
+        if let Some(parent) = target.parent() {
+            fs::create_dir_all(parent).map_err(|error| error.to_string())?;
+        }
+        fs::write(&target, body).map_err(|error| error.to_string())?;
+        Ok(target)
+    }
+
+    /// Import a preset file, either the envelope this application writes or a
+    /// bare settings document from an older copy.
+    pub fn import(&self, source: &Path) -> Result<Preset, String> {
+        let text = fs::read_to_string(source).map_err(|error| error.to_string())?;
+        let settings = read_settings(&text).ok_or("That file is not a preset")?;
+        let name = source
+            .file_stem()
+            .map(|stem| stem.to_string_lossy().to_string())
+            .and_then(|stem| sanitized_name(&stem))
+            .ok_or("That file has no usable name")?;
+        self.save(&name, &settings)?;
+        Ok(Preset::new(&name, settings))
+    }
+}
+
+fn read_settings(text: &str) -> Option<EqSettings> {
+    if let Ok(file) = serde_json::from_str::<PresetFile>(text) {
+        return Some(file.settings.sanitized());
+    }
+    if let Ok(settings) = serde_json::from_str::<EqSettings>(text) {
+        return Some(settings.sanitized());
+    }
+    // Older copies wrapped the shape in a "settings" object with no name.
+    let value: serde_json::Value = serde_json::from_str(text).ok()?;
+    serde_json::from_value(value.get("settings")?.clone())
+        .ok()
+        .map(|settings: EqSettings| settings.sanitized())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn scratch(name: &str) -> PathBuf {
+        let directory = std::env::temp_dir().join(format!(
+            "oureq-presets-{}-{name}",
+            std::process::id()
+        ));
+        std::fs::remove_dir_all(&directory).ok();
+        fs::create_dir_all(&directory).unwrap();
+        directory
+    }
 
     #[test]
     fn built_ins_are_named_and_distinct() {
@@ -103,8 +271,8 @@ mod tests {
             settings.sanitize();
             assert_eq!(settings, original, "{} was out of range", preset.name);
             for band in settings.bands {
-                assert!((super::eq::FREQ_MIN..=super::eq::FREQ_MAX).contains(&band.freq));
-                assert!(band.gain_db.abs() <= super::eq::GAIN_LIMIT);
+                assert!((super::super::eq::FREQ_MIN..=super::super::eq::FREQ_MAX).contains(&band.freq));
+                assert!(band.gain_db.abs() <= super::super::eq::GAIN_LIMIT);
             }
         }
     }
@@ -117,5 +285,97 @@ mod tests {
             .expect("a flat preset");
         assert!(flat.settings.is_flat());
         assert!(flat.settings.curve(48_000.0, 32).iter().all(|point| point[1].abs() < 1e-4));
+    }
+
+    #[test]
+    fn a_preset_saves_lists_and_deletes() {
+        let directory = scratch("save");
+        let store = PresetStore::new(directory.clone());
+        let mut settings = EqSettings::flat();
+        settings.bands[1].gain_db = 2.5;
+        assert_eq!(store.save("Warm Room", &settings).unwrap(), "Warm Room");
+        let saved = store.list();
+        assert_eq!(saved.len(), 1);
+        assert_eq!(saved[0].name, "Warm Room");
+        assert_eq!(saved[0].settings.bands[1].gain_db, 2.5);
+        store.delete("Warm Room").unwrap();
+        assert!(store.list().is_empty());
+        fs::remove_dir_all(&directory).ok();
+    }
+
+    #[test]
+    fn saving_twice_overwrites_rather_than_duplicates() {
+        let directory = scratch("overwrite");
+        let store = PresetStore::new(directory.clone());
+        let mut settings = EqSettings::flat();
+        settings.bands[0].gain_db = 1.0;
+        store.save("Desk", &settings).unwrap();
+        settings.bands[0].gain_db = 3.0;
+        store.save("Desk", &settings).unwrap();
+        let saved = store.list();
+        assert_eq!(saved.len(), 1);
+        assert_eq!(saved[0].settings.bands[0].gain_db, 3.0);
+        fs::remove_dir_all(&directory).ok();
+    }
+
+    #[test]
+    fn a_preset_renames_and_keeps_its_shape() {
+        let directory = scratch("rename");
+        let store = PresetStore::new(directory.clone());
+        let mut settings = EqSettings::flat();
+        settings.bands[2].gain_db = 4.0;
+        store.save("Old", &settings).unwrap();
+        assert_eq!(store.rename("Old", "New").unwrap(), "New");
+        let saved = store.list();
+        assert_eq!(saved.len(), 1);
+        assert_eq!(saved[0].name, "New");
+        assert_eq!(saved[0].settings.bands[2].gain_db, 4.0);
+        assert!(store.rename("New", "New").is_err() || store.list().len() == 1);
+        fs::remove_dir_all(&directory).ok();
+    }
+
+    #[test]
+    fn a_preset_exports_and_imports() {
+        let directory = scratch("export");
+        let store = PresetStore::new(directory.join("presets"));
+        let mut settings = EqSettings::flat();
+        settings.bands[4].gain_db = -3.5;
+        settings.bands[4].q = 2.0;
+        store.save("Portable", &settings).unwrap();
+        let out = directory.join("out");
+        fs::create_dir_all(&out).unwrap();
+        let exported = store.export("Portable", &out).unwrap();
+        assert!(exported.exists());
+
+        let other = PresetStore::new(directory.join("other"));
+        let imported = other.import(&exported).unwrap();
+        assert_eq!(imported.name, "Portable");
+        assert_eq!(imported.settings.bands[4].gain_db, -3.5);
+        assert_eq!(other.list().len(), 1);
+        fs::remove_dir_all(&directory).ok();
+    }
+
+    #[test]
+    fn an_older_preset_file_still_imports() {
+        let directory = scratch("legacy");
+        let store = PresetStore::new(directory.join("presets"));
+        let legacy = directory.join("Legacy.json");
+        let mut settings = EqSettings::flat();
+        settings.bands[0].gain_db = 6.0;
+        fs::write(&legacy, serde_json::to_vec(&settings).unwrap()).unwrap();
+        let imported = store.import(&legacy).unwrap();
+        assert_eq!(imported.name, "Legacy");
+        assert_eq!(imported.settings.bands[0].gain_db, 6.0);
+        fs::remove_dir_all(&directory).ok();
+    }
+
+    #[test]
+    fn names_that_could_escape_the_directory_are_refused() {
+        assert!(sanitized_name("../../etc/passwd").is_none());
+        assert!(sanitized_name("").is_none());
+        assert!(sanitized_name("   ").is_none());
+        assert!(sanitized_name("Flat").is_none());
+        assert_eq!(sanitized_name("  Bass & Treble  ").as_deref(), Some("Bass & Treble"));
+        assert!(sanitized_name(&"x".repeat(80)).is_none());
     }
 }

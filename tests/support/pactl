@@ -1,0 +1,59 @@
+#!/usr/bin/env bash
+# A stand-in for pactl that keeps its world in $LAB/state and every call in
+# $LAB/pactl.log, so a test can watch what OurEQ asks the audio server to do.
+set -u
+state="$LAB/state"
+log="$LAB/pactl.log"
+line_of() { sed -n "s/^$1=//p" "$state"; }
+default=$(line_of default)
+sinks=$(line_of sinks)
+module=$(line_of module)
+printf 'pactl %s\n' "$*" >>"$log"
+
+case "${1:-}" in
+  get-default-sink)
+    printf '%s\n' "$default"
+    ;;
+  set-default-sink)
+    sed -i "s/^default=.*/default=${2:-}/" "$state"
+    ;;
+  list)
+    case "${2:-}" in
+      short)
+        case "${3:-}" in
+          sinks)
+            index=0
+            for sink in $sinks; do
+              index=$((index + 1))
+              printf '%s\t%s\tFake\tfloat32le 2ch 48000Hz\tIDLE\n' "$index" "$sink"
+            done
+            ;;
+          modules)
+            if [ "$module" = "1" ]; then
+              printf '42\tmodule-null-sink\targument=sink_name=ouros_eq description=OurEQ\n'
+            fi
+            ;;
+        esac
+        ;;
+      sinks)
+        for sink in $sinks; do
+          printf 'Sink #1\n\tName: %s\n\tDescription: Fake %s\n' "$sink" "$sink"
+        done
+        ;;
+    esac
+    ;;
+  load-module)
+    case "$*" in
+      *sink_name=ouros_eq*)
+        sed -i "s/^module=.*/module=1/" "$state"
+        sed -i "s/^sinks=.*/sinks=$sinks ouros_eq/" "$state"
+        ;;
+    esac
+    printf '42\n'
+    ;;
+  unload-module)
+    sed -i "s/^module=.*/module=0/" "$state"
+    remaining=$(printf '%s' "$sinks" | tr ' ' '\n' | grep -v '^ouros_eq$' | tr '\n' ' ')
+    sed -i "s/^sinks=.*/sinks=${remaining% }/" "$state"
+    ;;
+esac

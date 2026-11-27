@@ -1,42 +1,46 @@
-//! The interface: one frameless panel that reads as a hardware equalizer.
+//! The drop-down content: one quiet card that reads like the rest of the bar.
+//!
+//! The curve and the ten nodes are always visible, and only the band being
+//! touched gets its values printed. Everything that is not used every minute —
+//! presets, outputs, the analyzer side, compare, undo — lives in a menu.
 
 use crate::audio::{self, AudioEngine, Frame};
-use crate::dsp::preset::{Preset, builtin_presets};
-use crate::dsp::{BAND_COUNT, Band, EqSettings, FREQ_MAX, FREQ_MIN, TRIM_LIMIT};
-use eframe::egui::{
-    self, Align2, Color32, FontFamily, FontId, Mesh, Pos2, Rect, Response, Rounding, Sense, Shape,
-    Stroke, pos2, vec2,
+use crate::paint::{Canvas, Textures};
+use crate::dsp::history::History;
+use crate::dsp::preset::{Preset, PresetStore, builtin_presets};
+use crate::dsp::snap;
+use crate::dsp::{
+    Analysis, BAND_COUNT, Band, BandKind, EqSettings, FREQ_MAX, FREQ_MIN, GAIN_LIMIT, Q_MAX, Q_MIN,
+    TRIM_LIMIT,
 };
-use std::fs;
+use crate::theme::{self, Theme};
+use egui::{
+    self, Align2, Color32, FontData, FontDefinitions, FontFamily, FontId, Mesh, Pos2, Rect,
+    Rounding, Shape, Stroke, pos2, vec2,
+};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
 
-const OUTER: Color32 = Color32::from_rgb(0x08, 0x07, 0x06);
-const CARD_TOP: Color32 = Color32::from_rgb(0x18, 0x15, 0x12);
-const CARD_BOTTOM: Color32 = Color32::from_rgb(0x0C, 0x0B, 0x09);
-const WELL: Color32 = Color32::from_rgb(0x0A, 0x09, 0x08);
-const HAIRLINE: Color32 = Color32::from_rgb(0x2A, 0x25, 0x1F);
-const INK: Color32 = Color32::from_rgb(0xF4, 0xF1, 0xEA);
-const MUTED: Color32 = Color32::from_rgb(0x95, 0x8E, 0x83);
-const FAINT: Color32 = Color32::from_rgb(0x64, 0x5E, 0x55);
-const ACCENT: Color32 = Color32::from_rgb(0xF1, 0x7B, 0x33);
-const ACCENT_BRIGHT: Color32 = Color32::from_rgb(0xFF, 0x9D, 0x5B);
+pub const WIDTH: f32 = 372.0;
+pub const HEIGHT: f32 = 398.0;
+const PAD_X: f32 = 14.0;
+const PAD_Y: f32 = 12.0;
 const DB_SPAN: f32 = 18.0;
-const CURVE_POINTS: usize = 240;
+const CURVE_POINTS: usize = 320;
 const GRID_HZ: [f32; 10] = [
     20.0, 50.0, 100.0, 200.0, 500.0, 1_000.0, 2_000.0, 5_000.0, 10_000.0, 20_000.0,
 ];
-const GRID_DB: [f32; 7] = [18.0, 12.0, 6.0, 0.0, -6.0, -12.0, -18.0];
+const GRID_DB: [f32; 5] = [12.0, 6.0, 0.0, -6.0, -12.0];
+const MENU_WIDTH: f32 = 236.0;
+const MENU_ROW: f32 = 26.0;
 
-fn plex(size: f32) -> FontId {
-    FontId::new(size, FontFamily::Name("plex".into()))
+fn ui_font(size: f32) -> FontId {
+    FontId::new(size, FontFamily::Name("ui".into()))
 }
-fn plex_medium(size: f32) -> FontId {
-    FontId::new(size, FontFamily::Name("plex-medium".into()))
+fn medium_font(size: f32) -> FontId {
+    FontId::new(size, FontFamily::Name("ui-medium".into()))
 }
-fn plex_semibold(size: f32) -> FontId {
-    FontId::new(size, FontFamily::Name("plex-semibold".into()))
+fn strong_font(size: f32) -> FontId {
+    FontId::new(size, FontFamily::Name("ui-bold".into()))
 }
 
 fn alpha(color: Color32, value: f32) -> Color32 {
@@ -45,6 +49,16 @@ fn alpha(color: Color32, value: f32) -> Color32 {
         color.g(),
         color.b(),
         (value.clamp(0.0, 1.0) * 255.0) as u8,
+    )
+}
+
+fn mix(top: Color32, bottom: Color32, t: f32) -> Color32 {
+    let blend = |a: u8, b: u8| -> u8 { (a as f32 + (b as f32 - a as f32) * t).round() as u8 };
+    Color32::from_rgba_unmultiplied(
+        blend(top.r(), bottom.r()),
+        blend(top.g(), bottom.g()),
+        blend(top.b(), bottom.b()),
+        blend(top.a(), bottom.a()),
     )
 }
 
@@ -63,53 +77,66 @@ fn gradient(painter: &egui::Painter, rect: Rect, top: Color32, bottom: Color32) 
 struct Layout {
     card: Rect,
     header: Rect,
+    sub: Rect,
     graph: Rect,
     plot: Rect,
     readout: Rect,
-    presets: Rect,
+    strip: Rect,
+    preset: Rect,
     footer: Rect,
     trim: Rect,
-    meter: Rect,
 }
 
 fn layout(rect: Rect) -> Layout {
-    let card = rect.shrink(7.0);
-    let inner = card.shrink2(vec2(18.0, 16.0));
-    let header = Rect::from_min_size(inner.min, vec2(inner.width(), 36.0));
+    let card = rect;
+    let inner = Rect::from_min_max(
+        pos2(card.left() + PAD_X, card.top() + PAD_Y),
+        pos2(card.right() - PAD_X, card.bottom() - PAD_Y - 5.0),
+    );
+    let header = Rect::from_min_size(inner.min, vec2(inner.width(), 26.0));
+    let sub = Rect::from_min_size(
+        pos2(inner.left(), header.bottom() + 1.0),
+        vec2(inner.width(), 15.0),
+    );
     let footer = Rect::from_min_size(
-        pos2(inner.left(), inner.bottom() - 26.0),
-        vec2(inner.width(), 26.0),
-    );
-    let available = (footer.top() - 16.0 - (header.bottom() + 12.0) - 22.0 - 12.0 - 24.0 - 14.0).max(240.0);
-    let graph_height = available;
-    let graph = Rect::from_min_size(
-        pos2(inner.left(), header.bottom() + 12.0),
-        vec2(inner.width(), graph_height),
-    );
-    let readout = Rect::from_min_size(
-        pos2(inner.left(), graph.bottom() + 12.0),
-        vec2(inner.width(), 22.0),
-    );
-    let presets = Rect::from_min_size(
-        pos2(inner.left(), readout.bottom() + 14.0),
+        pos2(inner.left(), inner.bottom() - 24.0),
         vec2(inner.width(), 24.0),
     );
-    let plot = Rect::from_min_max(
-        pos2(graph.left() + 42.0, graph.top() + 16.0),
-        pos2(graph.right() - 16.0, graph.bottom() - 26.0),
+    let preset = Rect::from_min_size(
+        pos2(inner.left(), footer.top() - 8.0 - 26.0),
+        vec2(inner.width(), 26.0),
     );
-    let trim = Rect::from_min_size(pos2(footer.left() + 76.0, footer.center().y - 8.0), vec2(132.0, 16.0));
-    let meter = Rect::from_min_size(pos2(footer.right() - 108.0, footer.center().y - 2.0), vec2(108.0, 4.0));
+    let strip = Rect::from_min_size(
+        pos2(inner.left(), preset.top() - 9.0 - 20.0),
+        vec2(inner.width(), 20.0),
+    );
+    let readout = Rect::from_min_size(
+        pos2(inner.left(), strip.top() - 6.0 - 20.0),
+        vec2(inner.width(), 20.0),
+    );
+    let graph = Rect::from_min_max(
+        pos2(inner.left(), sub.bottom() + 7.0),
+        pos2(inner.right(), readout.top() - 8.0),
+    );
+    let plot = Rect::from_min_max(
+        pos2(graph.left() + 23.0, graph.top() + 5.0),
+        pos2(graph.right() - 1.0, graph.bottom() - 15.0),
+    );
+    let trim = Rect::from_min_size(
+        pos2(footer.left() + 34.0, footer.center().y - 1.5),
+        vec2(146.0, 3.0),
+    );
     Layout {
         card,
         header,
+        sub,
         graph,
         plot,
         readout,
-        presets,
+        strip,
+        preset,
         footer,
         trim,
-        meter,
     }
 }
 
@@ -135,7 +162,7 @@ fn plot_db(plot: Rect, y: f32) -> f32 {
 
 fn node_position(plot: Rect, band: &Band) -> Pos2 {
     let gain = if band.kind.uses_gain() { band.gain_db } else { 0.0 };
-    let y = plot_y(plot, gain).clamp(plot.top() + 9.0, plot.bottom() - 9.0);
+    let y = plot_y(plot, gain).clamp(plot.top() + 7.0, plot.bottom() - 7.0);
     pos2(plot_x(plot, band.freq), y)
 }
 
@@ -145,34 +172,132 @@ fn hit_node(plot: Rect, settings: &EqSettings, position: Pos2) -> Option<usize> 
         .iter()
         .enumerate()
         .map(|(index, band)| (index, node_position(plot, band).distance(position)))
-        .filter(|(_, distance)| *distance <= 17.0)
+        .filter(|(_, distance)| *distance <= 15.0)
         .min_by(|left, right| left.1.total_cmp(&right.1))
         .map(|(index, _)| index)
 }
 
-fn preset_directory() -> PathBuf {
-    audio::data_directory().join("presets")
+fn frequency_label(freq: f32) -> String {
+    if freq >= 1_000.0 {
+        let value = freq / 1_000.0;
+        if value >= 10.0 {
+            format!("{value:.0} kHz")
+        } else {
+            format!("{value:.1} kHz")
+        }
+    } else {
+        format!("{freq:.0} Hz")
+    }
 }
 
-fn saved_presets() -> Vec<Preset> {
-    let Ok(entries) = fs::read_dir(preset_directory()) else {
-        return Vec::new();
-    };
-    let mut saved: Vec<Preset> = entries
-        .flatten()
-        .filter(|entry| entry.path().extension().is_some_and(|extension| extension == "json"))
-        .filter_map(|entry| {
-            let name = entry.path().file_stem()?.to_string_lossy().to_string();
-            let text = fs::read_to_string(entry.path()).ok()?;
-            let settings: EqSettings = serde_json::from_str(&text).ok()?;
-            Some(Preset {
-                name,
-                settings: settings.sanitized(),
-            })
-        })
-        .collect();
-    saved.sort_by_key(|preset| preset.name.to_lowercase());
-    saved
+fn frequency_axis(freq: f32) -> String {
+    if freq >= 1_000.0 {
+        let value = freq / 1_000.0;
+        if value >= 10.0 {
+            format!("{value:.0}k")
+        } else {
+            format!("{value:.0}k")
+        }
+    } else {
+        format!("{freq:.0}")
+    }
+}
+
+fn trim_text(db: f32) -> String {
+    if db.abs() < 0.05 {
+        "0 dB".to_string()
+    } else {
+        format!("{db:+.1} dB")
+    }
+}
+
+fn truncate(painter: &egui::Painter, text: &str, font: FontId, width: f32) -> String {
+    if painter
+        .layout_no_wrap(text.to_string(), font.clone(), Color32::WHITE)
+        .size()
+        .x
+        <= width
+    {
+        return text.to_string();
+    }
+    let mut result = String::new();
+    for character in text.chars() {
+        let mut candidate = result.clone();
+        candidate.push(character);
+        candidate.push('…');
+        if painter
+            .layout_no_wrap(candidate, font.clone(), Color32::WHITE)
+            .size()
+            .x
+            > width
+        {
+            break;
+        }
+        result.push(character);
+    }
+    result.push('…');
+    result
+}
+
+/// A menu entry or a click in the panel.
+#[derive(Clone, PartialEq)]
+enum Choice {
+    SetKind(BandKind),
+    ToggleSolo(usize),
+    ApplyPreset(usize),
+    Compare,
+    SaveAs,
+    Rename,
+    Delete,
+    Import,
+    Export,
+    Output(String),
+    Analyze(Analysis),
+    ToggleAutoGain,
+    ToggleLimiter,
+    ResetShape,
+    Help,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Menu {
+    None,
+    Presets,
+    More,
+    Kind,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum TextEntry {
+    None,
+    Save,
+    Rename,
+    Import,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Drag {
+    Move(usize),
+    Q(usize),
+    Trim,
+    Reorder(usize),
+}
+
+struct Row {
+    rect: Rect,
+    choice: Option<Choice>,
+    label: String,
+    meta: Option<String>,
+    checked: bool,
+    enabled: bool,
+    divider: bool,
+}
+
+/// What the shell should do after a frame.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Outcome {
+    None,
+    EscapeConsumed,
 }
 
 pub struct OurEq {
@@ -180,642 +305,720 @@ pub struct OurEq {
     settings: EqSettings,
     frame: Frame,
     presets: Vec<Preset>,
+    store: PresetStore,
+    history: History,
     selected: usize,
     hovered: Option<usize>,
-    dragging: Option<usize>,
-    dragging_trim: bool,
-    hovered_position: Option<Pos2>,
-    active_preset: Option<String>,
+    drag: Option<Drag>,
+    compare: Option<EqSettings>,
+    menu: Menu,
+    text_entry: TextEntry,
+    text: String,
+    focus_text: bool,
+    notice: Option<(String, f64)>,
+    theme: Theme,
+    reveal: f32,
+    just_opened: bool,
+    devices: Vec<String>,
+    device_label: String,
+    preset_name: Option<String>,
+    preset_snapshot: Option<EqSettings>,
     startup_error: Option<String>,
-    toggle: Arc<AtomicBool>,
-    quit: Arc<AtomicBool>,
-    visible: bool,
+    wheel_note: Option<(usize, f64)>,
+    devices_refreshed: f64,
+    show_help: bool,
+    menu_fresh: bool,
+    menu_rows_drawn: Vec<(Rect, String)>,
 }
 
 impl OurEq {
     pub fn new(engine: Option<AudioEngine>, settings: EqSettings, error: Option<String>) -> Self {
+        let store = PresetStore::new(audio::data_directory().join("presets"));
         let mut presets = builtin_presets();
-        presets.extend(saved_presets());
+        presets.extend(store.list());
+        let device_label = engine
+            .as_ref()
+            .map(|engine| audio::describe_device(engine.target_name()))
+            .unwrap_or_else(|| "No output".to_string());
+        let devices = audio::output_devices();
+        let settings = settings.sanitized();
         Self {
             engine,
-            settings: settings.sanitized(),
+            settings,
             frame: Frame::default(),
             presets,
+            store,
+            history: History::new(settings),
             selected: 3,
             hovered: None,
-            dragging: None,
-            dragging_trim: false,
-            hovered_position: None,
-            active_preset: None,
+            drag: None,
+            compare: None,
+            menu: Menu::None,
+            text_entry: TextEntry::None,
+            text: String::new(),
+            focus_text: false,
+            notice: None,
+            theme: Theme::load(),
+            reveal: 1.0,
+            just_opened: true,
+            devices,
+            device_label,
+            preset_name: None,
+            preset_snapshot: None,
             startup_error: error,
-            toggle: Arc::new(AtomicBool::new(false)),
-            quit: Arc::new(AtomicBool::new(false)),
-            visible: true,
+            wheel_note: None,
+            devices_refreshed: 0.0,
+            show_help: false,
+            menu_fresh: false,
+            menu_rows_drawn: Vec::new(),
         }
     }
 
-    pub fn bind_control(&mut self, toggle: Arc<AtomicBool>) {
-        self.toggle = toggle;
-    }
-
-    pub fn bind_quit(&mut self, quit: Arc<AtomicBool>) {
-        self.quit = quit;
-    }
-
-    pub fn engine_owned(&mut self) -> Option<&mut AudioEngine> {
-        self.engine.as_mut()
+    /// The shell calls this each time the panel drops down, so the theme is
+    /// re-read and the curve animates in again.
+    pub fn opened(&mut self) {
+        self.theme = Theme::load();
+        self.just_opened = true;
+        self.menu = Menu::None;
+        self.text_entry = TextEntry::None;
+        self.drag = None;
+        self.devices = audio::output_devices();
+        self.show_help = false;
     }
 
     fn sample_rate(&self) -> f32 {
         audio::RATE as f32
     }
 
-    fn commit(&mut self) {
+    fn refresh_presets(&mut self) {
+        let mut presets = builtin_presets();
+        presets.extend(self.store.list());
+        self.presets = presets;
+    }
+
+    fn is_dirty(&self) -> bool {
+        let (Some(snapshot), Some(_)) = (&self.preset_snapshot, &self.preset_name) else {
+            return false;
+        };
+        let mut expected = *snapshot;
+        expected.bypass = self.settings.bypass;
+        expected.analyze = self.settings.analyze;
+        expected.auto_gain = self.settings.auto_gain;
+        expected.limiter = self.settings.limiter;
+        expected.solo = self.settings.solo;
+        let mut current = self.settings;
+        current.bypass = expected.bypass;
+        current.analyze = expected.analyze;
+        current.auto_gain = expected.auto_gain;
+        current.limiter = expected.limiter;
+        current.solo = expected.solo;
+        current != expected
+    }
+
+    /// Every change goes through here: the engine hears it, the history records
+    /// it, and the output's profile keeps it.
+    fn commit(&mut self, continuous: bool) {
         self.settings.sanitize();
         if let Some(engine) = &mut self.engine {
             engine.apply(self.settings);
         }
-        self.active_preset = None;
+        if continuous {
+            self.history.amend(self.settings);
+        } else {
+            self.history.record(self.settings);
+        }
+        let target = self
+            .engine
+            .as_ref()
+            .map(|engine| engine.target_name().to_string())
+            .unwrap_or_default();
+        audio::save_profile(&target, &self.settings, self.preset_name.as_deref());
     }
 
-    fn apply_preset(&mut self, preset: &Preset) {
-        self.settings = preset.settings.sanitized();
-        self.active_preset = Some(preset.name.clone());
+    fn apply_preset(&mut self, index: usize) {
+        let Some(preset) = self.presets.get(index).cloned() else {
+            return;
+        };
+        let mut settings = preset.settings;
+        // Preferences that belong to the owner, not to the preset, stay put.
+        settings.bypass = self.settings.bypass;
+        settings.analyze = self.settings.analyze;
+        settings.auto_gain = self.settings.auto_gain;
+        settings.limiter = self.settings.limiter;
+        settings.sanitize();
+        self.settings = settings;
+        self.preset_name = Some(preset.name.clone());
+        self.preset_snapshot = Some(preset.settings);
+        self.compare = None;
+        if let Some(engine) = &mut self.engine {
+            engine.apply(self.settings);
+        }
+        self.history.record(self.settings);
+        self.notice(preset.name, 1.4);
+    }
+
+    fn apply_undo(&mut self) {
+        if let Some(settings) = self.history.undo() {
+            self.settings = settings;
+            if let Some(engine) = &mut self.engine {
+                engine.apply(self.settings);
+            }
+        }
+    }
+
+    fn apply_redo(&mut self) {
+        if let Some(settings) = self.history.redo() {
+            self.settings = settings;
+            if let Some(engine) = &mut self.engine {
+                engine.apply(self.settings);
+            }
+        }
+    }
+
+    fn now(&self) -> f64 {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|duration| duration.as_secs_f64())
+            .unwrap_or(0.0)
+    }
+
+    fn notice(&mut self, text: impl Into<String>, seconds: f64) {
+        let now = self.now();
+        self.notice = Some((text.into(), now + seconds));
+    }
+
+    fn toggle_compare(&mut self) {
+        match self.compare.take() {
+            Some(previous) => {
+                self.settings = previous;
+                self.notice("A — your shape", 1.2);
+            }
+            None => {
+                let current = self.settings;
+                self.compare = Some(current);
+                let mut flat = current;
+                for band in &mut flat.bands {
+                    band.gain_db = 0.0;
+                }
+                flat.trim_db = 0.0;
+                flat.solo = None;
+                flat.auto_gain = false;
+                self.settings = flat;
+                self.notice("B — untouched", 1.6);
+            }
+        }
         if let Some(engine) = &mut self.engine {
             engine.apply(self.settings);
         }
     }
 
-    fn preset_rects(&self, painter: &egui::Painter, layout: Layout) -> Vec<(Rect, usize)> {
-        let mut hits = Vec::new();
-        let mut x = layout.presets.left() + 62.0;
-        for (index, preset) in self.presets.iter().enumerate() {
-            let galley = painter.layout_no_wrap(preset.name.clone(), plex_medium(10.5), MUTED);
-            let width = galley.size().x + 18.0;
-            if x + width > layout.presets.right() {
-                break;
+    /// Flip the bypass from outside the panel; the bar's right-click uses it.
+    pub fn toggle_bypass(&mut self) {
+        self.settings.bypass = !self.settings.bypass;
+        self.commit(false);
+    }
+
+    fn reset_shape(&mut self) {
+        let mut flat = EqSettings::flat();
+        flat.bypass = self.settings.bypass;
+        flat.analyze = self.settings.analyze;
+        flat.auto_gain = self.settings.auto_gain;
+        flat.limiter = self.settings.limiter;
+        self.settings = flat;
+        self.preset_name = Some("Flat".into());
+        self.preset_snapshot = Some(EqSettings::flat());
+        self.commit(false);
+        self.notice("Flat", 1.0);
+    }
+
+    fn perform(&mut self, choice: Choice) {
+        match choice {
+            Choice::SetKind(kind) => {
+                let mut band = self.settings.bands[self.selected];
+                band.kind = kind;
+                if !kind.uses_gain() {
+                    band.gain_db = 0.0;
+                }
+                band.sanitize();
+                self.settings.bands[self.selected] = band;
+                self.commit(false);
+                self.menu = Menu::None;
             }
-            hits.push((Rect::from_min_size(pos2(x, layout.presets.top()), vec2(width, 22.0)), index));
-            x += width + 6.0;
+            Choice::ToggleSolo(index) => {
+                self.settings.solo = if self.settings.solo == Some(index) {
+                    None
+                } else {
+                    Some(index)
+                };
+                self.selected = index;
+                self.commit(false);
+                self.menu = Menu::None;
+            }
+            Choice::ApplyPreset(index) => {
+                self.apply_preset(index);
+                self.menu = Menu::None;
+            }
+            Choice::Compare => {
+                self.toggle_compare();
+                self.menu = Menu::None;
+            }
+            Choice::SaveAs => {
+                if self.text.is_empty()
+                    && let Some(name) = &self.preset_name
+                {
+                    self.text = name.clone();
+                }
+                self.text_entry = TextEntry::Save;
+                self.focus_text = true;
+            }
+            Choice::Rename => {
+                self.text = self.preset_name.clone().unwrap_or_default();
+                self.text_entry = TextEntry::Rename;
+                self.focus_text = true;
+            }
+            Choice::Delete => {
+                let Some(name) = self.preset_name.clone() else {
+                    return;
+                };
+                if !self.store.list().iter().any(|preset| preset.name == name) {
+                    self.notice("Built-in presets cannot be deleted", 2.0);
+                    return;
+                }
+                match self.store.delete(&name) {
+                    Ok(()) => {
+                        self.refresh_presets();
+                        self.preset_name = None;
+                        self.preset_snapshot = None;
+                        self.notice(format!("Deleted {name}"), 1.6);
+                        self.menu = Menu::None;
+                        self.text_entry = TextEntry::None;
+                    }
+                    Err(error) => self.notice(error, 2.4),
+                }
+            }
+            Choice::Import => {
+                self.text = String::new();
+                self.text_entry = TextEntry::Import;
+                self.focus_text = true;
+            }
+            Choice::Export => {
+                let Some(name) = self.preset_name.clone() else {
+                    self.notice("Save the preset first", 2.0);
+                    return;
+                };
+                let destination = audio::data_directory().join("exports");
+                match self.store.export(&name, &destination) {
+                    Ok(path) => {
+                        self.notice(format!("Exported to {}", path.display()), 3.4);
+                        self.menu = Menu::None;
+                    }
+                    Err(error) => self.notice(error, 2.4),
+                }
+            }
+            Choice::Output(name) => {
+                if let Some(engine) = &mut self.engine {
+                    match engine.switch_target(&name) {
+                        Ok(()) => {
+                            self.devices = audio::output_devices();
+                            self.device_label = audio::describe_device(&name);
+                            if let Some(profile) = audio::profile_for(&name) {
+                                self.settings = profile.settings;
+                                self.preset_name = profile.preset;
+                                self.preset_snapshot = None;
+                                if let Some(engine) = &mut self.engine {
+                                    engine.apply(self.settings);
+                                }
+                            }
+                            self.history.reset(self.settings);
+                            let label = self.device_label.clone();
+                            self.notice(label, 1.6);
+                        }
+                        Err(error) => self.notice(error, 2.4),
+                    }
+                }
+                self.menu = Menu::None;
+            }
+            Choice::Analyze(analysis) => {
+                self.settings.analyze = analysis;
+                self.commit(false);
+                self.menu = Menu::None;
+            }
+            Choice::ToggleAutoGain => {
+                self.settings.auto_gain = !self.settings.auto_gain;
+                self.commit(false);
+            }
+            Choice::ToggleLimiter => {
+                self.settings.limiter = !self.settings.limiter;
+                self.commit(false);
+            }
+            Choice::ResetShape => {
+                self.reset_shape();
+                self.menu = Menu::None;
+            }
+            Choice::Help => {
+                self.show_help = true;
+                self.menu = Menu::None;
+            }
         }
-        hits
     }
 
-    fn button_rects(layout: Layout) -> Vec<(Rect, &'static str)> {
-        let row = layout.header;
-        let mut right = row.right();
-        let mut buttons = Vec::new();
-        for key in ["flat", "bypass"] {
-            let width = if key == "bypass" { 62.0 } else { 46.0 };
-            let rect = Rect::from_min_size(pos2(right - width, row.center().y - 12.0), vec2(width, 24.0));
-            buttons.push((rect, key));
-            right = rect.left() - 8.0;
+    fn submit_text(&mut self) {
+        match self.text_entry {
+            TextEntry::Save => match self.store.save(&self.text, &self.settings) {
+                Ok(name) => {
+                    self.refresh_presets();
+                    self.preset_name = Some(name.clone());
+                    self.preset_snapshot = Some(self.settings);
+                    self.notice(format!("Saved {name}"), 1.8);
+                    self.text_entry = TextEntry::None;
+                    self.menu = Menu::None;
+                }
+                Err(error) => self.notice(error, 2.4),
+            },
+            TextEntry::Rename => {
+                let Some(from) = self.preset_name.clone() else {
+                    self.text_entry = TextEntry::None;
+                    return;
+                };
+                match self.store.rename(&from, &self.text) {
+                    Ok(name) => {
+                        self.refresh_presets();
+                        self.preset_name = Some(name.clone());
+                        self.notice(format!("Renamed to {name}"), 1.8);
+                        self.text_entry = TextEntry::None;
+                        self.menu = Menu::None;
+                    }
+                    Err(error) => self.notice(error, 2.4),
+                }
+            }
+            TextEntry::Import => {
+                let source = PathBuf::from(self.text.trim());
+                match self.store.import(&source) {
+                    Ok(preset) => {
+                        self.settings = preset.settings;
+                        if let Some(engine) = &mut self.engine {
+                            engine.apply(self.settings);
+                        }
+                        self.refresh_presets();
+                        self.preset_name = Some(preset.name.clone());
+                        self.preset_snapshot = Some(preset.settings);
+                        self.notice(format!("Imported {}", preset.name), 2.0);
+                        self.text_entry = TextEntry::None;
+                        self.menu = Menu::None;
+                    }
+                    Err(error) => self.notice(error, 2.4),
+                }
+            }
+            TextEntry::None => {}
         }
-        buttons
     }
 
-    fn input(
-        &mut self,
-        ctx: &egui::Context,
-        layout: Layout,
-        graph: &Response,
-        header: &Response,
-        presets: &[(Rect, usize)],
-    ) {
-        if header.dragged() {
-            ctx.send_viewport_cmd(egui::ViewportCommand::StartDrag);
-        }
+    // ------------------------------------------------------------------ input
 
+    fn more_rect(layout: Layout) -> Rect {
+        Rect::from_min_size(
+            pos2(layout.header.right() - 22.0, layout.header.center().y - 11.0),
+            vec2(22.0, 22.0),
+        )
+    }
+
+    fn bypass_rect(layout: Layout) -> Rect {
+        Rect::from_min_size(
+            pos2(layout.header.right() - 22.0 - 6.0 - 34.0, layout.header.center().y - 10.0),
+            vec2(34.0, 20.0),
+        )
+    }
+
+    fn undo_rects(layout: Layout) -> (Rect, Rect) {
+        let redo = Rect::from_min_size(
+            pos2(
+                layout.header.right() - 22.0 - 6.0 - 34.0 - 4.0 - 20.0,
+                layout.header.center().y - 10.0,
+            ),
+            vec2(20.0, 20.0),
+        );
+        let undo = Rect::from_min_size(
+            pos2(redo.left() - 21.0, redo.top()),
+            vec2(20.0, 20.0),
+        );
+        (undo, redo)
+    }
+
+    fn readout_rects(&self, layout: Layout) -> (Rect, Rect, Rect) {
+        let row = layout.readout;
+        let pill = Rect::from_min_size(pos2(row.left(), row.center().y - 9.0), vec2(22.0, 18.0));
+        let kind = Rect::from_min_size(
+            pos2(pill.right() + 6.0, row.center().y - 9.0),
+            vec2(34.0, 18.0),
+        );
+        let solo = Rect::from_min_size(
+            pos2(kind.right() + 4.0, row.center().y - 9.0),
+            vec2(18.0, 18.0),
+        );
+        (pill, kind, solo)
+    }
+
+    fn strip_slots(&self, layout: Layout) -> Vec<Rect> {
+        let row = layout.strip;
+        let gap = 4.0;
+        let width = (row.width() - gap * (BAND_COUNT as f32 - 1.0)) / BAND_COUNT as f32;
+        (0..BAND_COUNT)
+            .map(|index| {
+                Rect::from_min_size(
+                    pos2(row.left() + index as f32 * (width + gap), row.top()),
+                    vec2(width, row.height()),
+                )
+            })
+            .collect()
+    }
+
+    fn input(&mut self, ctx: &egui::Context, layout: Layout) {
+        if self.show_help {
+            self.keys(ctx);
+            return;
+        }
+        if self.menu != Menu::None {
+            return;
+        }
         let pointer = ctx.input(|input| input.pointer.hover_pos());
-        self.hovered_position = pointer.filter(|position| layout.plot.contains(*position));
         let clicked = ctx.input(|input| input.pointer.primary_clicked());
+        let double = ctx.input(|input| {
+            input
+                .pointer
+                .button_double_clicked(egui::PointerButton::Primary)
+        });
         let scroll = ctx.input(|input| input.raw_scroll_delta.y);
+        let fine = ctx.input(|input| input.modifiers.alt);
 
         self.hovered = pointer
             .filter(|position| layout.plot.contains(*position))
             .and_then(|position| hit_node(layout.plot, &self.settings, position));
 
+        if double
+            && let Some(index) = self.hovered
+        {
+            let mut band = self.settings.bands[index];
+            band.gain_db = 0.0;
+            band.q = 1.0;
+            self.settings.bands[index] = band;
+            self.selected = index;
+            self.drag = None;
+            self.commit(false);
+            self.notice("Node reset", 1.2);
+            self.keys(ctx);
+            return;
+        }
+
         if let Some(position) = pointer {
-            if graph.double_clicked()
-                && let Some(index) = self.hovered
-            {
-                let mut band = self.settings.bands[index];
-                band.gain_db = 0.0;
-                self.settings.bands[index] = band;
-                self.commit();
-            }
-            if graph.drag_started()
-                && let Some(index) = self.hovered
-            {
-                self.selected = index;
-                self.dragging = Some(index);
-            }
-            if let Some(index) = self.dragging
-                && graph.dragged()
-            {
-                let mut band = self.settings.bands[index];
-                band.freq = plot_freq(layout.plot, position.x);
-                if band.kind.uses_gain() {
-                    band.gain_db = plot_db(layout.plot, position.y);
-                }
-                band.sanitize();
-                self.settings.bands[index] = band;
-                self.commit();
-            }
-            if self.hovered.is_some() && scroll.abs() > 0.1 {
-                let index = self.hovered.unwrap_or(self.selected);
-                let mut band = self.settings.bands[index];
-                band.q = if scroll > 0.0 { band.q * 1.08 } else { band.q / 1.08 };
-                band.sanitize();
-                self.settings.bands[index] = band;
-                self.commit();
-            }
-            if clicked {
-                for (rect, action) in Self::button_rects(layout) {
-                    if rect.contains(position) {
-                        match action {
-                            "flat" => {
-                                self.settings = EqSettings::flat();
-                                self.active_preset = Some("Flat".into());
-                                self.commit();
-                            }
-                            "bypass" => {
-                                self.settings.bypass = !self.settings.bypass;
-                                self.commit();
-                            }
-                            _ => {}
-                        }
-                    }
-                }
-                for (rect, index) in presets {
-                    if rect.contains(position)
-                        && let Some(preset) = self.presets.get(*index).cloned()
-                    {
-                        self.apply_preset(&preset);
-                    }
-                }
-                if layout.trim.contains(position) {
-                    self.dragging_trim = true;
+            if layout.plot.contains(position) && ctx.input(|input| input.pointer.primary_pressed()) {
+                let handle = self.hovered.filter(|index| {
+                    let centre = node_position(layout.plot, &self.settings.bands[*index]);
+                    let dx = (position.x - centre.x).abs();
+                    (9.0..=16.0).contains(&dx) && (position.y - centre.y).abs() < 9.0
+                });
+                if let Some(index) = handle {
+                    self.selected = index;
+                    self.drag = Some(Drag::Q(index));
+                } else if let Some(index) = self.hovered {
+                    self.selected = index;
+                    self.drag = Some(Drag::Move(index));
                 }
             }
         }
-        if graph.drag_stopped() {
-            self.dragging = None;
-        }
-        if self.dragging_trim {
-            if ctx.input(|input| input.pointer.primary_down()) {
-                if let Some(position) = pointer {
-                    let ratio = ((position.x - layout.trim.left()) / layout.trim.width()).clamp(0.0, 1.0);
-                    self.settings.trim_db = ratio * 2.0 * TRIM_LIMIT - TRIM_LIMIT;
-                    self.commit();
-                }
-            } else {
-                self.dragging_trim = false;
-            }
-        }
-    }
 
-    fn draw(&self, ui: &mut egui::Ui, layout: Layout, presets: &[(Rect, usize)], buttons: &[(Rect, &'static str)]) {
-        let painter = ui.painter().clone();
-        painter.rect_filled(Rect::EVERYTHING, Rounding::ZERO, OUTER);
-        gradient(&painter, layout.card, CARD_TOP, CARD_BOTTOM);
-        painter.rect_stroke(
-            layout.card.shrink(0.5),
-            Rounding::same(22.0),
-            Stroke::new(1.0, alpha(Color32::WHITE, 0.06)),
-        );
-        painter.line_segment(
-            [
-                pos2(layout.card.left() + 26.0, layout.card.top() + 1.0),
-                pos2(layout.card.right() - 26.0, layout.card.top() + 1.0),
-            ],
-            Stroke::new(1.0, alpha(Color32::WHITE, 0.05)),
-        );
-
-        let row = layout.header;
-        painter.circle_filled(pos2(row.left() + 4.0, row.center().y - 5.0), 3.5, ACCENT);
-        painter.text(
-            pos2(row.left() + 15.0, row.center().y - 10.0),
-            Align2::LEFT_CENTER,
-            "OurEQ",
-            plex_semibold(17.0),
-            INK,
-        );
-        let device = self
-            .engine
-            .as_ref()
-            .map(|engine| audio::describe_device(engine.target_name()))
-            .unwrap_or_else(|| "No output device".into());
-        painter.text(
-            pos2(row.left() + 16.0, row.center().y + 9.0),
-            Align2::LEFT_CENTER,
-            device,
-            plex(10.5),
-            FAINT,
-        );
-        for (rect, action) in buttons {
-            let active = *action == "bypass" && self.settings.bypass;
-            let hovered = ui.rect_contains_pointer(*rect);
-            let fill = if active {
-                ACCENT
-            } else if hovered {
-                alpha(Color32::WHITE, 0.12)
+        if let Some(Drag::Move(index)) = self.drag
+            && let Some(position) = pointer
+            && ctx.input(|input| input.pointer.primary_down())
+        {
+            let mut band = self.settings.bands[index];
+            band.freq = snap::frequency(plot_freq(layout.plot, position.x), fine);
+            if band.kind.uses_gain() {
+                band.gain_db = snap::gain(plot_db(layout.plot, position.y), fine);
+            }
+            band.sanitize();
+            self.settings.bands[index] = band;
+            self.commit(true);
+        }
+        if let Some(Drag::Q(index)) = self.drag
+            && let Some(position) = pointer
+            && ctx.input(|input| input.pointer.primary_down())
+        {
+            let centre = node_position(layout.plot, &self.settings.bands[index]);
+            let offset = (position.x - centre.x).abs().max(6.0);
+            let mut band = self.settings.bands[index];
+            band.q = (offset / 9.0).powf(1.35).clamp(Q_MIN, Q_MAX);
+            band.sanitize();
+            self.settings.bands[index] = band;
+            self.commit(true);
+        }
+        if let Some(index) = self.hovered
+            && scroll.abs() > 0.1
+        {
+            let mut band = self.settings.bands[index];
+            band.q = if scroll > 0.0 {
+                band.q * 1.12
             } else {
-                alpha(Color32::WHITE, 0.05)
+                band.q / 1.12
             };
-            painter.rect_filled(*rect, Rounding::same(12.0), fill);
-            painter.text(
-                rect.center(),
-                Align2::CENTER_CENTER,
-                if *action == "flat" { "Flat" } else { "Bypass" },
-                plex_medium(11.0),
-                if active {
-                    Color32::from_rgb(0x16, 0x0F, 0x0A)
-                } else if hovered {
-                    INK
-                } else {
-                    MUTED
-                },
-            );
+            band.q = snap::q(band.q.clamp(Q_MIN, Q_MAX));
+            self.settings.bands[index] = band;
+            self.selected = index;
+            self.commit(true);
+            self.wheel_note = Some((index, self.now() + 1.4));
+        }
+        if let Some(Drag::Trim) = self.drag
+            && let Some(position) = pointer
+            && ctx.input(|input| input.pointer.primary_down())
+        {
+            let ratio =
+                ((position.x - layout.trim.left()) / layout.trim.width()).clamp(0.0, 1.0);
+            self.settings.trim_db = snap::gain(ratio * 2.0 * TRIM_LIMIT - TRIM_LIMIT, fine);
+            self.commit(true);
         }
 
-        self.draw_graph(&painter, layout);
-        self.draw_readout(&painter, layout);
-        self.draw_presets(&painter, presets, layout);
-        self.draw_footer(&painter, layout);
-
-        if self.engine.is_none() {
-            self.draw_startup_error(&painter, layout);
-        } else if self.settings.bypass {
-            painter.text(
-                pos2(layout.graph.right() - 14.0, layout.graph.top() + 12.0),
-                Align2::RIGHT_TOP,
-                "BYPASSED",
-                plex_medium(9.5),
-                ACCENT,
-            );
-        }
-    }
-
-    fn draw_spectrum(&self, painter: &egui::Painter, plot: Rect) {
-        let bands = &self.frame.bands;
-        if bands.len() < 2 || bands.iter().all(|band| *band <= -95.0) {
-            return;
-        }
-        let step = plot.width() / (bands.len() - 1) as f32;
-        let baseline = plot.bottom();
-        let height_for = |level: f32| -> f32 {
-            let ratio = ((level + 60.0) / 60.0).clamp(0.0, 1.0);
-            ratio * plot.height()
-        };
-        let mut mesh = Mesh::default();
-        let mut tops = Vec::with_capacity(bands.len());
-        for (index, level) in bands.iter().enumerate() {
-            let x = plot.left() + index as f32 * step;
-            let y = baseline - height_for(*level);
-            tops.push(pos2(x, y));
-            mesh.colored_vertex(pos2(x, y), alpha(ACCENT_BRIGHT, 0.18));
-            mesh.colored_vertex(pos2(x, baseline), alpha(ACCENT, 0.0));
-        }
-        for index in 0..bands.len() - 1 {
-            let base = (index * 2) as u32;
-            mesh.add_triangle(base, base + 1, base + 2);
-            mesh.add_triangle(base + 1, base + 3, base + 2);
-        }
-        painter.add(Shape::mesh(mesh));
-        painter.add(Shape::line(tops.clone(), Stroke::new(1.2, alpha(ACCENT_BRIGHT, 0.42))));
-    }
-
-    fn draw_crosshair(&self, painter: &egui::Painter, plot: Rect, pointer: Pos2) {
-        if !plot.contains(pointer) {
-            return;
-        }
-        let freq = plot_freq(plot, pointer.x);
-        let gain = self.settings.magnitude_db(freq, self.sample_rate());
-        painter.line_segment(
-            [pos2(pointer.x, plot.top()), pos2(pointer.x, plot.bottom())],
-            Stroke::new(1.0, alpha(Color32::WHITE, 0.07)),
-        );
-        let y = plot_y(plot, gain);
-        painter.circle_filled(pos2(pointer.x, y), 2.6, alpha(INK, 0.75));
-        let label = if freq >= 1_000.0 {
-            format!("{:.2} kHz", freq / 1_000.0)
-        } else {
-            format!("{freq:.0} Hz")
-        };
-        painter.text(
-            pos2(plot.right() - 2.0, plot.top() + 8.0),
-            Align2::RIGHT_TOP,
-            format!("{label}   {gain:+.1} dB"),
-            plex(9.5),
-            FAINT,
-        );
-    }
-
-    fn draw_graph(&self, painter: &egui::Painter, layout: Layout) {
-        let plot = layout.plot;
-        gradient(
-            painter,
-            layout.graph,
-            Color32::from_rgb(0x0C, 0x0B, 0x0A),
-            WELL,
-        );
-        painter.rect_stroke(
-            layout.graph.shrink(0.5),
-            Rounding::same(16.0),
-            Stroke::new(1.0, alpha(Color32::WHITE, 0.05)),
-        );
-
-        for freq in GRID_HZ {
-            let x = plot_x(plot, freq);
-            let major = matches!(freq, 100.0 | 1_000.0 | 10_000.0);
-            painter.line_segment(
-                [pos2(x, plot.top()), pos2(x, plot.bottom())],
-                Stroke::new(1.0, alpha(Color32::WHITE, if major { 0.075 } else { 0.035 })),
-            );
-            let label = if freq >= 1_000.0 {
-                format!("{:.0}k", freq / 1_000.0)
-            } else {
-                format!("{freq:.0}")
-            };
-            painter.text(
-                pos2(x, layout.graph.bottom() - 6.0),
-                Align2::CENTER_BOTTOM,
-                label,
-                plex(9.5),
-                FAINT,
-            );
-        }
-
-        for db in GRID_DB {
-            let y = plot_y(plot, db);
-            if db == 0.0 {
-                let mut x = plot.left();
-                while x < plot.right() {
-                    painter.line_segment(
-                        [pos2(x, y), pos2((x + 4.0).min(plot.right()), y)],
-                        Stroke::new(1.0, alpha(Color32::WHITE, 0.10)),
-                    );
-                    x += 9.0;
+        let slots = self.strip_slots(layout);
+        if ctx.input(|input| input.pointer.primary_pressed())
+            && let Some(position) = pointer
+        {
+            for (index, slot) in slots.iter().enumerate() {
+                if slot.contains(position) {
+                    self.selected = index;
+                    self.drag = Some(Drag::Reorder(index));
                 }
-            } else {
-                painter.line_segment(
-                    [pos2(plot.left(), y), pos2(plot.right(), y)],
-                    Stroke::new(1.0, alpha(Color32::WHITE, 0.035)),
-                );
             }
-            painter.text(
-                pos2(layout.graph.left() + 11.0, y),
-                Align2::LEFT_CENTER,
-                format!("{db:+.0}"),
-                plex(9.5),
-                if db == 0.0 { MUTED } else { FAINT },
-            );
+        }
+        if let Some(Drag::Reorder(from)) = self.drag
+            && let Some(position) = pointer
+            && ctx.input(|input| input.pointer.primary_down())
+            && let Some(to) = slots.iter().position(|slot| slot.contains(position))
+            && to != from
+        {
+            self.settings.reorder(from, to);
+            self.drag = Some(Drag::Reorder(to));
+            self.selected = to;
+            self.commit(true);
         }
 
-        self.draw_spectrum(painter, plot);
+        if ctx.input(|input| input.pointer.any_released()) {
+            self.drag = None;
+            self.commit(false);
+        }
 
-        let settings = self.settings;
-        let points: Vec<Pos2> = (0..CURVE_POINTS)
-            .map(|index| {
-                let ratio = index as f32 / (CURVE_POINTS - 1) as f32;
-                let freq = FREQ_MIN * (ratio * (FREQ_MAX / FREQ_MIN).ln()).exp();
-                pos2(
-                    plot_x(plot, freq),
-                    plot_y(plot, settings.magnitude_db(freq, self.sample_rate())),
-                )
-            })
-            .collect();
-
-        if !settings.bypass {
-            let baseline = plot_y(plot, 0.0);
-            for pair in points.chunks(2) {
-                let (from, to) = (pair[0], pair[pair.len() - 1]);
-                if (from.y - baseline).abs() < 0.5 && (to.y - baseline).abs() < 0.5 {
-                    continue;
+        if clicked && let Some(position) = pointer {
+            if layout.readout.contains(position) {
+                let (_, kind, solo) = self.readout_rects(layout);
+                if kind.contains(position) {
+                    self.menu = Menu::Kind;
+                    self.menu_fresh = true;
+                } else if solo.contains(position) {
+                    self.perform(Choice::ToggleSolo(self.selected));
                 }
-                let rect = Rect::from_min_max(
-                    pos2(from.x, from.y.min(baseline)),
-                    pos2(to.x.max(from.x + 1.0), from.y.max(baseline)),
-                );
-                painter.rect_filled(rect, Rounding::ZERO, alpha(ACCENT, 0.05));
+            }
+            if layout.trim.expand2(vec2(8.0, 10.0)).contains(position) {
+                self.drag = Some(Drag::Trim);
+            }
+            if layout.preset.contains(position) {
+                self.menu = Menu::Presets;
+                self.menu_fresh = true;
+            }
+            if Self::more_rect(layout).contains(position) {
+                self.menu = Menu::More;
+                self.menu_fresh = true;
+            }
+            if Self::bypass_rect(layout).contains(position) {
+                self.settings.bypass = !self.settings.bypass;
+                self.commit(false);
+            }
+            let (undo, redo) = Self::undo_rects(layout);
+            if undo.contains(position) {
+                self.apply_undo();
+            } else if redo.contains(position) {
+                self.apply_redo();
             }
         }
 
-        for (width, alpha_value) in [(6.4, 0.03), (3.2, 0.06)] {
-            painter.add(Shape::line(
-                points.clone(),
-                Stroke::new(width, alpha(ACCENT, alpha_value)),
-            ));
-        }
-        painter.add(Shape::line(
-            points.clone(),
-            Stroke::new(3.4, alpha(Color32::BLACK, 0.16)),
-        ));
-        painter.add(Shape::line(
-            points.clone(),
-            Stroke::new(2.2, if settings.bypass { alpha(MUTED, 0.5) } else { ACCENT }),
-        ));
-
-        for (index, band) in settings.bands.iter().enumerate() {
-            let centre = node_position(plot, band);
-            let focused = index == self.selected;
-            let hovered = self.hovered == Some(index);
-            if focused {
-                painter.circle_filled(centre, 15.0, alpha(ACCENT, 0.15));
-                painter.circle_stroke(centre, 11.0, Stroke::new(1.0, alpha(ACCENT, 0.32)));
-            } else if hovered {
-                painter.circle_filled(centre, 12.0, alpha(ACCENT, 0.10));
-            }
-            let radius = if focused { 7.0 } else { 5.8 };
-            let fill = if focused {
-                INK
-            } else if hovered {
-                ACCENT_BRIGHT
-            } else {
-                ACCENT
-            };
-            painter.circle_filled(centre, radius + 1.6, CARD_BOTTOM);
-            painter.circle_filled(centre, radius, fill);
-        }
-
-        if let Some(pointer) = self.hovered_position {
-            self.draw_crosshair(painter, plot, pointer);
-        }
-
-        let band = settings.bands[self.selected];
-        let anchor = node_position(plot, &band);
-        let label = format!(
-            "{}   {:.0} Hz   {:+.1} dB   Q {:.2}",
-            band.kind.label(),
-            band.freq,
-            band.gain_db,
-            band.q
-        );
-        let galley = painter.layout_no_wrap(label, plex_medium(10.5), INK);
-        let x = (anchor.x - galley.size().x / 2.0).clamp(plot.left() + 2.0, plot.right() - galley.size().x - 2.0);
-        let y = (anchor.y - galley.size().y - 26.0).max(plot.top() + 2.0);
-        let chip = Rect::from_min_size(pos2(x - 7.0, y - 4.0), galley.size() + vec2(14.0, 8.0));
-        painter.rect_filled(chip, Rounding::same(7.0), Color32::from_rgba_unmultiplied(0x0A, 0x09, 0x08, 238));
-        painter.rect_stroke(chip, Rounding::same(7.0), Stroke::new(1.0, HAIRLINE));
-        painter.galley(pos2(x, y), galley, INK);
-    }
-
-    fn draw_readout(&self, painter: &egui::Painter, layout: Layout) {
-        let band = self.settings.bands[self.selected];
-        let rect = layout.readout;
-        let pill = Rect::from_min_size(rect.min, vec2(24.0, 20.0));
-        painter.rect_filled(pill, Rounding::same(6.0), alpha(Color32::WHITE, 0.05));
-        painter.text(
-            pill.center(),
-            Align2::CENTER_CENTER,
-            format!("{:02}", self.selected + 1),
-            plex_semibold(10.0),
-            ACCENT,
-        );
-        painter.text(
-            pos2(pill.right() + 9.0, rect.center().y),
-            Align2::LEFT_CENTER,
-            band.kind.label().to_uppercase(),
-            plex_medium(9.5),
-            MUTED,
-        );
-
-        let mut right = rect.right();
-        let values = [
-            ("Q", format!("{:.2}", band.q)),
-            ("GAIN", format!("{:+.1} dB", band.gain_db)),
-            ("FREQ", format!("{:.0} Hz", band.freq)),
-        ];
-        for (label, value) in values {
-            let galley = painter.layout_no_wrap(value, plex_medium(11.5), INK);
-            let x = right - galley.size().x;
-            painter.galley(pos2(x, rect.center().y - galley.size().y / 2.0), galley, INK);
-            let label_galley = painter.layout_no_wrap(label.to_string(), plex(8.5), FAINT);
-            painter.galley(
-                pos2(x - 6.0 - label_galley.size().x, rect.center().y - label_galley.size().y / 2.0),
-                label_galley,
-                FAINT,
-            );
-            right = x - 22.0 - 18.0;
-        }
-    }
-
-    fn draw_presets(&self, painter: &egui::Painter, presets: &[(Rect, usize)], layout: Layout) {
-        painter.text(
-            pos2(layout.presets.left(), layout.presets.center().y),
-            Align2::LEFT_CENTER,
-            "PRESETS",
-            plex(8.5),
-            FAINT,
-        );
-        for (rect, index) in presets {
-            let Some(preset) = self.presets.get(*index) else { continue };
-            let active = self.active_preset.as_deref() == Some(preset.name.as_str())
-                || (preset.name == "Flat" && self.settings.is_flat());
-            let fill = if active {
-                ACCENT
-            } else {
-                alpha(Color32::WHITE, 0.045)
-            };
-            painter.rect_filled(*rect, Rounding::same(11.0), fill);
-            let galley = painter.layout_no_wrap(
-                preset.name.clone(),
-                plex_medium(10.5),
-                if active {
-                    Color32::from_rgb(0x16, 0x0F, 0x0A)
-                } else {
-                    MUTED
-                },
-            );
-            painter.galley(rect.min + vec2(9.0, 5.0), galley, MUTED);
-        }
-    }
-
-    fn draw_footer(&self, painter: &egui::Painter, layout: Layout) {
-        let row = layout.footer;
-        painter.text(
-            pos2(row.left(), row.center().y),
-            Align2::LEFT_CENTER,
-            "OUTPUT TRIM",
-            plex(8.5),
-            FAINT,
-        );
-        let track = Rect::from_min_size(
-            pos2(layout.trim.left(), row.center().y - 1.5),
-            vec2(layout.trim.width(), 3.0),
-        );
-        painter.rect_filled(track, Rounding::same(2.0), alpha(Color32::WHITE, 0.07));
-        let ratio = (self.settings.trim_db + TRIM_LIMIT) / (2.0 * TRIM_LIMIT);
-        let filled = Rect::from_min_size(track.min, vec2(track.width() * ratio, track.height()));
-        painter.rect_filled(filled, Rounding::same(2.0), ACCENT);
-        painter.circle_filled(pos2(track.left() + track.width() * ratio, track.center().y), 5.0, INK);
-        painter.text(
-            pos2(track.right() + 10.0, row.center().y),
-            Align2::LEFT_CENTER,
-            format!("{:+.1} dB", self.settings.trim_db),
-            plex_medium(10.5),
-            MUTED,
-        );
-
-        let level = self.frame.level.clamp(0.0, 1.0);
-        painter.rect_filled(layout.meter, Rounding::same(2.0), alpha(Color32::WHITE, 0.06));
-        let lit = Rect::from_min_size(layout.meter.min, vec2(layout.meter.width() * level, layout.meter.height()));
-        painter.rect_filled(
-            lit,
-            Rounding::same(2.0),
-            if self.frame.clipping { ACCENT_BRIGHT } else { alpha(INK, 0.5) },
-        );
-        painter.text(
-            pos2(layout.meter.left() - 12.0, row.center().y),
-            Align2::RIGHT_CENTER,
-            format!("{} kHz · 20 ms", audio::RATE / 1000),
-            plex(9.0),
-            FAINT,
-        );
-    }
-
-    fn draw_startup_error(&self, painter: &egui::Painter, layout: Layout) {
-        let message = self
-            .startup_error
-            .clone()
-            .unwrap_or_else(|| "The audio engine is not running.".into());
-        let galley = painter.layout(
-            format!("{message}\nConnect an output device, then relaunch OurEQ."),
-            plex(10.5),
-            MUTED,
-            (layout.graph.width() - 120.0).max(200.0),
-        );
-        let rect = Rect::from_center_size(layout.graph.center(), galley.size() + vec2(32.0, 24.0));
-        painter.rect_filled(rect, Rounding::same(12.0), Color32::from_rgba_unmultiplied(0x0A, 0x09, 0x08, 242));
-        painter.rect_stroke(rect, Rounding::same(12.0), Stroke::new(1.0, HAIRLINE));
-        painter.galley(rect.min + vec2(18.0, 14.0), galley, MUTED);
+        self.keys(ctx);
     }
 
     fn keys(&mut self, ctx: &egui::Context) {
-        let (tab, left, right, up, down, shift, bypass, flat) = ctx.input(|input| {
-            (
-                input.key_pressed(egui::Key::Tab),
-                input.key_pressed(egui::Key::ArrowLeft),
-                input.key_pressed(egui::Key::ArrowRight),
-                input.key_pressed(egui::Key::ArrowUp),
-                input.key_pressed(egui::Key::ArrowDown),
-                input.modifiers.shift,
-                input.key_pressed(egui::Key::B),
-                input.key_pressed(egui::Key::R),
-            )
+        let mut tab = false;
+        let mut bypass = false;
+        let mut solo = false;
+        let mut compare = false;
+        let mut flat = false;
+        let mut undo = false;
+        let mut redo = false;
+        let mut kind_choice: Option<BandKind> = None;
+        let mut help = false;
+        let (mut left, mut right, mut up, mut down) = (false, false, false, false);
+        let mut shift = false;
+        let mut alt = false;
+        ctx.input(|input| {
+            tab = input.key_pressed(egui::Key::Tab);
+            left = input.key_pressed(egui::Key::ArrowLeft);
+            right = input.key_pressed(egui::Key::ArrowRight);
+            up = input.key_pressed(egui::Key::ArrowUp);
+            down = input.key_pressed(egui::Key::ArrowDown);
+            shift = input.modifiers.shift;
+            alt = input.modifiers.alt;
+            bypass = input.key_pressed(egui::Key::B);
+            solo = input.key_pressed(egui::Key::S);
+            compare = input.key_pressed(egui::Key::A);
+            flat = input.key_pressed(egui::Key::R);
+            if input.key_pressed(egui::Key::Questionmark) {
+                help = true;
+            }
+            let command = input.modifiers.ctrl || input.modifiers.command;
+            undo = command && input.key_pressed(egui::Key::Z) && !shift;
+            redo = command
+                && (input.key_pressed(egui::Key::Y)
+                    || (input.key_pressed(egui::Key::Z) && shift));
+            for (index, key) in [
+                egui::Key::Num1,
+                egui::Key::Num2,
+                egui::Key::Num3,
+                egui::Key::Num4,
+                egui::Key::Num5,
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                if input.key_pressed(key) {
+                    kind_choice = Some(BandKind::ALL[index]);
+                }
+            }
         });
+        if help {
+            self.show_help = !self.show_help;
+            return;
+        }
+        if undo {
+            self.apply_undo();
+            return;
+        }
+        if redo {
+            self.apply_redo();
+            return;
+        }
         if tab {
             self.selected = (self.selected + 1) % BAND_COUNT;
         }
         if bypass {
             self.settings.bypass = !self.settings.bypass;
-            self.commit();
+            self.commit(false);
+        }
+        if solo {
+            self.perform(Choice::ToggleSolo(self.selected));
+        }
+        if compare {
+            self.toggle_compare();
         }
         if flat {
-            self.settings = EqSettings::flat();
-            self.active_preset = Some("Flat".into());
-            self.commit();
+            self.reset_shape();
+        }
+        if let Some(kind) = kind_choice {
+            self.perform(Choice::SetKind(kind));
+            return;
         }
         if !(left || right || up || down) {
             return;
@@ -828,50 +1031,1221 @@ impl OurEq {
             if down {
                 band.q /= 1.15;
             }
+            band.q = snap::q(band.q);
         } else {
             if up {
-                band.gain_db += 0.5;
+                band.gain_db = snap::gain(band.gain_db + 0.5, alt);
             }
             if down {
-                band.gain_db -= 0.5;
+                band.gain_db = snap::gain(band.gain_db - 0.5, alt);
             }
             if left {
-                band.freq /= 1.04;
+                band.freq = snap::frequency(band.freq / 1.06, alt);
             }
             if right {
-                band.freq *= 1.04;
+                band.freq = snap::frequency(band.freq * 1.06, alt);
             }
         }
         band.sanitize();
         self.settings.bands[self.selected] = band;
-        self.commit();
+        self.commit(false);
     }
-}
 
-impl eframe::App for OurEq {
-    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        if self.quit.swap(false, Ordering::Relaxed) {
-            if let Some(engine) = &mut self.engine {
-                engine.shutdown();
+    // ------------------------------------------------------------------- menus
+
+    fn menu_rows(&self) -> Vec<Row> {
+        let row = |choice: Choice, label: &str, meta: Option<&str>, checked: bool, enabled: bool| Row {
+            rect: Rect::NOTHING,
+            choice: Some(choice),
+            label: label.to_string(),
+            meta: meta.map(str::to_string),
+            checked,
+            enabled,
+            divider: false,
+        };
+        let saved = self
+            .preset_name
+            .as_ref()
+            .is_some_and(|name| self.store.list().iter().any(|preset| &preset.name == name));
+        let mut rows = Vec::new();
+        match self.menu {
+            Menu::Presets => {
+                for (index, preset) in self.presets.iter().enumerate() {
+                    rows.push(row(
+                        Choice::ApplyPreset(index),
+                        &preset.name,
+                        None,
+                        self.preset_name.as_deref() == Some(preset.name.as_str()),
+                        true,
+                    ));
+                }
+                rows.push(Row {
+                    rect: Rect::NOTHING,
+                    choice: None,
+                    label: String::new(),
+                    meta: None,
+                    checked: false,
+                    enabled: false,
+                    divider: true,
+                });
+                rows.push(row(Choice::SaveAs, "Save as…", None, false, true));
+                rows.push(row(Choice::Rename, "Rename…", None, false, saved));
+                rows.push(row(Choice::Delete, "Delete", None, false, saved));
+                rows.push(row(Choice::Import, "Import…", None, false, true));
+                rows.push(row(Choice::Export, "Export", None, false, saved));
             }
-            std::process::exit(0);
+            Menu::More => {
+                rows.push(row(
+                    Choice::Compare,
+                    "Compare A/B",
+                    Some("A"),
+                    self.compare.is_some(),
+                    true,
+                ));
+                rows.push(row(
+                    Choice::ToggleSolo(self.selected),
+                    "Solo this band",
+                    Some("S"),
+                    self.settings.solo == Some(self.selected),
+                    true,
+                ));
+                rows.push(row(
+                    Choice::ToggleAutoGain,
+                    "Auto gain",
+                    self.settings
+                        .auto_gain
+                        .then(|| trim_text(-self.settings.peak_boost_db()))
+                        .as_deref(),
+                    self.settings.auto_gain,
+                    true,
+                ));
+                rows.push(row(
+                    Choice::ToggleLimiter,
+                    "Limiter",
+                    None,
+                    self.settings.limiter,
+                    true,
+                ));
+                rows.push(row(
+                    Choice::Analyze(Analysis::Pre),
+                    "Analyzer in",
+                    None,
+                    self.settings.analyze == Analysis::Pre,
+                    true,
+                ));
+                rows.push(row(
+                    Choice::Analyze(Analysis::Post),
+                    "Analyzer out",
+                    None,
+                    self.settings.analyze == Analysis::Post,
+                    true,
+                ));
+                rows.push(Row {
+                    rect: Rect::NOTHING,
+                    choice: None,
+                    label: String::new(),
+                    meta: None,
+                    checked: false,
+                    enabled: false,
+                    divider: true,
+                });
+                let active = self
+                    .engine
+                    .as_ref()
+                    .map(|engine| engine.target_name().to_string())
+                    .unwrap_or_default();
+                for device in &self.devices {
+                    rows.push(row(
+                        Choice::Output(device.clone()),
+                        &audio::describe_device(device),
+                        None,
+                        device == &active,
+                        true,
+                    ));
+                }
+                rows.push(row(Choice::ResetShape, "Reset the shape", Some("R"), false, true));
+                rows.push(row(Choice::Help, "Keys", Some("?"), false, true));
+            }
+            Menu::Kind => {
+                for kind in BandKind::ALL {
+                    rows.push(row(
+                        Choice::SetKind(kind),
+                        kind.label(),
+                        Some(kind.short_label()),
+                        self.settings.bands[self.selected].kind == kind,
+                        true,
+                    ));
+                }
+            }
+            Menu::None => {}
         }
-        if self.toggle.swap(false, Ordering::Relaxed) {
-            self.visible = !self.visible;
-            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(self.visible));
-            if self.visible {
-                ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+        rows
+    }
+
+    fn menu_height(&self) -> f32 {
+        let rows = self.menu_rows();
+        let dividers = rows.iter().filter(|row| row.divider).count();
+        let rows = rows.len() - dividers;
+        let entry = if self.text_entry == TextEntry::None {
+            0.0
+        } else {
+            MENU_ROW + 8.0
+        };
+        rows as f32 * MENU_ROW + dividers as f32 * 9.0 + entry + 12.0
+    }
+
+    fn menu_rect(&self, layout: Layout) -> Rect {
+        let height = self.menu_height();
+        let (left, anchor_top) = match self.menu {
+            Menu::Presets => (layout.card.right() - 8.0 - MENU_WIDTH, layout.preset.bottom() + 6.0),
+            Menu::More => (
+                layout.card.right() - 8.0 - MENU_WIDTH,
+                layout.header.bottom() + 4.0,
+            ),
+            Menu::Kind => {
+                let (_, kind, _) = self.readout_rects(layout);
+                (
+                    (kind.left() - 40.0).max(layout.card.left() + 8.0),
+                    kind.bottom() + 6.0,
+                )
+            }
+            Menu::None => (layout.card.left(), layout.card.top()),
+        };
+        let left = left.min(layout.card.right() - MENU_WIDTH - 8.0);
+        let top = if anchor_top + height > layout.card.bottom() - 7.0 {
+            (layout.card.bottom() - height - 7.0).max(layout.card.top() + 7.0)
+        } else {
+            anchor_top
+        };
+        Rect::from_min_size(pos2(left, top), vec2(MENU_WIDTH, height))
+    }
+
+    fn draw_menus(&mut self, ui: &mut egui::Ui, layout: Layout) {
+        if self.menu == Menu::None {
+            return;
+        }
+        let painter = ui.painter().clone();
+        let pointer = ui.ctx().input(|input| input.pointer.hover_pos());
+        let clicked = ui.ctx().input(|input| input.pointer.primary_clicked());
+        let rect = self.menu_rect(layout);
+        let theme = self.theme.clone();
+        let rounding = Rounding::same(theme.radius);
+        painter.rect_filled(
+            rect.translate(vec2(0.0, 4.0)),
+            rounding,
+            Color32::from_rgba_unmultiplied(0, 0, 0, 80),
+        );
+        painter.rect_filled(
+            rect,
+            rounding,
+            mix(theme.background, theme.foreground, 0.05),
+        );
+        painter.rect_stroke(
+            rect,
+            rounding,
+            Stroke::new(1.0, alpha(theme.foreground, 0.10)),
+        );
+
+        let mut y = rect.top() + 6.0;
+        if self.text_entry != TextEntry::None {
+            let field = Rect::from_min_size(
+                pos2(rect.left() + 8.0, y),
+                vec2(rect.width() - 16.0, MENU_ROW),
+            );
+            let response = ui.put(
+                field,
+                egui::TextEdit::singleline(&mut self.text)
+                    .hint_text(match self.text_entry {
+                        TextEntry::Import => "path/to/preset.json",
+                        _ => "name",
+                    })
+                    .font(ui_font(11.0))
+                    .text_color(theme.foreground)
+                    .desired_width(field.width()),
+            );
+            if self.focus_text {
+                response.request_focus();
+                self.focus_text = false;
+            }
+            if ui.ctx().input(|input| input.key_pressed(egui::Key::Enter)) {
+                self.submit_text();
+            }
+            y += MENU_ROW + 8.0;
+        }
+
+        let mut rows = self.menu_rows();
+        for row in &mut rows {
+            if row.divider {
+                row.rect = Rect::from_min_size(
+                    pos2(rect.left() + 8.0, y),
+                    vec2(rect.width() - 16.0, 9.0),
+                );
+                y += 9.0;
+            } else {
+                row.rect = Rect::from_min_size(
+                    pos2(rect.left() + 6.0, y),
+                    vec2(rect.width() - 12.0, MENU_ROW),
+                );
+                y += MENU_ROW;
             }
         }
-        if ctx.input(|input| input.viewport().close_requested()) {
-            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
-            self.visible = false;
-            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+
+        self.menu_rows_drawn = rows
+            .iter()
+            .filter(|row| !row.divider)
+            .map(|row| (row.rect, row.label.clone()))
+            .collect();
+        let mut pending: Option<Choice> = None;
+        let accept_click = !std::mem::take(&mut self.menu_fresh);
+        for row in &rows {
+            if row.divider {
+                painter.line_segment(
+                    [
+                        pos2(row.rect.left(), row.rect.center().y),
+                        pos2(row.rect.right(), row.rect.center().y),
+                    ],
+                    Stroke::new(1.0, alpha(theme.foreground, 0.08)),
+                );
+                continue;
+            }
+            let hovered = pointer.is_some_and(|position| row.rect.contains(position));
+            if hovered && row.enabled {
+                painter.rect_filled(
+                    row.rect.shrink(1.0),
+                    Rounding::same(theme.small_radius()),
+                    alpha(theme.foreground, 0.07),
+                );
+            }
+            let color = if !row.enabled {
+                alpha(theme.muted, 0.4)
+            } else if row.checked {
+                theme.accent
+            } else {
+                theme.foreground
+            };
+            painter.text(
+                pos2(row.rect.left() + 9.0, row.rect.center().y),
+                Align2::LEFT_CENTER,
+                truncate(&painter, &row.label, ui_font(11.5), row.rect.width() - 76.0),
+                ui_font(11.5),
+                color,
+            );
+            if let Some(meta) = &row.meta {
+                painter.text(
+                    pos2(row.rect.right() - 9.0, row.rect.center().y),
+                    Align2::RIGHT_CENTER,
+                    meta,
+                    ui_font(10.0),
+                    alpha(theme.muted, 0.9),
+                );
+            }
+            if row.checked {
+                let offset = if row.meta.is_some() { 24.0 } else { 0.0 };
+                painter.circle_filled(
+                    pos2(row.rect.right() - 9.0 - offset, row.rect.center().y),
+                    2.2,
+                    theme.accent,
+                );
+            }
+            if clicked && accept_click && hovered && row.enabled && pending.is_none() {
+                pending = row.choice.clone();
+            }
         }
+
+        if clicked && accept_click
+            && let Some(position) = pointer
+            && !rect.contains(position)
+        {
+            self.menu = Menu::None;
+            self.text_entry = TextEntry::None;
+        }
+        if let Some(choice) = pending {
+            self.perform(choice);
+        }
+        let inside = pointer.is_some_and(|position| rect.contains(position));
+        ui.ctx().set_cursor_icon(if inside {
+            egui::CursorIcon::PointingHand
+        } else {
+            egui::CursorIcon::Default
+        });
+    }
+
+    // -------------------------------------------------------------------- draw
+
+    fn draw_help(&self, painter: &egui::Painter, layout: Layout) {
+        let theme = &self.theme;
+        let lines = [
+            ("Tab", "next node"),
+            ("← →", "frequency"),
+            ("↑ ↓", "gain"),
+            ("⇧ ↑ ↓", "Q"),
+            ("⌥", "fine, no snapping"),
+            ("1 – 5", "node type"),
+            ("B", "bypass"),
+            ("S", "solo the node"),
+            ("A", "compare with untouched"),
+            ("R", "reset the shape"),
+            ("⌘Z  ⇧⌘Z", "undo, redo"),
+            ("wheel", "Q under the pointer"),
+            ("double-click", "reset a node"),
+        ];
+        let rect = Rect::from_min_max(
+            pos2(layout.graph.left() - 3.0, layout.graph.top() - 2.0),
+            pos2(layout.graph.right() + 3.0, layout.strip.bottom() + 4.0),
+        );
+        painter.rect_filled(
+            rect,
+            Rounding::same(theme.small_radius()),
+            mix(theme.background, theme.foreground, 0.03),
+        );
+        painter.rect_stroke(
+            rect,
+            Rounding::same(theme.small_radius()),
+            Stroke::new(1.0, alpha(theme.foreground, 0.10)),
+        );
+        painter.text(
+            pos2(rect.left() + 14.0, rect.top() + 12.0),
+            Align2::LEFT_TOP,
+            "KEYS",
+            medium_font(8.5),
+            alpha(theme.muted, 0.8),
+        );
+        let mut y = rect.top() + 30.0;
+        for (key, description) in lines {
+            painter.text(
+                pos2(rect.left() + 14.0, y),
+                Align2::LEFT_CENTER,
+                key,
+                ui_font(9.5),
+                theme.accent,
+            );
+            painter.text(
+                pos2(rect.left() + 86.0, y),
+                Align2::LEFT_CENTER,
+                description,
+                ui_font(9.5),
+                theme.foreground,
+            );
+            y += 16.0;
+        }
+    }
+
+    fn draw(&mut self, ui: &mut egui::Ui, layout: Layout) {
+        let painter = ui.painter().clone();
+        let pointer = ui.ctx().input(|input| input.pointer.hover_pos());
+        let theme = self.theme.clone();
+        let radius = Rounding::same(theme.radius);
+
+        gradient(&painter, layout.card, theme.card_top(), theme.card_bottom());
+        painter.rect_stroke(
+            layout.card.shrink(theme.border_width / 2.0),
+            radius,
+            Stroke::new(theme.border_width, theme.border),
+        );
+        painter.line_segment(
+            [
+                pos2(layout.card.left() + PAD_X, layout.card.top() + theme.border_width + 0.5),
+                pos2(layout.card.right() - PAD_X, layout.card.top() + theme.border_width + 0.5),
+            ],
+            Stroke::new(1.0, alpha(theme.foreground, 0.035)),
+        );
+
+        self.draw_header(&painter, layout, pointer);
+        self.draw_graph(&painter, layout, pointer);
+        self.draw_readout(&painter, layout, pointer);
+        self.draw_strip(&painter, layout, pointer);
+        self.draw_preset_row(&painter, layout, pointer);
+        self.draw_footer(&painter, layout, pointer);
+        self.draw_toast(&painter, layout);
+
+        if self.startup_error.is_some() {
+            let message = self.startup_error.clone().unwrap_or_default();
+            self.draw_startup_error(&painter, layout, &message);
+        }
+        if self.drag.is_some() {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
+        } else if pointer.is_some_and(|position| {
+            layout.plot.contains(position) && self.hovered.is_some()
+        }) {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::Grab);
+        }
+    }
+
+    fn draw_header(&self, painter: &egui::Painter, layout: Layout, pointer: Option<Pos2>) {
+        let theme = &self.theme;
+        let row = layout.header;
+        let bypassed = self.settings.bypass;
+        painter.circle_filled(
+            pos2(row.left() + 3.0, row.center().y - 4.0),
+            3.0,
+            if bypassed { theme.muted } else { theme.accent },
+        );
+        painter.text(
+            pos2(row.left() + 13.0, row.center().y - 5.0),
+            Align2::LEFT_CENTER,
+            "OurEQ",
+            strong_font(13.5),
+            if bypassed { theme.muted } else { theme.foreground },
+        );
+
+        let (undo, redo) = Self::undo_rects(layout);
+        if self.history.can_undo() {
+            self.draw_icon_button(painter, undo, "↶", true, pointer);
+        }
+        if self.history.can_redo() {
+            self.draw_icon_button(painter, redo, "↷", true, pointer);
+        }
+
+        let switch = Self::bypass_rect(layout);
+        let on = !bypassed;
+        let hovered = pointer.is_some_and(|position| switch.contains(position));
+        let fill = if on {
+            theme.accent
+        } else if hovered {
+            alpha(theme.foreground, 0.12)
+        } else {
+            alpha(theme.foreground, 0.07)
+        };
+        painter.rect_filled(
+            switch,
+            Rounding::same(if theme.radius > 0.0 {
+                switch.height() / 2.0
+            } else {
+                0.0
+            }),
+            fill,
+        );
+        let knob_x = if on {
+            switch.right() - 11.0
+        } else {
+            switch.left() + 11.0
+        };
+        painter.circle_filled(
+            pos2(knob_x, switch.center().y),
+            7.0,
+            if on {
+                mix(theme.background, Color32::BLACK, 0.2)
+            } else {
+                alpha(theme.foreground, 0.75)
+            },
+        );
+        painter.text(
+            pos2(
+                if on {
+                    switch.left() + 8.0
+                } else {
+                    switch.right() - 8.0
+                },
+                switch.center().y,
+            ),
+            if on {
+                Align2::LEFT_CENTER
+            } else {
+                Align2::RIGHT_CENTER
+            },
+            if on { "ON" } else { "OFF" },
+            ui_font(8.0),
+            if on {
+                mix(theme.background, Color32::BLACK, 0.35)
+            } else {
+                theme.muted
+            },
+        );
+
+        let more = Self::more_rect(layout);
+        let hovered = pointer.is_some_and(|position| more.contains(position));
+        painter.rect_filled(
+            more,
+            Rounding::same(theme.small_radius()),
+            alpha(
+                theme.foreground,
+                if hovered || self.menu == Menu::More {
+                    0.10
+                } else {
+                    0.0
+                },
+            ),
+        );
+        for offset in [-4.0f32, 0.0, 4.0] {
+            painter.circle_filled(
+                pos2(more.center().x + offset, more.center().y),
+                1.2,
+                if hovered { theme.foreground } else { theme.muted },
+            );
+        }
+
+        let device = truncate(
+            painter,
+            &self.device_label,
+            ui_font(10.0),
+            layout.sub.width() * 0.6,
+        );
+        painter.text(
+            pos2(layout.sub.left(), layout.sub.center().y),
+            Align2::LEFT_CENTER,
+            device,
+            ui_font(10.0),
+            theme.muted,
+        );
+        if let Some(preset) = &self.preset_name {
+            let dirty = self.is_dirty();
+            let label = if dirty {
+                format!("{preset} •")
+            } else {
+                preset.clone()
+            };
+            painter.text(
+                pos2(layout.sub.right(), layout.sub.center().y),
+                Align2::RIGHT_CENTER,
+                truncate(painter, &label, ui_font(10.0), layout.sub.width() * 0.36),
+                ui_font(10.0),
+                if dirty { theme.muted } else { theme.accent },
+            );
+        }
+    }
+
+    fn draw_icon_button(
+        &self,
+        painter: &egui::Painter,
+        rect: Rect,
+        glyph: &str,
+        enabled: bool,
+        pointer: Option<Pos2>,
+    ) {
+        let theme = &self.theme;
+        let hovered = enabled && pointer.is_some_and(|position| rect.contains(position));
+        painter.rect_filled(
+            rect,
+            Rounding::same(theme.small_radius()),
+            alpha(theme.foreground, if hovered { 0.10 } else { 0.0 }),
+        );
+        painter.text(
+            rect.center(),
+            Align2::CENTER_CENTER,
+            glyph,
+            ui_font(12.0),
+            if enabled {
+                if hovered { theme.foreground } else { theme.muted }
+            } else {
+                alpha(theme.muted, 0.28)
+            },
+        );
+    }
+
+    fn draw_graph(&self, painter: &egui::Painter, layout: Layout, pointer: Option<Pos2>) {
+        let theme = &self.theme;
+        let plot = layout.plot;
+        let reveal = self.reveal;
+
+        for freq in GRID_HZ {
+            let x = plot_x(plot, freq);
+            let major = matches!(freq, 100.0 | 1_000.0 | 10_000.0);
+            painter.line_segment(
+                [pos2(x, plot.top()), pos2(x, plot.bottom())],
+                Stroke::new(1.0, alpha(theme.foreground, if major { 0.06 } else { 0.02 })),
+            );
+            if major {
+                painter.text(
+                    pos2(x, layout.graph.bottom() - 1.0),
+                    Align2::CENTER_BOTTOM,
+                    frequency_axis(freq),
+                    ui_font(8.0),
+                    alpha(theme.muted, 0.7),
+                );
+            }
+        }
+        for db in GRID_DB {
+            let y = plot_y(plot, db);
+            painter.line_segment(
+                [pos2(plot.left(), y), pos2(plot.right(), y)],
+                Stroke::new(1.0, alpha(theme.foreground, if db == 0.0 { 0.11 } else { 0.03 })),
+            );
+            painter.text(
+                pos2(plot.left() - 7.0, y),
+                Align2::RIGHT_CENTER,
+                if db == 0.0 {
+                    "0".to_string()
+                } else {
+                    format!("{db:+.0}")
+                },
+                ui_font(7.5),
+                alpha(theme.muted, if db == 0.0 { 0.85 } else { 0.5 }),
+            );
+        }
+
+        self.draw_spectrum(painter, plot, reveal);
+
+        let settings = self.settings;
+        let points: Vec<Pos2> = (0..CURVE_POINTS)
+            .map(|index| {
+                let ratio = index as f32 / (CURVE_POINTS - 1) as f32;
+                let freq = FREQ_MIN * (ratio * (FREQ_MAX / FREQ_MIN).ln()).exp();
+                let db = settings.magnitude_db(freq, self.sample_rate()) * reveal;
+                pos2(plot_x(plot, freq), plot_y(plot, db))
+            })
+            .collect();
+
+        let baseline = plot_y(plot, 0.0);
+        let mut fill = Mesh::default();
+        for point in &points {
+            let top = if settings.bypass { 0.0 } else { 0.16 * reveal };
+            fill.colored_vertex(*point, alpha(theme.accent, top));
+            fill.colored_vertex(pos2(point.x, baseline), alpha(theme.accent, 0.0));
+        }
+        for index in 0..points.len().saturating_sub(1) {
+            let base = (index * 2) as u32;
+            fill.add_triangle(base, base + 1, base + 2);
+            fill.add_triangle(base + 1, base + 3, base + 2);
+        }
+        painter.add(Shape::mesh(fill));
+
+        let curve_color = if settings.bypass {
+            alpha(theme.muted, 0.5)
+        } else {
+            alpha(theme.accent, 0.95)
+        };
+        painter.add(Shape::line(
+            points.clone(),
+            Stroke::new(3.0, alpha(curve_color, 0.12 * reveal)),
+        ));
+        painter.add(Shape::line(points, Stroke::new(1.6, curve_color)));
+
+        if let Some(pointer) = pointer.filter(|position| plot.contains(*position)) {
+            let freq = plot_freq(plot, pointer.x);
+            let db = settings.magnitude_db(freq, self.sample_rate());
+            painter.line_segment(
+                [pos2(pointer.x, plot.top()), pos2(pointer.x, plot.bottom())],
+                Stroke::new(1.0, alpha(theme.foreground, 0.07)),
+            );
+            painter.circle_filled(
+                pos2(pointer.x, plot_y(plot, db)),
+                2.2,
+                alpha(theme.foreground, 0.55),
+            );
+        }
+
+        for (index, band) in settings.bands.iter().enumerate() {
+            let centre = node_position(plot, band);
+            let selected = index == self.selected;
+            let hovered = self.hovered == Some(index);
+            let muted = self.settings.solo.is_some_and(|solo| solo != index);
+            let fill = if selected {
+                theme.foreground
+            } else if hovered {
+                mix(theme.accent, theme.foreground, 0.35)
+            } else if muted {
+                alpha(theme.muted, 0.45)
+            } else {
+                theme.accent
+            };
+            let radius = if selected { 4.6 } else { 3.6 };
+            if selected {
+                painter.circle_filled(centre, radius + 5.0, alpha(theme.accent, 0.16 * reveal));
+                painter.circle_stroke(
+                    centre,
+                    radius + 3.6,
+                    Stroke::new(1.0, alpha(theme.accent, 0.35 * reveal)),
+                );
+                for direction in [-1.0f32, 1.0] {
+                    painter.line_segment(
+                        [
+                            pos2(centre.x + direction * 9.0, centre.y),
+                            pos2(centre.x + direction * 13.0, centre.y),
+                        ],
+                        Stroke::new(1.3, alpha(theme.accent, 0.45)),
+                    );
+                }
+            } else if hovered {
+                painter.circle_filled(centre, radius + 4.0, alpha(theme.accent, 0.13 * reveal));
+            }
+            painter.circle_filled(centre, radius + 1.0, theme.background);
+            painter.circle_filled(centre, radius, alpha(fill, reveal));
+        }
+
+        if settings.bypass {
+            painter.text(
+                pos2(plot.right() - 1.0, plot.top() + 1.0),
+                Align2::RIGHT_TOP,
+                "BYPASS",
+                medium_font(8.5),
+                alpha(theme.muted, 0.9),
+            );
+        }
+        if self.compare.is_some() {
+            painter.text(
+                pos2(plot.right() - 1.0, plot.top() + 1.0),
+                Align2::RIGHT_TOP,
+                "B",
+                strong_font(11.0),
+                theme.accent,
+            );
+        }
+        painter.text(
+            pos2(plot.left() + 1.0, plot.bottom() - 1.0),
+            Align2::LEFT_BOTTOM,
+            settings.analyze.label(),
+            ui_font(7.5),
+            alpha(theme.muted, 0.5),
+        );
+
+        let chip_for = self
+            .hovered
+            .or(Some(self.selected))
+            .filter(|index| {
+                self.wheel_note
+                    .is_none_or(|(note, expiry)| *index != note || self.now() > expiry)
+            });
+        if let Some(index) = chip_for
+            && let Some(band) = settings.bands.get(index)
+        {
+            let gain = if band.kind.uses_gain() {
+                format!("{:+.1}", band.gain_db)
+            } else {
+                "flat".to_string()
+            };
+            let label = format!(
+                "{}  {}  {}  Q {:.2}",
+                frequency_label(band.freq),
+                gain,
+                band.kind.short_label(),
+                band.q
+            );
+            let centre = node_position(plot, band);
+            let galley = painter.layout_no_wrap(label, ui_font(8.5), theme.foreground);
+            let x = (centre.x - galley.size().x / 2.0)
+                .clamp(plot.left() + 1.0, plot.right() - galley.size().x - 1.0);
+            let y = (centre.y - 21.0).max(plot.top() + 1.0);
+            let chip = Rect::from_min_size(pos2(x - 5.0, y - 3.0), galley.size() + vec2(10.0, 6.0));
+            painter.rect_filled(
+                chip,
+                Rounding::same(theme.small_radius()),
+                Color32::from_rgba_unmultiplied(
+                    theme.background.r(),
+                    theme.background.g(),
+                    theme.background.b(),
+                    238,
+                ),
+            );
+            painter.rect_stroke(
+                chip,
+                Rounding::same(theme.small_radius()),
+                Stroke::new(1.0, alpha(theme.foreground, 0.09)),
+            );
+            painter.galley(pos2(x, y), galley, theme.foreground);
+        }
+    }
+
+    fn draw_spectrum(&self, painter: &egui::Painter, plot: Rect, reveal: f32) {
+        let bands = &self.frame.bands;
+        if bands.len() < 2 || bands.iter().all(|band| *band <= -95.0) {
+            return;
+        }
+        let theme = &self.theme;
+        let step = plot.width() / bands.len() as f32;
+        let width = (step - 1.6).clamp(1.0, 3.5);
+        let baseline = plot.bottom();
+        for (index, level) in bands.iter().enumerate() {
+            let ratio = ((level + 66.0) / 66.0).clamp(0.0, 1.0);
+            let height = ratio * plot.height() * 0.92;
+            if height < 1.0 {
+                continue;
+            }
+            let x = plot.left() + index as f32 * step + (step - width) / 2.0;
+            let bar = Rect::from_min_max(pos2(x, baseline - height), pos2(x + width, baseline));
+            let strength = (0.10 + ratio * 0.28) * reveal;
+            painter.rect_filled(
+                bar,
+                Rounding::same((width / 2.0).min(1.5)),
+                alpha(theme.accent, strength * 0.8),
+            );
+        }
+    }
+
+    fn draw_readout(&self, painter: &egui::Painter, layout: Layout, pointer: Option<Pos2>) {
+        let theme = &self.theme;
+        let band = self.settings.bands[self.selected];
+        let (pill, kind, solo) = self.readout_rects(layout);
+
+        painter.rect_filled(pill, Rounding::same(theme.small_radius()), alpha(theme.foreground, 0.06));
+        painter.text(
+            pill.center(),
+            Align2::CENTER_CENTER,
+            format!("{:02}", self.selected + 1),
+            medium_font(9.0),
+            theme.muted,
+        );
+
+        let hovered = pointer.is_some_and(|position| kind.contains(position));
+        painter.rect_filled(
+            kind,
+            Rounding::same(theme.small_radius()),
+            alpha(
+                theme.foreground,
+                if hovered || self.menu == Menu::Kind {
+                    0.10
+                } else {
+                    0.0
+                },
+            ),
+        );
+        painter.text(
+            pos2(kind.left() + 5.0, kind.center().y),
+            Align2::LEFT_CENTER,
+            band.kind.short_label(),
+            medium_font(9.0),
+            if hovered { theme.foreground } else { theme.muted },
+        );
+        painter.text(
+            pos2(kind.right() - 5.0, kind.center().y),
+            Align2::RIGHT_CENTER,
+            "▾",
+            ui_font(7.5),
+            alpha(theme.muted, 0.8),
+        );
+
+        let soloed = self.settings.solo == Some(self.selected);
+        let hovered = pointer.is_some_and(|position| solo.contains(position));
+        if soloed || hovered {
+            painter.rect_filled(
+                solo,
+                Rounding::same(theme.small_radius()),
+                if soloed {
+                    theme.accent
+                } else {
+                    alpha(theme.foreground, 0.08)
+                },
+            );
+            painter.text(
+                solo.center(),
+                Align2::CENTER_CENTER,
+                "S",
+                medium_font(9.0),
+                if soloed {
+                    mix(theme.background, Color32::BLACK, 0.3)
+                } else {
+                    theme.muted
+                },
+            );
+        }
+
+        let values = if band.kind.uses_gain() {
+            format!(
+                "{}   {:+.1} dB   Q {:.2}",
+                frequency_label(band.freq),
+                band.gain_db,
+                band.q
+            )
+        } else {
+            format!("{}   Q {:.2}", frequency_label(band.freq), band.q)
+        };
+        let galley = painter.layout_no_wrap(values, ui_font(10.0), theme.foreground);
+        let x = layout.readout.right() - galley.size().x;
+        painter.galley(
+            pos2(x, layout.readout.center().y - galley.size().y / 2.0),
+            galley,
+            theme.foreground,
+        );
+
+        let limiting = self.frame.limiting;
+        if limiting > 0.15 {
+            painter.text(
+                pos2(x - 10.0, layout.readout.center().y),
+                Align2::RIGHT_CENTER,
+                format!("LIM −{limiting:.1}"),
+                ui_font(8.5),
+                theme.urgent,
+            );
+        }
+    }
+
+    fn draw_strip(&self, painter: &egui::Painter, layout: Layout, pointer: Option<Pos2>) {
+        let theme = &self.theme;
+        let row = layout.strip;
+        let radius = Rounding::same(theme.small_radius());
+        painter.rect_filled(row, radius, alpha(theme.foreground, 0.028));
+        painter.line_segment(
+            [
+                pos2(row.left() + 4.0, row.center().y),
+                pos2(row.right() - 4.0, row.center().y),
+            ],
+            Stroke::new(1.0, alpha(theme.foreground, 0.06)),
+        );
+        for (index, slot) in self.strip_slots(layout).iter().enumerate() {
+            let band = self.settings.bands[index];
+            let selected = index == self.selected;
+            let hovered = pointer.is_some_and(|position| slot.contains(position));
+            let muted = self.settings.solo.is_some_and(|solo| solo != index);
+            if selected || hovered {
+                painter.rect_filled(
+                    slot.shrink2(vec2(1.0, 1.0)),
+                    radius,
+                    alpha(theme.foreground, if selected { 0.04 } else { 0.02 }),
+                );
+            }
+            if selected {
+                painter.line_segment(
+                    [
+                        pos2(slot.left() + 3.0, row.bottom() - 1.0),
+                        pos2(slot.right() - 3.0, row.bottom() - 1.0),
+                    ],
+                    Stroke::new(1.5, theme.accent),
+                );
+            }
+            let gain = if band.kind.uses_gain() { band.gain_db } else { 0.0 };
+            let extent = (gain / GAIN_LIMIT).clamp(-1.0, 1.0) * (slot.height() / 2.0 - 4.0);
+            let colour = if muted {
+                alpha(theme.muted, 0.3)
+            } else if selected {
+                theme.accent
+            } else {
+                alpha(theme.accent, 0.65)
+            };
+            painter.line_segment(
+                [
+                    pos2(slot.center().x, slot.center().y),
+                    pos2(slot.center().x, slot.center().y - extent),
+                ],
+                Stroke::new(if selected { 2.0 } else { 1.5 }, colour),
+            );
+            painter.circle_filled(
+                pos2(slot.center().x, slot.center().y - extent),
+                if selected { 1.8 } else { 1.2 },
+                colour,
+            );
+        }
+    }
+
+    fn draw_preset_row(&self, painter: &egui::Painter, layout: Layout, pointer: Option<Pos2>) {
+        let theme = &self.theme;
+        let row = layout.preset;
+        painter.text(
+            pos2(row.left(), row.center().y),
+            Align2::LEFT_CENTER,
+            "PRESET",
+            ui_font(7.5),
+            alpha(theme.muted, 0.65),
+        );
+        let button = Rect::from_min_max(pos2(row.left() + 46.0, row.top()), row.max);
+        let hovered = pointer.is_some_and(|position| button.contains(position));
+        painter.rect_filled(
+            button,
+            Rounding::same(theme.small_radius()),
+            if hovered || self.menu == Menu::Presets {
+                alpha(theme.foreground, 0.09)
+            } else {
+                alpha(theme.foreground, 0.035)
+            },
+        );
+        let label = self
+            .preset_name
+            .clone()
+            .unwrap_or_else(|| "Custom".into());
+        painter.text(
+            pos2(button.left() + 10.0, button.center().y),
+            Align2::LEFT_CENTER,
+            truncate(painter, &label, ui_font(10.0), button.width() - 34.0),
+            ui_font(10.0),
+            if self.preset_name.is_some() {
+                theme.foreground
+            } else {
+                theme.muted
+            },
+        );
+        painter.text(
+            pos2(button.right() - 10.0, button.center().y),
+            Align2::RIGHT_CENTER,
+            "▾",
+            ui_font(8.5),
+            theme.muted,
+        );
+    }
+
+    fn draw_footer(&self, painter: &egui::Painter, layout: Layout, pointer: Option<Pos2>) {
+        let theme = &self.theme;
+        let row = layout.footer;
+
+        painter.text(
+            pos2(row.left(), row.center().y),
+            Align2::LEFT_CENTER,
+            "TRIM",
+            ui_font(7.5),
+            alpha(theme.muted, 0.65),
+        );
+        let track = layout.trim;
+        painter.rect_filled(track, Rounding::same(1.5), alpha(theme.foreground, 0.10));
+        let ratio = (self.settings.trim_db + TRIM_LIMIT) / (2.0 * TRIM_LIMIT);
+        let filled = Rect::from_min_size(track.min, vec2(track.width() * ratio, track.height()));
+        painter.rect_filled(filled, Rounding::same(1.5), alpha(theme.foreground, 0.5));
+        let handle = pointer.is_some_and(|position| track.expand2(vec2(7.0, 10.0)).contains(position));
+        painter.circle_filled(
+            pos2(track.left() + track.width() * ratio, track.center().y),
+            if handle || self.drag == Some(Drag::Trim) {
+                5.0
+            } else {
+                4.0
+            },
+            theme.foreground,
+        );
+        painter.text(
+            pos2(track.right() + 10.0, row.center().y),
+            Align2::LEFT_CENTER,
+            trim_text(self.settings.trim_db),
+            ui_font(9.0),
+            if self.settings.auto_gain {
+                theme.accent
+            } else {
+                theme.muted
+            },
+        );
+
+        let meter = Rect::from_min_size(
+            pos2(row.right() - 56.0 - 10.0 - 46.0, row.center().y - 1.5),
+            vec2(46.0, 3.0),
+        );
+        painter.rect_filled(meter, Rounding::same(1.5), alpha(theme.foreground, 0.07));
+        let level = self.frame.peak_hold.min(1.0);
+        let lit = Rect::from_min_size(meter.min, vec2(meter.width() * level, meter.height()));
+        painter.rect_filled(
+            lit,
+            Rounding::same(1.5),
+            if self.frame.clipping {
+                theme.urgent
+            } else {
+                alpha(theme.foreground, 0.45)
+            },
+        );
+        if self.frame.clipping {
+            painter.text(
+                pos2(meter.right(), meter.top() - 4.0),
+                Align2::RIGHT_BOTTOM,
+                "CLIP",
+                medium_font(7.0),
+                theme.urgent,
+            );
+        }
+
+        let auto = Rect::from_min_size(
+            pos2(row.right() - 56.0, row.center().y - 9.0),
+            vec2(56.0, 18.0),
+        );
+        let hovered = pointer.is_some_and(|position| auto.contains(position));
+        let rounding = Rounding::same(if theme.radius > 0.0 {
+            auto.height() / 2.0
+        } else {
+            0.0
+        });
+        painter.rect_filled(
+            auto,
+            rounding,
+            if hovered {
+                alpha(theme.foreground, 0.08)
+            } else {
+                alpha(theme.foreground, 0.0)
+            },
+        );
+        painter.rect_stroke(
+            auto,
+            rounding,
+            Stroke::new(
+                1.0,
+                if self.settings.auto_gain {
+                    alpha(theme.accent, 0.55)
+                } else {
+                    alpha(theme.foreground, 0.12)
+                },
+            ),
+        );
+        let cut = -self.settings.peak_boost_db();
+        let auto_label = if self.settings.auto_gain && cut < -0.05 {
+            format!("AUTO {cut:.1}")
+        } else {
+            "AUTO".to_string()
+        };
+        painter.text(
+            auto.center(),
+            Align2::CENTER_CENTER,
+            auto_label,
+            medium_font(8.0),
+            if self.settings.auto_gain {
+                theme.accent
+            } else {
+                alpha(theme.muted, 0.85)
+            },
+        );
+
+    }
+
+    fn draw_toast(&self, painter: &egui::Painter, layout: Layout) {
+        let Some((text, expiry)) = &self.notice else {
+            return;
+        };
+        if self.now() > *expiry {
+            return;
+        }
+        let theme = &self.theme;
+        let galley = painter.layout_no_wrap(
+            truncate(painter, text, ui_font(9.0), layout.card.width() - 44.0),
+            ui_font(9.0),
+            theme.foreground,
+        );
+        let rect = Rect::from_min_size(
+            pos2(
+                layout.card.center().x - galley.size().x / 2.0 - 8.0,
+                layout.card.bottom() - 30.0,
+            ),
+            galley.size() + vec2(16.0, 9.0),
+        );
+        painter.rect_filled(
+            rect,
+            Rounding::same(theme.small_radius()),
+            Color32::from_rgba_unmultiplied(
+                theme.foreground.r(),
+                theme.foreground.g(),
+                theme.foreground.b(),
+                16,
+            ),
+        );
+        painter.galley(
+            pos2(rect.left() + 8.0, rect.top() + 4.5),
+            galley,
+            theme.foreground,
+        );
+    }
+
+    fn draw_startup_error(&self, painter: &egui::Painter, layout: Layout, message: &str) {
+        let theme = &self.theme;
+        let galley = painter.layout(
+            format!("{message}\nPick an output from the menu once one is connected."),
+            ui_font(9.5),
+            theme.muted,
+            layout.plot.width() - 30.0,
+        );
+        let rect = Rect::from_center_size(layout.plot.center(), galley.size() + vec2(24.0, 18.0));
+        painter.rect_filled(
+            rect,
+            Rounding::same(theme.small_radius()),
+            Color32::from_rgba_unmultiplied(
+                theme.background.r(),
+                theme.background.g(),
+                theme.background.b(),
+                238,
+            ),
+        );
+        painter.rect_stroke(
+            rect,
+            Rounding::same(theme.small_radius()),
+            Stroke::new(1.0, alpha(theme.foreground, 0.10)),
+        );
+        painter.galley(rect.min + vec2(12.0, 9.0), galley, theme.muted);
+    }
+
+    // ------------------------------------------------------------------ frames
+
+    fn poll_engine(&mut self, now: f64) {
         if let Some(engine) = &self.engine {
             self.frame = engine.frame();
             if !engine.alive() {
-                let error = "The audio path stopped. OurEQ released the device.".to_string();
+                let error = "The output stopped. OurEQ released the device.".to_string();
                 if let Some(engine) = &mut self.engine {
                     engine.shutdown();
                 }
@@ -879,64 +2253,605 @@ impl eframe::App for OurEq {
                 self.startup_error = Some(error);
             }
         }
-        ctx.request_repaint_after(std::time::Duration::from_millis(33));
+        if now - self.devices_refreshed > 3.0 {
+            self.devices_refreshed = now;
+            self.devices = audio::output_devices();
+        }
+    }
 
-        let layout = layout(ctx.screen_rect());
-        self.keys(ctx);
+    /// Draw one frame of the drop-down.
+    pub fn panel(&mut self, ctx: &egui::Context) -> Outcome {
+        let now = self.now();
+        self.poll_engine(now);
+        let dt = ctx.input(|input| input.stable_dt).clamp(0.0, 0.1);
+        if self.just_opened {
+            self.reveal = 0.0;
+            self.just_opened = false;
+        } else {
+            self.reveal = (self.reveal + dt / 0.18).min(1.0);
+        }
+        self.reveal = ease_out(self.reveal);
+
+        let escape = ctx.input(|input| {
+            input.key_pressed(egui::Key::Escape)
+        });
+        if escape && (self.menu != Menu::None || self.text_entry != TextEntry::None) {
+            self.menu = Menu::None;
+            self.text_entry = TextEntry::None;
+            return Outcome::EscapeConsumed;
+        }
+        if escape && self.show_help {
+            self.show_help = false;
+            return Outcome::EscapeConsumed;
+        }
+
+        let rect = ctx.screen_rect();
+        let layout = layout(rect);
+        self.input(ctx, layout);
 
         egui::CentralPanel::default()
             .frame(egui::Frame::none())
             .show(ctx, |ui| {
-                let painter = ui.painter().clone();
-                let presets = self.preset_rects(&painter, layout);
-                let buttons = Self::button_rects(layout);
-                let graph = ui.interact(layout.graph, egui::Id::new("eq-graph"), Sense::click_and_drag());
-                let header = ui.interact(layout.header, egui::Id::new("eq-header"), Sense::click_and_drag());
-                self.input(ctx, layout, &graph, &header, &presets);
-                self.draw(ui, layout, &presets, &buttons);
+                self.draw(ui, layout);
+                if self.show_help {
+                    self.draw_help(&ui.painter().clone(), layout);
+                }
+                self.draw_menus(ui, layout);
             });
+
+        Outcome::None
     }
 
-    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
-        if let Some(engine) = &mut self.engine {
-            engine.shutdown();
+    pub fn write_state(&self, open: bool) {
+        let directory = std::env::var_os("XDG_RUNTIME_DIR")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from("/tmp"));
+        let state = serde_json::json!({
+            "open": open,
+            "bypass": self.settings.bypass,
+            "engine": self.engine.is_some(),
+            "preset": self.preset_name,
+            "trim_db": self.settings.output_gain_db(),
+            "auto_gain": self.settings.auto_gain,
+            "limiter": self.settings.limiter,
+            "limiting_db": self.frame.limiting,
+            "level": self.frame.peak_hold,
+            "solo": self.settings.solo,
+            "clipping": self.frame.clipping,
+        });
+        let Ok(encoded) = serde_json::to_vec(&state) else {
+            return;
+        };
+        let path = directory.join("oureq.state");
+        let temporary = directory.join("oureq.state.tmp");
+        if std::fs::write(&temporary, encoded).is_ok() {
+            let _ = std::fs::rename(&temporary, &path);
         }
     }
 }
 
+/// Render the panel without a compositor and write a PPM.
+///
+/// `oure q --snapshot path.ppm [--view presets]` uses this so the documentation
+/// and the visual checks do not need a display. The views line up with the
+/// states the panel can be in: menu open, keys overlay, a shaped curve.
+pub fn snapshot(settings: EqSettings, view: &str, path: &std::path::Path) -> Result<(), String> {
+    let mut app = OurEq::new(None, settings, None);
+    app.opened();
+    match view {
+        "presets" => app.menu = Menu::Presets,
+        "more" => app.menu = Menu::More,
+        "kinds" => app.menu = Menu::Kind,
+        "keys" => app.show_help = true,
+        "shaped" => {
+            let preset = builtin_presets()
+                .into_iter()
+                .find(|preset| preset.name == "Headphones")
+                .ok_or("no built-in preset to draw")?;
+            app.settings = preset.settings;
+            app.selected = 6;
+            app.preset_name = Some(preset.name);
+            app.preset_snapshot = Some(preset.settings);
+            app.show_help = false;
+        }
+        _ => {}
+    }
+    let width = WIDTH as usize;
+    let height = HEIGHT as usize;
+    let ctx = egui::Context::default();
+    install_fonts(&ctx);
+    apply_style(&ctx);
+    let mut textures = Textures::default();
+    let mut canvas = Canvas::new(width, height);
+    for _ in 0..3 {
+        let input = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(
+                pos2(0.0, 0.0),
+                vec2(width as f32, height as f32),
+            )),
+            ..Default::default()
+        };
+        let output = ctx.run(input, |ctx| {
+            app.panel(ctx);
+        });
+        textures.apply(&output.textures_delta);
+        let primitives = ctx.tessellate(output.shapes, 1.0);
+        canvas.clear();
+        canvas.draw(&primitives, &textures);
+    }
+    let mut ppm = format!("P6\n{width} {height}\n255\n").into_bytes();
+    for pixel in canvas.pixels.chunks_exact(4) {
+        // The buffer is ARGB8888 in memory: blue, green, red, alpha.
+        let (blue, green, red) = (pixel[0], pixel[1], pixel[2]);
+        let alpha = pixel[3] as f32 / 255.0;
+        ppm.push((red as f32 * alpha) as u8);
+        ppm.push((green as f32 * alpha) as u8);
+        ppm.push((blue as f32 * alpha) as u8);
+    }
+    std::fs::write(path, ppm).map_err(|error| error.to_string())
+}
+
+fn ease_out(t: f32) -> f32 {
+    let t = t.clamp(0.0, 1.0);
+    1.0 - (1.0 - t).powi(3)
+}
+
 pub fn install_fonts(ctx: &egui::Context) {
-    let mut fonts = egui::FontDefinitions::default();
-    fonts.font_data.insert(
-        "plex".into(),
-        egui::FontData::from_static(include_bytes!("../assets/IBMPlexSans-Regular.ttf")),
-    );
-    fonts.font_data.insert(
-        "plex-medium".into(),
-        egui::FontData::from_static(include_bytes!("../assets/IBMPlexSans-Medium.ttf")),
-    );
-    fonts.font_data.insert(
-        "plex-semibold".into(),
-        egui::FontData::from_static(include_bytes!("../assets/IBMPlexSans-SemiBold.ttf")),
-    );
-    for (name, family) in [
-        ("plex", FontFamily::Name("plex".into())),
-        ("plex-medium", FontFamily::Name("plex-medium".into())),
-        ("plex-semibold", FontFamily::Name("plex-semibold".into())),
+    let mut fonts = FontDefinitions::default();
+    let loaded = theme::font_files();
+    let mut families: Vec<(String, String)> = Vec::new();
+    for (weight, bytes) in loaded {
+        let key = format!("theme-{weight}");
+        fonts
+            .font_data
+            .insert(key.clone(), FontData::from_owned(bytes));
+        families.push((weight, key));
+    }
+    if families.is_empty() {
+        for (key, bytes) in [
+            (
+                "plex",
+                &include_bytes!("../assets/IBMPlexSans-Regular.ttf")[..],
+            ),
+            (
+                "plex-medium",
+                &include_bytes!("../assets/IBMPlexSans-Medium.ttf")[..],
+            ),
+            (
+                "plex-semibold",
+                &include_bytes!("../assets/IBMPlexSans-SemiBold.ttf")[..],
+            ),
+        ] {
+            fonts
+                .font_data
+                .insert(key.into(), FontData::from_static(bytes));
+        }
+        families.push(("regular".into(), "plex".into()));
+        families.push(("medium".into(), "plex-medium".into()));
+        families.push(("bold".into(), "plex-semibold".into()));
+    }
+    let pick = |wanted: &str| -> String {
+        families
+            .iter()
+            .find(|(weight, _)| weight == wanted)
+            .or_else(|| families.first())
+            .map(|(_, key)| key.clone())
+            .unwrap_or_else(|| "theme-regular".into())
+    };
+    let regular = pick("regular");
+    for (name, weight) in [
+        ("ui", "regular"),
+        ("ui-medium", "medium"),
+        ("ui-bold", "bold"),
     ] {
-        fonts.families.insert(family, vec![name.into()]);
+        fonts
+            .families
+            .insert(FontFamily::Name(name.into()), vec![pick(weight).into()]);
     }
     fonts
         .families
         .entry(FontFamily::Proportional)
         .or_default()
-        .insert(0, "plex".into());
+        .insert(0, regular.clone().into());
+    fonts
+        .families
+        .entry(FontFamily::Monospace)
+        .or_default()
+        .insert(0, regular.into());
     ctx.set_fonts(fonts);
 }
 
-pub fn theme(ctx: &egui::Context) {
+pub fn apply_style(ctx: &egui::Context) {
     let mut style = (*ctx.style()).clone();
     style.visuals = egui::Visuals::dark();
     style.visuals.panel_fill = Color32::TRANSPARENT;
+    style.visuals.window_fill = Color32::TRANSPARENT;
+    style.visuals.extreme_bg_color = Color32::from_rgb(0x16, 0x16, 0x18);
+    style.visuals.override_text_color = None;
+    style.visuals.widgets.inactive.bg_fill = Color32::from_rgba_unmultiplied(255, 255, 255, 10);
+    style.visuals.widgets.active.bg_fill = Color32::from_rgba_unmultiplied(255, 255, 255, 24);
     style.spacing.item_spacing = vec2(6.0, 6.0);
     ctx.set_style(style);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn render(app: &mut OurEq, width: usize, height: usize) -> Canvas {
+        let ctx = egui::Context::default();
+        install_fonts(&ctx);
+        apply_style(&ctx);
+        let mut textures = Textures::default();
+        let mut canvas = Canvas::new(width, height);
+        for _ in 0..3 {
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(
+                    pos2(0.0, 0.0),
+                    vec2(width as f32, height as f32),
+                )),
+                ..Default::default()
+            };
+            let output = ctx.run(input, |ctx| {
+                app.panel(ctx);
+            });
+            textures.apply(&output.textures_delta);
+            let primitives = ctx.tessellate(output.shapes, 1.0);
+            canvas.clear();
+            canvas.draw(&primitives, &textures);
+        }
+        canvas
+    }
+
+    fn pixel(canvas: &Canvas, x: usize, y: usize) -> [u8; 4] {
+        let index = (y * canvas.width + x) * 4;
+        [
+            canvas.pixels[index + 2],
+            canvas.pixels[index + 1],
+            canvas.pixels[index],
+            canvas.pixels[index + 3],
+        ]
+    }
+
+    #[test]
+    fn the_panel_paints_an_opaque_card() {
+        let mut app = OurEq::new(None, EqSettings::flat(), None);
+        let canvas = render(&mut app, WIDTH as usize, HEIGHT as usize);
+        let sample = pixel(&canvas, 186, 300);
+        assert!(sample[3] > 200, "card should be opaque, got {sample:?}");
+    }
+
+    fn frame(
+        ctx: &egui::Context,
+        app: &mut OurEq,
+        events: Vec<egui::Event>,
+        time: f64,
+    ) -> Outcome {
+        frame_with(ctx, app, events, time, egui::Modifiers::default())
+    }
+
+    fn frame_with(
+        ctx: &egui::Context,
+        app: &mut OurEq,
+        events: Vec<egui::Event>,
+        time: f64,
+        modifiers: egui::Modifiers,
+    ) -> Outcome {
+        let input = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(
+                pos2(0.0, 0.0),
+                vec2(WIDTH, HEIGHT),
+            )),
+            time: Some(time),
+            events,
+            modifiers,
+            ..Default::default()
+        };
+        let mut outcome = Outcome::None;
+        ctx.run(input, |ctx| {
+            outcome = app.panel(ctx);
+        });
+        outcome
+    }
+
+    fn move_to(x: f32, y: f32) -> egui::Event {
+        egui::Event::PointerMoved(pos2(x, y))
+    }
+
+    fn button(x: f32, y: f32, pressed: bool) -> egui::Event {
+        egui::Event::PointerButton {
+            pos: pos2(x, y),
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::default(),
+        }
+    }
+
+    fn key(key: egui::Key, modifiers: egui::Modifiers) -> egui::Event {
+        egui::Event::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers,
+        }
+    }
+
+    fn click(ctx: &egui::Context, app: &mut OurEq, x: f32, y: f32, time: &mut f64) {
+        *time += 0.05;
+        frame(ctx, app, vec![move_to(x, y)], *time);
+        *time += 0.05;
+        frame(ctx, app, vec![button(x, y, true)], *time);
+        *time += 0.05;
+        frame(ctx, app, vec![button(x, y, false)], *time);
+    }
+
+    fn ready() -> (egui::Context, OurEq) {
+        let ctx = egui::Context::default();
+        install_fonts(&ctx);
+        apply_style(&ctx);
+        let mut app = OurEq::new(None, EqSettings::flat(), None);
+        app.just_opened = false;
+        (ctx, app)
+    }
+
+    #[test]
+    fn clicking_the_preset_row_opens_the_presets_menu() {
+        let (ctx, mut app) = ready();
+        let layout = layout(Rect::from_min_size(pos2(0.0, 0.0), vec2(WIDTH, HEIGHT)));
+        let mut time = 1.0;
+        click(&ctx, &mut app, layout.preset.center().x, layout.preset.center().y, &mut time);
+        assert_eq!(app.menu, Menu::Presets);
+        // The click that opened the menu must not also land on a row.
+        assert!(app.text_entry == TextEntry::None);
+        assert_eq!(app.preset_name, None);
+    }
+
+    #[test]
+    fn a_preset_row_applies_that_preset() {
+        let (ctx, mut app) = ready();
+        let layout = layout(Rect::from_min_size(pos2(0.0, 0.0), vec2(WIDTH, HEIGHT)));
+        let mut time = 1.0;
+        click(&ctx, &mut app, layout.preset.center().x, layout.preset.center().y, &mut time);
+        frame(&ctx, &mut app, vec![], time + 0.05);
+        let row = app
+            .menu_rows_drawn
+            .iter()
+            .find(|(_, label)| label == "Headphones")
+            .map(|(rect, _)| *rect)
+            .expect("a Headphones row");
+        click(&ctx, &mut app, row.center().x, row.center().y, &mut time);
+        assert_eq!(app.preset_name.as_deref(), Some("Headphones"));
+        assert!(app.settings.bands[0].gain_db > 2.0);
+        assert_eq!(app.menu, Menu::None);
+    }
+
+    #[test]
+    fn dragging_a_node_snaps_gain_and_frequency() {
+        let (ctx, mut app) = ready();
+        let layout = layout(Rect::from_min_size(pos2(0.0, 0.0), vec2(WIDTH, HEIGHT)));
+        let mut time = 1.0;
+        let start = node_position(layout.plot, &app.settings.bands[3]);
+        // A little above +3.1 dB, near 512 Hz: both should land on the grid.
+        let target = pos2(plot_x(layout.plot, 512.0), plot_y(layout.plot, 3.1));
+        frame(&ctx, &mut app, vec![move_to(start.x, start.y)], time);
+        time += 0.05;
+        frame(&ctx, &mut app, vec![button(start.x, start.y, true)], time);
+        time += 0.05;
+        frame(&ctx, &mut app, vec![move_to(target.x, target.y)], time);
+        time += 0.05;
+        frame(&ctx, &mut app, vec![button(target.x, target.y, false)], time);
+        let band = app.settings.bands[3];
+        assert!((band.freq - 500.0).abs() < 1.0, "freq snapped to {}", band.freq);
+        assert!((band.gain_db - 3.0).abs() < 0.01, "gain snapped to {}", band.gain_db);
+    }
+
+    #[test]
+    fn fine_drags_keep_fractional_gains() {
+        let (ctx, mut app) = ready();
+        let layout = layout(Rect::from_min_size(pos2(0.0, 0.0), vec2(WIDTH, HEIGHT)));
+        let mut time = 1.0;
+        let start = node_position(layout.plot, &app.settings.bands[3]);
+        let target = pos2(plot_x(layout.plot, 1_120.0), plot_y(layout.plot, 3.13));
+        frame(&ctx, &mut app, vec![move_to(start.x, start.y)], time);
+        time += 0.05;
+        let fine = egui::Modifiers {
+            alt: true,
+            ..Default::default()
+        };
+        frame_with(&ctx, &mut app, vec![button(start.x, start.y, true)], time, fine);
+        time += 0.05;
+        frame_with(&ctx, &mut app, vec![move_to(target.x, target.y)], time, fine);
+        time += 0.05;
+        frame(&ctx, &mut app, vec![button(target.x, target.y, false)], time);
+        let band = app.settings.bands[3];
+        assert!((band.freq - 1_120.0).abs() < 2.0, "fine freq moved to {}", band.freq);
+        assert!((band.gain_db - 3.1).abs() < 0.15, "fine gain moved to {}", band.gain_db);
+    }
+
+    #[test]
+    fn the_wheel_widens_q_under_the_pointer() {
+        let (ctx, mut app) = ready();
+        let layout = layout(Rect::from_min_size(pos2(0.0, 0.0), vec2(WIDTH, HEIGHT)));
+        let mut time = 1.0;
+        let node = node_position(layout.plot, &app.settings.bands[3]);
+        frame(&ctx, &mut app, vec![move_to(node.x, node.y)], time);
+        time += 0.05;
+        let before = app.settings.bands[3].q;
+        frame(
+            &ctx,
+            &mut app,
+            vec![egui::Event::MouseWheel {
+                unit: egui::MouseWheelUnit::Point,
+                delta: vec2(0.0, 12.0),
+                modifiers: egui::Modifiers::default(),
+            }],
+            time,
+        );
+        assert!(app.settings.bands[3].q > before, "Q did not widen");
+    }
+
+    #[test]
+    fn a_double_click_resets_a_node() {
+        let (ctx, mut app) = ready();
+        let layout = layout(Rect::from_min_size(pos2(0.0, 0.0), vec2(WIDTH, HEIGHT)));
+        let mut time = 1.0;
+        app.settings.bands[3].gain_db = 7.5;
+        app.settings.bands[3].q = 3.0;
+        let node = node_position(layout.plot, &app.settings.bands[3]);
+        click(&ctx, &mut app, node.x, node.y, &mut time);
+        click(&ctx, &mut app, node.x, node.y, &mut time);
+        frame(&ctx, &mut app, vec![], time + 0.05);
+        assert_eq!(app.settings.bands[3].gain_db, 0.0);
+        assert!((app.settings.bands[3].q - 1.0).abs() < 0.001);
+    }
+
+    #[test]
+    fn the_bypass_switch_toggles_bypass() {
+        let (ctx, mut app) = ready();
+        let layout = layout(Rect::from_min_size(pos2(0.0, 0.0), vec2(WIDTH, HEIGHT)));
+        let mut time = 1.0;
+        let switch = OurEq::bypass_rect(layout);
+        click(&ctx, &mut app, switch.center().x, switch.center().y, &mut time);
+        assert!(app.settings.bypass);
+        click(&ctx, &mut app, switch.center().x, switch.center().y, &mut time);
+        assert!(!app.settings.bypass);
+    }
+
+    #[test]
+    fn the_solo_pill_solos_the_selected_band() {
+        let (ctx, mut app) = ready();
+        let layout = layout(Rect::from_min_size(pos2(0.0, 0.0), vec2(WIDTH, HEIGHT)));
+        let mut time = 1.0;
+        let (_, _, solo) = app.readout_rects(layout);
+        click(&ctx, &mut app, solo.center().x, solo.center().y, &mut time);
+        assert_eq!(app.settings.solo, Some(app.selected));
+        click(&ctx, &mut app, solo.center().x, solo.center().y, &mut time);
+        assert_eq!(app.settings.solo, None);
+    }
+
+    #[test]
+    fn the_kind_menu_changes_the_node_type() {
+        let (ctx, mut app) = ready();
+        let layout = layout(Rect::from_min_size(pos2(0.0, 0.0), vec2(WIDTH, HEIGHT)));
+        let mut time = 1.0;
+        let (_, kind, _) = app.readout_rects(layout);
+        click(&ctx, &mut app, kind.center().x, kind.center().y, &mut time);
+        assert_eq!(app.menu, Menu::Kind);
+        frame(&ctx, &mut app, vec![], time + 0.05);
+        let low_pass = app
+            .menu_rows_drawn
+            .iter()
+            .find(|(_, label)| label == "Low pass")
+            .map(|(rect, _)| *rect)
+            .expect("a Low pass row");
+        click(&ctx, &mut app, low_pass.center().x, low_pass.center().y, &mut time);
+        assert_eq!(app.settings.bands[app.selected].kind, BandKind::LowPass);
+    }
+
+    #[test]
+    fn undo_puts_a_dragged_curve_back() {
+        let (ctx, mut app) = ready();
+        let layout = layout(Rect::from_min_size(pos2(0.0, 0.0), vec2(WIDTH, HEIGHT)));
+        let mut time = 1.0;
+        let start = node_position(layout.plot, &app.settings.bands[3]);
+        let target = pos2(start.x, plot_y(layout.plot, 9.0));
+        frame(&ctx, &mut app, vec![move_to(start.x, start.y)], time);
+        time += 0.05;
+        frame(&ctx, &mut app, vec![button(start.x, start.y, true)], time);
+        time += 0.05;
+        frame(&ctx, &mut app, vec![move_to(target.x, target.y)], time);
+        time += 0.05;
+        frame(&ctx, &mut app, vec![button(target.x, target.y, false)], time);
+        assert!(app.settings.bands[3].gain_db > 8.0);
+        time += 0.05;
+        frame_with(
+            &ctx,
+            &mut app,
+            vec![key(
+                egui::Key::Z,
+                egui::Modifiers {
+                    ctrl: true,
+                    ..Default::default()
+                },
+            )],
+            time,
+            egui::Modifiers {
+                ctrl: true,
+                ..Default::default()
+            },
+        );
+        assert_eq!(app.settings.bands[3].gain_db, 0.0);
+    }
+
+    #[test]
+    fn the_question_mark_shows_the_keys_and_escape_closes_them() {
+        let (ctx, mut app) = ready();
+        let mut time = 1.0;
+        frame(&ctx, &mut app, vec![key(egui::Key::Questionmark, egui::Modifiers::default())], time);
+        assert!(app.show_help);
+        time += 0.05;
+        let outcome = frame(
+            &ctx,
+            &mut app,
+            vec![key(egui::Key::Escape, egui::Modifiers::default())],
+            time,
+        );
+        assert!(!app.show_help);
+        assert_eq!(outcome, Outcome::EscapeConsumed);
+    }
+
+    #[test]
+    fn an_open_menu_covers_what_is_behind_it() {
+        let mut app = OurEq::new(None, EqSettings::flat(), None);
+        let flat = render(&mut app, WIDTH as usize, HEIGHT as usize);
+        let behind = pixel(&flat, 250, 170);
+        app.menu = Menu::Presets;
+        let opened = render(&mut app, WIDTH as usize, HEIGHT as usize);
+        let front = pixel(&opened, 250, 170);
+        assert!(
+            front[3] > 200,
+            "menu should be opaque, got {front:?} (behind was {behind:?})"
+        );
+        assert_ne!(front, behind, "the menu did not paint over the graph");
+    }
+
+    #[test]
+    fn the_layout_fits_the_panel() {
+        let layout = layout(Rect::from_min_size(pos2(0.0, 0.0), vec2(WIDTH, HEIGHT)));
+        assert!(layout.card.width() >= 300.0);
+        assert!(layout.graph.height() > 120.0);
+        assert!(layout.graph.top() > layout.sub.bottom());
+        assert!(layout.graph.bottom() < layout.readout.top());
+        assert!(layout.readout.bottom() < layout.strip.top());
+        assert!(layout.strip.bottom() < layout.preset.top());
+        assert!(layout.preset.bottom() < layout.footer.top());
+        assert!(layout.footer.bottom() <= layout.card.bottom());
+    }
+
+    #[test]
+    fn the_plot_maps_frequencies_logarithmically() {
+        let layout = layout(Rect::from_min_size(pos2(0.0, 0.0), vec2(WIDTH, HEIGHT)));
+        let plot = layout.plot;
+        assert!((plot_x(plot, FREQ_MIN) - plot.left()).abs() < 0.01);
+        assert!((plot_x(plot, FREQ_MAX) - plot.right()).abs() < 0.01);
+        let middle = plot_x(plot, 632.0);
+        assert!(middle > plot.left() + plot.width() * 0.4);
+        assert!(middle < plot.left() + plot.width() * 0.6);
+        assert!((plot_freq(plot, plot_x(plot, 1_000.0)) - 1_000.0).abs() < 1.0);
+        assert!((plot_db(plot, plot_y(plot, 6.0)) - 6.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn a_node_is_hit_where_it_is_drawn() {
+        let layout = layout(Rect::from_min_size(pos2(0.0, 0.0), vec2(WIDTH, HEIGHT)));
+        let settings = EqSettings::flat();
+        let band = settings.bands[3];
+        let centre = node_position(layout.plot, &band);
+        assert_eq!(hit_node(layout.plot, &settings, centre), Some(3));
+        assert_eq!(
+            hit_node(layout.plot, &settings, pos2(centre.x + 40.0, centre.y + 40.0)),
+            None
+        );
+    }
 }

@@ -1,5 +1,3 @@
-
-
 use super::biquad::{Biquad, BiquadState};
 use serde::{Deserialize, Serialize};
 
@@ -20,6 +18,11 @@ pub const FADE_SAMPLES: u32 = 480;
 
 pub const SAMPLE_CEILING: f32 = 4.0;
 
+/// The limiter's ceiling: full scale. A signal that stays below it is
+/// untouched, so a flat shape passes through bit for bit; a boosted one that
+/// would run past it is held here and the panel says so.
+pub const LIMIT_THRESHOLD_DB: f32 = 0.0;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum BandKind {
@@ -32,8 +35,8 @@ pub enum BandKind {
 
 impl BandKind {
     pub const ALL: [Self; 5] = [
-        Self::LowShelf,
         Self::Peaking,
+        Self::LowShelf,
         Self::HighShelf,
         Self::LowPass,
         Self::HighPass,
@@ -49,8 +52,35 @@ impl BandKind {
         }
     }
 
+    pub fn short_label(self) -> &'static str {
+        match self {
+            Self::LowShelf => "LS",
+            Self::Peaking => "PK",
+            Self::HighShelf => "HS",
+            Self::LowPass => "LP",
+            Self::HighPass => "HP",
+        }
+    }
+
     pub fn uses_gain(self) -> bool {
         matches!(self, Self::LowShelf | Self::Peaking | Self::HighShelf)
+    }
+}
+
+/// Which side of the DSP the analyzer watches.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Analysis {
+    Pre,
+    Post,
+}
+
+impl Analysis {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Pre => "IN",
+            Self::Post => "OUT",
+        }
     }
 }
 
@@ -121,6 +151,15 @@ pub struct EqSettings {
     pub bands: [Band; BAND_COUNT],
     pub trim_db: f32,
     pub bypass: bool,
+    /// Hear one node on its own, which is how a band is checked for a ring or a
+    /// resonance it is meant to remove.
+    pub solo: Option<usize>,
+    /// Hold the output under full scale by following the curve's largest lift,
+    /// so a boosted shape cannot clip on its own.
+    pub auto_gain: bool,
+    /// The output limiter, on unless the owner turns it off.
+    pub limiter: bool,
+    pub analyze: Analysis,
 }
 
 impl Default for EqSettings {
@@ -138,12 +177,15 @@ impl Default for EqSettings {
             bands,
             trim_db: 0.0,
             bypass: false,
+            solo: None,
+            auto_gain: true,
+            limiter: true,
+            analyze: Analysis::Pre,
         }
     }
 }
 
 impl EqSettings {
-
     pub fn flat() -> Self {
         let mut settings = Self::default();
         for band in &mut settings.bands {
@@ -161,6 +203,7 @@ impl EqSettings {
         } else {
             0.0
         };
+        self.solo = self.solo.filter(|index| *index < BAND_COUNT);
     }
 
     pub fn sanitized(mut self) -> Self {
@@ -172,6 +215,29 @@ impl EqSettings {
         self.bands.iter().all(Band::is_flat) && self.trim_db == 0.0
     }
 
+    /// Move a band to a new place in the row. The row is the owner's order, and
+    /// the audio follows it because the cascade is built from the same array.
+    pub fn reorder(&mut self, from: usize, to: usize) {
+        if from == to || from >= BAND_COUNT || to >= BAND_COUNT {
+            return;
+        }
+        let band = self.bands[from];
+        if from < to {
+            self.bands.copy_within(from + 1..=to, from);
+        } else {
+            self.bands.copy_within(to..from, to + 1);
+        }
+        self.bands[to] = band;
+        if let Some(solo) = self.solo {
+            self.solo = Some(match solo {
+                index if index == from => to,
+                index if from < to && index > from && index <= to => index - 1,
+                index if to < from && index >= to && index < from => index + 1,
+                index => index,
+            });
+        }
+    }
+
     pub fn magnitude_db(&self, freq: f32, sample_rate: f32) -> f32 {
         let bands: f32 = self
             .bands
@@ -179,6 +245,37 @@ impl EqSettings {
             .map(|band| band.magnitude_db(freq, sample_rate))
             .sum();
         bands + self.trim_db
+    }
+
+    /// The largest lift the shape applies anywhere, in decibels. Auto gain uses
+    /// it to know how far down the output has to sit.
+    pub fn peak_boost_db(&self) -> f32 {
+        let span = (FREQ_MAX / FREQ_MIN).ln();
+        let mut peak: f32 = 0.0;
+        for index in 0..512 {
+            let position = index as f32 / 511.0;
+            let freq = FREQ_MIN * (position * span).exp();
+            let gain: f32 = self
+                .bands
+                .iter()
+                .map(|band| band.magnitude_db(freq, 48_000.0))
+                .sum();
+            peak = peak.max(gain);
+        }
+        peak.max(0.0)
+    }
+
+    /// The gain the processor applies on top of the owner's trim.
+    pub fn auto_trim_db(&self) -> f32 {
+        if self.auto_gain {
+            -self.peak_boost_db()
+        } else {
+            0.0
+        }
+    }
+
+    pub fn output_gain_db(&self) -> f32 {
+        self.trim_db + self.auto_trim_db()
     }
 
     pub fn curve(&self, sample_rate: f32, points: usize) -> Vec<[f32; 2]> {
@@ -194,7 +291,7 @@ impl EqSettings {
     }
 
     pub fn trim_gain(&self) -> f32 {
-        10f32.powf(self.trim_db / 20.0)
+        10f32.powf(self.output_gain_db() / 20.0)
     }
 }
 
@@ -202,13 +299,25 @@ impl EqSettings {
 struct Cascade {
     sections: [Biquad; BAND_COUNT],
     states: [BiquadState; BAND_COUNT],
+    active: [bool; BAND_COUNT],
 }
 
 impl Cascade {
-    fn new(bands: &[Band; BAND_COUNT], sample_rate: f32) -> Self {
+    fn new(bands: &[Band; BAND_COUNT], sample_rate: f32, solo: Option<usize>) -> Self {
+        let active = std::array::from_fn(|index| match solo {
+            Some(soloed) => index == soloed,
+            None => true,
+        });
         Self {
-            sections: std::array::from_fn(|index| bands[index].section(sample_rate)),
+            sections: std::array::from_fn(|index| {
+                if active[index] {
+                    bands[index].section(sample_rate)
+                } else {
+                    Biquad::IDENTITY
+                }
+            }),
             states: [BiquadState::default(); BAND_COUNT],
+            active,
         }
     }
 
@@ -216,10 +325,19 @@ impl Cascade {
     fn process(&mut self, input: f32) -> f32 {
         let mut value = input;
         for index in 0..BAND_COUNT {
-            value = self.sections[index].process(&mut self.states[index], value);
+            if self.active[index] {
+                value = self.sections[index].process(&mut self.states[index], value);
+            }
         }
         value
     }
+}
+
+/// What the processor saw while rendering the last block.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Report {
+    pub peak: f32,
+    pub reduction_db: f32,
 }
 
 pub struct EqProcessor {
@@ -233,6 +351,9 @@ pub struct EqProcessor {
     wet: f32,
     wet_target: f32,
     peak: f32,
+    limiter_gain: f32,
+    reduction_db: f32,
+    release: f32,
 }
 
 impl EqProcessor {
@@ -240,9 +361,10 @@ impl EqProcessor {
         let settings = settings.sanitized();
         let channels = channels.max(1);
         let wet_target = if settings.bypass { 0.0 } else { 1.0 };
+        let release = 1.0 - (-1.0f32 / (0.160 * sample_rate)).exp();
         Self {
             current: (0..channels)
-                .map(|_| Cascade::new(&settings.bands, sample_rate))
+                .map(|_| Cascade::new(&settings.bands, sample_rate, settings.solo))
                 .collect(),
             settings,
             sample_rate,
@@ -253,6 +375,9 @@ impl EqProcessor {
             wet: wet_target,
             wet_target,
             peak: 0.0,
+            limiter_gain: 1.0,
+            reduction_db: 0.0,
+            release,
         }
     }
 
@@ -273,14 +398,20 @@ impl EqProcessor {
         if settings == self.settings {
             return;
         }
-        let shape_changed = settings.bands != self.settings.bands;
+        let shape_changed = settings.bands != self.settings.bands
+            || settings.solo != self.settings.solo;
+        let gain_changed = settings.output_gain_db() != self.settings.output_gain_db();
         self.wet_target = if settings.bypass { 0.0 } else { 1.0 };
         self.settings = settings;
         if shape_changed {
             let fresh: Vec<Cascade> = (0..self.channels)
-                .map(|_| Cascade::new(&settings.bands, self.sample_rate))
+                .map(|_| Cascade::new(&settings.bands, self.sample_rate, settings.solo))
                 .collect();
             self.retired = Some(std::mem::replace(&mut self.current, fresh));
+            self.fade_remaining = self.fade_total;
+        } else if gain_changed {
+            // Trim and auto gain are a level change, so they sweep too.
+            self.retired = Some(self.current.clone());
             self.fade_remaining = self.fade_total;
         }
     }
@@ -291,11 +422,19 @@ impl EqProcessor {
         }
         self.channels = channels.max(1);
         self.sample_rate = sample_rate;
+        self.release = 1.0 - (-1.0f32 / (0.160 * sample_rate)).exp();
         self.current = (0..self.channels)
-            .map(|_| Cascade::new(&self.settings.bands, sample_rate))
+            .map(|_| Cascade::new(&self.settings.bands, sample_rate, self.settings.solo))
             .collect();
         self.retired = None;
         self.fade_remaining = 0;
+    }
+
+    pub fn take_report(&mut self) -> Report {
+        Report {
+            peak: std::mem::take(&mut self.peak),
+            reduction_db: std::mem::take(&mut self.reduction_db),
+        }
     }
 
     pub fn take_peak(&mut self) -> f32 {
@@ -308,6 +447,8 @@ impl EqProcessor {
         }
         let channels = self.channels;
         let trim = self.settings.trim_gain();
+        let limiter = self.settings.limiter;
+        let threshold = 10f32.powf(LIMIT_THRESHOLD_DB / 20.0);
         let step = 1.0 / self.fade_total.max(1) as f32;
         let Self {
             current,
@@ -317,6 +458,9 @@ impl EqProcessor {
             wet,
             wet_target,
             peak,
+            limiter_gain,
+            reduction_db,
+            release,
             ..
         } = self;
 
@@ -341,7 +485,27 @@ impl EqProcessor {
                     }
                     None => rendered,
                 };
-                let level = (dry + (shaped - dry) * *wet).clamp(-SAMPLE_CEILING, SAMPLE_CEILING);
+                let mut level = dry + (shaped - dry) * *wet;
+                if limiter {
+                    let magnitude = level.abs();
+                    let target = if magnitude > threshold {
+                        threshold / magnitude
+                    } else {
+                        1.0
+                    };
+                    // Instant attack, slow release: a peak is caught on the
+                    // sample that arrives rather than after it has passed.
+                    if target < *limiter_gain {
+                        *limiter_gain = target;
+                    } else {
+                        *limiter_gain += (target - *limiter_gain) * *release;
+                    }
+                    let gain = *limiter_gain;
+                    let reduction = -20.0 * gain.max(1e-6).log10();
+                    *reduction_db = reduction_db.max(reduction);
+                    level *= gain;
+                }
+                level = level.clamp(-SAMPLE_CEILING, SAMPLE_CEILING);
                 *peak = peak.max(level.abs());
                 *sample = level;
             }
@@ -361,18 +525,29 @@ mod tests {
 
     const RATE: f32 = 48_000.0;
 
-    fn sine(freq: f32, frames: usize) -> Vec<f32> {
+    fn sine(freq: f32, frames: usize, amplitude: f32) -> Vec<f32> {
         (0..frames)
             .flat_map(|index| {
-                let sample = (std::f32::consts::TAU * freq * index as f32 / RATE).sin();
+                let sample = amplitude * (std::f32::consts::TAU * freq * index as f32 / RATE).sin();
                 [sample, sample]
             })
             .collect()
     }
 
+    /// The shape tests measure the curve itself, so the safety nets off.
+    fn measured(mut settings: EqSettings) -> EqSettings {
+        settings.auto_gain = false;
+        settings.limiter = false;
+        settings
+    }
+
     fn rendered_peak(settings: EqSettings, freq: f32) -> f32 {
+        rendered_peak_at(settings, freq, 1.0)
+    }
+
+    fn rendered_peak_at(settings: EqSettings, freq: f32, amplitude: f32) -> f32 {
         let mut processor = EqProcessor::new(settings, 2, RATE);
-        let mut block = sine(freq, 24_000);
+        let mut block = sine(freq, 24_000, amplitude);
         processor.process_interleaved(&mut block);
         let tail = &block[block.len() / 2..];
         tail.iter().fold(0f32, |peak, sample| peak.max(sample.abs()))
@@ -381,7 +556,7 @@ mod tests {
     #[test]
     fn a_flat_shape_passes_audio_untouched() {
         let mut processor = EqProcessor::new(EqSettings::flat(), 2, RATE);
-        let mut block = sine(1_000.0, 4_800);
+        let mut block = sine(1_000.0, 4_800, 1.0);
         let original = block.clone();
         processor.process_interleaved(&mut block);
         for (rendered, expected) in block.iter().zip(original) {
@@ -391,7 +566,7 @@ mod tests {
 
     #[test]
     fn a_boosted_node_lifts_its_centre() {
-        let mut settings = EqSettings::flat();
+        let mut settings = measured(EqSettings::flat());
         settings.bands[3] = Band::new(BandKind::Peaking, 1_000.0, 6.0, 1.0);
         let peak = rendered_peak(settings, 1_000.0);
         let db = 20.0 * peak.log10();
@@ -402,7 +577,7 @@ mod tests {
 
     #[test]
     fn trim_scales_the_output() {
-        let mut settings = EqSettings::flat();
+        let mut settings = measured(EqSettings::flat());
         settings.trim_db = -6.0;
         let db = 20.0 * rendered_peak(settings, 1_000.0).log10();
         assert!((db + 6.0).abs() < 0.1, "trim rendered {db} dB");
@@ -410,7 +585,7 @@ mod tests {
 
     #[test]
     fn bypass_returns_the_dry_signal() {
-        let mut settings = EqSettings::flat();
+        let mut settings = measured(EqSettings::flat());
         settings.bands[3] = Band::new(BandKind::Peaking, 1_000.0, 12.0, 1.0);
         settings.bypass = true;
         let db = 20.0 * rendered_peak(settings, 1_000.0).log10();
@@ -418,14 +593,103 @@ mod tests {
     }
 
     #[test]
+    fn solo_keeps_only_the_chosen_node() {
+        let mut settings = measured(EqSettings::flat());
+        settings.bands[1] = Band::new(BandKind::Peaking, 120.0, 9.0, 2.0);
+        settings.bands[5] = Band::new(BandKind::Peaking, 4_000.0, 9.0, 2.0);
+        let both_low = 20.0 * rendered_peak(settings, 120.0).log10();
+        let both_high = 20.0 * rendered_peak(settings, 4_000.0).log10();
+        assert!(both_low > 7.0 && both_high > 7.0);
+
+        settings.solo = Some(1);
+        let solo_low = 20.0 * rendered_peak(settings, 120.0).log10();
+        let solo_high = 20.0 * rendered_peak(settings, 4_000.0).log10();
+        assert!(solo_low > 7.0, "the soloed node should still be heard");
+        assert!(solo_high.abs() < 0.2, "the other node leaked {solo_high} dB");
+    }
+
+    #[test]
+    fn solo_of_a_flat_node_is_the_dry_signal() {
+        let mut settings = measured(EqSettings::flat());
+        settings.solo = Some(4);
+        let db = 20.0 * rendered_peak(settings, 1_000.0).log10();
+        assert!(db.abs() < 0.05, "soloing a flat node changed the level {db} dB");
+    }
+
+    #[test]
+    fn auto_gain_holds_a_boosted_curve_under_full_scale() {
+        let mut settings = EqSettings::flat();
+        settings.auto_gain = true;
+        settings.bands[3] = Band::new(BandKind::Peaking, 1_000.0, 12.0, 1.0);
+        assert!((settings.peak_boost_db() - 12.0).abs() < 0.5);
+        let peak = rendered_peak_at(settings, 1_000.0, 0.9);
+        let db = 20.0 * peak.log10();
+        assert!(db <= 0.1, "auto gain left {db} dB");
+        assert!(db > -3.0, "auto gain pulled too far: {db} dB");
+    }
+
+    #[test]
+    fn auto_gain_leaves_a_negative_curve_alone() {
+        let mut settings = EqSettings::flat();
+        settings.auto_gain = true;
+        settings.bands[3] = Band::new(BandKind::Peaking, 1_000.0, -6.0, 1.0);
+        assert_eq!(settings.auto_trim_db(), 0.0);
+        assert_eq!(settings.output_gain_db(), 0.0);
+    }
+
+    #[test]
+    fn the_limiter_holds_a_hot_signal_under_the_ceiling() {
+        let mut settings = measured(EqSettings::flat());
+        settings.limiter = true;
+        let mut processor = EqProcessor::new(settings, 2, RATE);
+        let mut block = sine(1_000.0, 48_000, 1.6);
+        processor.process_interleaved(&mut block);
+        let report = processor.take_report();
+        let threshold = 10f32.powf(LIMIT_THRESHOLD_DB / 20.0);
+        let tail = &block[block.len() / 2..];
+        let peak = tail.iter().fold(0f32, |peak, sample| peak.max(sample.abs()));
+        assert!(peak <= threshold + 0.02, "limited peak {peak}");
+        assert!(report.reduction_db > 3.0, "reduction reported {}", report.reduction_db);
+    }
+
+    #[test]
+    fn the_limiter_can_be_turned_off() {
+        let settings = measured(EqSettings::flat());
+        let mut processor = EqProcessor::new(settings, 2, RATE);
+        let mut block = sine(1_000.0, 48_000, 1.6);
+        processor.process_interleaved(&mut block);
+        let report = processor.take_report();
+        assert_eq!(report.reduction_db, 0.0);
+        let tail = &block[block.len() / 2..];
+        let peak = tail.iter().fold(0f32, |peak, sample| peak.max(sample.abs()));
+        assert!(peak > 1.5, "unlimited peak {peak}");
+    }
+
+    #[test]
+    fn reordering_bands_moves_the_node_and_its_solo() {
+        let mut settings = EqSettings::flat();
+        settings.bands[0] = Band::new(BandKind::Peaking, 80.0, 3.0, 1.0);
+        settings.bands[4] = Band::new(BandKind::LowPass, 400.0, 0.0, 0.8);
+        settings.solo = Some(4);
+        settings.reorder(4, 0);
+        assert_eq!(settings.bands[0].kind, BandKind::LowPass);
+        assert_eq!(settings.bands[1].freq, 80.0);
+        assert_eq!(settings.bands[4].freq, 500.0);
+        assert_eq!(settings.solo, Some(0));
+        settings.reorder(0, 5);
+        assert_eq!(settings.bands[5].kind, BandKind::LowPass);
+        assert_eq!(settings.solo, Some(5));
+    }
+
+    #[test]
     fn a_settings_change_sweeps_the_level_instead_of_stepping_it() {
-        let mut processor = EqProcessor::new(EqSettings::flat(), 2, RATE);
-        let mut boosted = EqSettings::flat();
+        let mut processor = EqProcessor::new(measured(EqSettings::flat()), 2, RATE);
+        let mut boosted = measured(EqSettings::flat());
         boosted.bands[3] = Band::new(BandKind::Peaking, 1_000.0, 12.0, 1.0);
-        let mut block = sine(1_000.0, 4_800);
+        let mut block = sine(1_000.0, 4_800, 1.0);
         processor.process_interleaved(&mut block);
         processor.set_settings(boosted);
-        let mut faded = sine(1_000.0, 6_000);
+        let mut faded = sine(1_000.0, 6_000, 1.0);
         processor.process_interleaved(&mut faded);
 
         let envelope: Vec<f32> = faded
@@ -446,9 +710,31 @@ mod tests {
         let mut settings = EqSettings::flat();
         settings.bands[0] = Band::new(BandKind::LowShelf, 64.0, -4.5, 0.9);
         settings.trim_db = -2.0;
+        settings.solo = Some(2);
+        settings.analyze = Analysis::Post;
         let encoded = serde_json::to_string(&settings).unwrap();
         let decoded: EqSettings = serde_json::from_str(&encoded).unwrap();
         assert_eq!(decoded.sanitized(), settings);
+    }
+
+    #[test]
+    fn an_older_session_without_the_new_fields_still_loads() {
+        let legacy = r#"{"bands":[{"kind":"peaking","freq":1000.0,"gain_db":3.0,"q":1.0},
+            {"kind":"peaking","freq":1000.0,"gain_db":0.0,"q":1.0},
+            {"kind":"peaking","freq":1000.0,"gain_db":0.0,"q":1.0},
+            {"kind":"peaking","freq":1000.0,"gain_db":0.0,"q":1.0},
+            {"kind":"peaking","freq":1000.0,"gain_db":0.0,"q":1.0},
+            {"kind":"peaking","freq":1000.0,"gain_db":0.0,"q":1.0},
+            {"kind":"peaking","freq":1000.0,"gain_db":0.0,"q":1.0},
+            {"kind":"peaking","freq":1000.0,"gain_db":0.0,"q":1.0},
+            {"kind":"peaking","freq":1000.0,"gain_db":0.0,"q":1.0},
+            {"kind":"peaking","freq":1000.0,"gain_db":0.0,"q":1.0}],
+            "trim_db":0.0,"bypass":false}"#;
+        let decoded: EqSettings = serde_json::from_str(legacy).unwrap();
+        assert_eq!(decoded.bands[0].gain_db, 3.0);
+        assert_eq!(decoded.solo, None);
+        assert!(decoded.limiter);
+        assert_eq!(decoded.analyze, Analysis::Pre);
     }
 
     #[test]
@@ -457,10 +743,12 @@ mod tests {
         settings.bands[2].gain_db = f32::NAN;
         settings.bands[2].freq = f32::INFINITY;
         settings.trim_db = f32::NEG_INFINITY;
+        settings.solo = Some(99);
         let clean = settings.sanitized();
         assert!(clean.bands[2].gain_db == 0.0);
         assert!((clean.bands[2].freq - 1_000.0).abs() < f32::EPSILON);
         assert_eq!(clean.trim_db, 0.0);
+        assert_eq!(clean.solo, None);
     }
 
     #[test]

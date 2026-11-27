@@ -1,99 +1,252 @@
+//! OurEQ: a menu bar drop-down equalizer for this machine's output.
+//!
+//! The application owns the audio path (private sink, `parec`, DSP, `pacat`)
+//! and the drop-down panel. Folding the panel is not quitting: the audio keeps
+//! running while the panel is up, and quitting puts the output back.
+
 mod audio;
 mod dsp;
+mod paint;
+mod shell;
+mod theme;
 mod ui;
 
-use audio::AudioEngine;
-use std::sync::atomic::{AtomicBool, Ordering};
+use shell::{Anchor, Command, Control};
+use std::io::{Read, Write};
+use std::os::unix::net::{UnixListener, UnixStream};
 use std::sync::Arc;
 
-fn main() -> eframe::Result<()> {
+fn main() {
     let arguments: Vec<String> = std::env::args().skip(1).collect();
-    if arguments.iter().any(|argument| argument == "--toggle") {
-        if let Err(error) = audio::ask_running_instance("toggle") {
-            eprintln!("{error}");
-            std::process::exit(1);
+    let flag = |name: &str| arguments.iter().any(|argument| argument == name);
+
+    if flag("--guard") {
+        if let Some(target) = argument_value(&arguments, "--guard") {
+            guard(&target);
         }
-        return Ok(());
+        return;
     }
-    if arguments.iter().any(|argument| argument == "--restore") {
+    if flag("--restore") {
         let device = audio::force_restore();
         println!("output restored to {device}");
-        return Ok(());
+        return;
     }
-    if arguments.iter().any(|argument| argument == "--quit") {
-        if let Err(error) = audio::ask_running_instance("quit") {
-            eprintln!("{error}");
+    if let Some(path) = argument_value(&arguments, "--snapshot") {
+        let view = argument_value(&arguments, "--view").unwrap_or_else(|| "panel".into());
+        let settings = audio::load_settings();
+        if let Err(error) = ui::snapshot(settings, &view, std::path::Path::new(&path)) {
+            eprintln!("oureq: {error}");
             std::process::exit(1);
         }
-        return Ok(());
+        return;
     }
-    let hidden = arguments.iter().any(|argument| argument == "--hidden");
+    if flag("--status") {
+        let state = audio::read_state();
+        println!("{state}");
+        return;
+    }
 
+    let anchor = argument_value(&arguments, "--at").and_then(|value| Anchor::parse(&value));
+    if flag("--toggle") || flag("--show") || flag("--hide") || flag("--quit") || flag("--bypass")
+    {
+        let message = if flag("--quit") {
+            "quit".to_string()
+        } else if flag("--bypass") {
+            "bypass".to_string()
+        } else if flag("--hide") {
+            "hide".to_string()
+        } else if flag("--show") {
+            match &anchor {
+                Some(anchor) => format!("show at={}", encode_anchor(anchor)),
+                None => "show".to_string(),
+            }
+        } else {
+            match &anchor {
+                Some(anchor) => format!("toggle at={}", encode_anchor(anchor)),
+                None => "toggle".to_string(),
+            }
+        };
+        if flag("--toggle") && anchor.is_some() && !running() {
+            // The bar's first click starts the application with the panel open
+            // underneath it.
+            start(anchor.clone(), false);
+            return;
+        }
+        match audio::ask_running_instance(&message) {
+            Ok(()) => return,
+            Err(error) => {
+                eprintln!("{error}");
+                std::process::exit(1);
+            }
+        }
+    }
+
+    if running() {
+        eprintln!("OurEQ is already running");
+        std::process::exit(1);
+    }
+    start(anchor, flag("--hidden"));
+}
+
+fn start(anchor: Option<Anchor>, hidden: bool) {
     audio::install_cleanup();
     audio::recover_output();
-    let mut settings = audio::load_session()
-        .map(|session| session.settings)
-        .unwrap_or_default();
+
+    let mut settings = audio::load_settings();
     settings.bypass = false;
-    let (engine, error) = match AudioEngine::start(settings) {
+    let (engine, error) = match audio::AudioEngine::start(settings) {
         Ok(engine) => (Some(engine), None),
         Err(message) => (None, Some(message)),
     };
 
-    let viewport = eframe::egui::ViewportBuilder::default()
-        .with_inner_size([560.0, 664.0])
-        .with_min_inner_size([520.0, 600.0])
-        .with_title("OurEQ")
-        .with_app_id("oureq")
-        .with_decorations(false)
-        .with_resizable(true)
-        .with_visible(!hidden);
-    let options = eframe::NativeOptions {
-        viewport,
-        renderer: eframe::Renderer::Glow,
-        ..Default::default()
+    let control = Control::new();
+    let socket = control_socket(Arc::new(control.clone()));
+    let guard = engine
+        .as_ref()
+        .and_then(|engine| Guard::spawn(engine.target_name()));
+
+    let headless = headless_requested();
+    let app = ui::OurEq::new(engine, settings, error);
+    let outcome = if headless {
+        headless_loop(&control)
+    } else {
+        shell::run(app, control, !hidden, anchor)
     };
-    let (toggle, quit) = control();
-    eframe::run_native(
-        "OurEQ",
-        options,
-        Box::new(move |cc| {
-            ui::install_fonts(&cc.egui_ctx);
-            ui::theme(&cc.egui_ctx);
-            let mut app = ui::OurEq::new(engine, settings, error);
-            app.bind_control(Arc::clone(&toggle));
-            app.bind_quit(Arc::clone(&quit));
-            Ok(Box::new(app))
-        }),
+
+    if let Some(mut guard) = guard {
+        guard.finish();
+    }
+    if let Ok(path) = socket {
+        let _ = std::fs::remove_file(path);
+    }
+    if let Err(error) = outcome {
+        eprintln!("oureq: {error}");
+        std::process::exit(1);
+    }
+}
+
+fn headless_requested() -> bool {
+    std::env::args().any(|argument| argument == "--headless")
+}
+
+fn headless_loop(control: &Control) -> Result<(), String> {
+    loop {
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        match control.take() {
+            Command::Quit => return Ok(()),
+            Command::Toggle(_) | Command::Hide | Command::Show(_) | Command::Bypass => {}
+            Command::None => {}
+        }
+    }
+}
+
+fn argument_value(arguments: &[String], name: &str) -> Option<String> {
+    let mut iterator = arguments.iter();
+    while let Some(argument) = iterator.next() {
+        if argument == name {
+            return iterator.next().cloned();
+        }
+        if let Some(value) = argument.strip_prefix(&format!("{name}=")) {
+            return Some(value.to_string());
+        }
+    }
+    None
+}
+
+fn encode_anchor(anchor: &Anchor) -> String {
+    format!(
+        "{},{},{},{},{}",
+        anchor.x,
+        anchor.y,
+        anchor.width,
+        anchor.height,
+        anchor.screen.clone().unwrap_or_default()
     )
 }
 
-fn control() -> (Arc<AtomicBool>, Arc<AtomicBool>) {
-    use std::io::Read;
-    use std::os::unix::net::UnixListener;
-    let toggle = Arc::new(AtomicBool::new(false));
-    let quit = Arc::new(AtomicBool::new(false));
+fn running() -> bool {
+    UnixStream::connect(audio::control_socket_path()).is_ok()
+}
+
+fn control_socket(control: Arc<Control>) -> Result<std::path::PathBuf, ()> {
     let path = audio::control_socket_path();
     let _ = std::fs::remove_file(&path);
     let Ok(listener) = UnixListener::bind(&path) else {
-        return (toggle, quit);
+        return Err(());
     };
-    let toggle_thread = Arc::clone(&toggle);
-    let quit_thread = Arc::clone(&quit);
     std::thread::spawn(move || {
         for stream in listener.incoming() {
             let Ok(mut stream) = stream else { continue };
             let mut message = String::new();
-            let _ = stream.read_to_string(&mut message);
-            match message.trim() {
-                "toggle" => toggle_thread.store(true, Ordering::Relaxed),
-                "quit" => {
-                    quit_thread.store(true, Ordering::Relaxed);
-                    break;
+            if stream.read_to_string(&mut message).is_err() {
+                continue;
+            }
+            let message = message.trim().to_string();
+            let (verb, rest) = match message.split_once(' ') {
+                Some((verb, rest)) => (verb, rest.trim()),
+                None => (message.as_str(), ""),
+            };
+            let anchor = rest
+                .strip_prefix("at=")
+                .and_then(Anchor::parse);
+            match verb {
+                "toggle" => control.send(Command::Toggle(anchor)),
+                "show" => control.send(Command::Show(anchor)),
+                "hide" => control.send(Command::Hide),
+                "bypass" => control.send(Command::Bypass),
+                "quit" => control.send(Command::Quit),
+                "status" => {
+                    let _ = stream.write_all(audio::read_state().as_bytes());
                 }
                 _ => {}
             }
         }
     });
-    (toggle, quit)
+    Ok(path)
+}
+
+/// A watchdog that holds the output until the process is really gone.
+///
+/// A signal handler cannot run after `SIGKILL`, so the equalizer keeps a child
+/// whose only job is to wait for its stdin to close and then put the machine's
+/// output back. If the process dies in any way — panic, kill, logout — the
+/// child restores the device, so the owner is never left without sound.
+struct Guard {
+    child: std::process::Child,
+    stdin: Option<std::process::ChildStdin>,
+}
+
+impl Guard {
+    fn spawn(target: &str) -> Option<Self> {
+        let executable = std::env::current_exe().ok()?;
+        let mut child = std::process::Command::new(executable)
+            .arg("--guard")
+            .arg(target)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .ok()?;
+        let stdin = child.stdin.take();
+        Some(Self { child, stdin })
+    }
+
+    fn finish(&mut self) {
+        drop(self.stdin.take());
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+fn guard(target: &str) {
+    let mut sink = std::io::stdin();
+    let mut buffer = [0u8; 64];
+    loop {
+        match sink.read(&mut buffer) {
+            Ok(0) => break,
+            Ok(_) => {}
+            Err(_) => break,
+        }
+    }
+    audio::restore_output(target);
 }

@@ -1,0 +1,3 @@
+#!/usr/bin/env bash
+# Swallow the rendered stream.
+exec cat >/dev/null

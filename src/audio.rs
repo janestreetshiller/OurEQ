@@ -4,8 +4,13 @@
 //! default output onto it, runs `parec` and `pacat` as children, renders the
 //! panel's nodes on a dedicated thread, and puts the system back the way it
 //! found it when it quits or loses its window.
+//!
+//! Folding the panel does not touch any of this: the thread and the children
+//! keep running, so the shape stays in the signal while the panel is up.
 
-use crate::dsp::{Analyzer, BAND_BINS, EqProcessor, EqSettings, FLOOR_DB};
+use crate::dsp::{Analysis, Analyzer, BAND_BINS, EqProcessor, EqSettings, FLOOR_DB};
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::fs;
 use std::io::{BufReader, Read, Write};
 use std::path::PathBuf;
@@ -21,13 +26,16 @@ const CHANNELS: usize = 2;
 const LATENCY_MS: u32 = 20;
 const BLOCK_FRAMES: usize = 480;
 const PUBLISH: Duration = Duration::from_millis(33);
+const CLIP_HOLD: Duration = Duration::from_millis(1200);
 
 #[derive(Clone, Debug)]
 pub struct Frame {
     pub bands: Vec<f32>,
     pub peaks: Vec<f32>,
     pub level: f32,
+    pub peak_hold: f32,
     pub clipping: bool,
+    pub limiting: f32,
 }
 
 impl Default for Frame {
@@ -36,7 +44,9 @@ impl Default for Frame {
             bands: vec![FLOOR_DB; BAND_BINS],
             peaks: vec![FLOOR_DB; BAND_BINS],
             level: 0.0,
+            peak_hold: 0.0,
             clipping: false,
+            limiting: 0.0,
         }
     }
 }
@@ -44,6 +54,14 @@ impl Default for Frame {
 pub struct Session {
     pub settings: EqSettings,
     pub target: String,
+}
+
+/// The shape an output keeps for itself, so the Volt 1 and the built-in
+/// speakers do not have to share one curve.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Profile {
+    pub settings: EqSettings,
+    pub preset: Option<String>,
 }
 
 pub fn data_directory() -> PathBuf {
@@ -56,6 +74,28 @@ pub fn data_directory() -> PathBuf {
 
 fn session_path() -> PathBuf {
     data_directory().join("session.json")
+}
+
+fn profile_path() -> PathBuf {
+    data_directory().join("profiles.json")
+}
+
+pub fn load_settings() -> EqSettings {
+    load_session()
+        .map(|session| session.settings)
+        .unwrap_or_default()
+}
+
+/// The small status line the bar item reads; written by the running panel.
+pub fn read_state() -> String {
+    let path = std::env::var_os("XDG_RUNTIME_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("/tmp"))
+        .join("oureq.state");
+    match fs::read_to_string(path) {
+        Ok(text) if !text.trim().is_empty() => text,
+        _ => "{}".to_string(),
+    }
 }
 
 pub fn load_session() -> Option<Session> {
@@ -84,6 +124,56 @@ pub fn save_session(settings: &EqSettings, target: &str) {
     let temporary = path.with_extension("json.tmp");
     if fs::write(&temporary, encoded).is_ok() {
         let _ = fs::rename(&temporary, &path);
+    }
+}
+
+pub fn load_profiles() -> BTreeMap<String, Profile> {
+    profiles_at(&profile_path())
+}
+
+fn profiles_at(path: &std::path::Path) -> BTreeMap<String, Profile> {
+    fs::read_to_string(path)
+        .ok()
+        .and_then(|text| serde_json::from_str(&text).ok())
+        .unwrap_or_default()
+}
+
+pub fn profile_for(target: &str) -> Option<Profile> {
+    load_profiles().remove(target)
+}
+
+pub fn save_profile(target: &str, settings: &EqSettings, preset: Option<&str>) {
+    save_profile_at(&profile_path(), target, settings, preset);
+}
+
+fn save_profile_at(
+    path: &std::path::Path,
+    target: &str,
+    settings: &EqSettings,
+    preset: Option<&str>,
+) {
+    if target == SINK || target.is_empty() {
+        return;
+    }
+    if let Some(directory) = path.parent()
+        && fs::create_dir_all(directory).is_err()
+    {
+        return;
+    }
+    let mut profiles = profiles_at(path);
+    profiles.insert(
+        target.to_string(),
+        Profile {
+            settings: *settings,
+            preset: preset.map(str::to_string),
+        },
+    );
+    let Ok(encoded) = serde_json::to_vec_pretty(&profiles) else {
+        return;
+    };
+    let temporary = path.with_extension("json.tmp");
+    if fs::write(&temporary, encoded).is_ok() {
+        let _ = fs::rename(&temporary, path);
     }
 }
 
@@ -137,6 +227,36 @@ fn unload_sink() {
     }
 }
 
+fn install_sink() -> Result<(), String> {
+    if sinks().iter().any(|name| name == SINK) {
+        return Ok(());
+    }
+    pactl(&[
+        "load-module",
+        "module-null-sink",
+        &format!("sink_name={SINK}"),
+        &format!("sink_properties=device.description={DESCRIPTION}"),
+        "format=float32le",
+        &format!("rate={RATE}"),
+        &format!("channels={CHANNELS}"),
+    ])?;
+    for _ in 0..40 {
+        if sinks().iter().any(|name| name == SINK) {
+            return Ok(());
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    Err("the equalizer sink did not appear".into())
+}
+
+fn choose_target(remembered: Option<String>) -> Option<String> {
+    let live = sinks();
+    remembered
+        .filter(|name| name != SINK && live.contains(name))
+        .or_else(|| default_sink().filter(|name| name != SINK && live.contains(name)))
+        .or_else(|| live.iter().find(|name| *name != SINK).cloned())
+}
+
 pub struct AudioEngine {
     pub target: String,
     shared: Arc<Mutex<(u64, EqSettings)>>,
@@ -149,132 +269,174 @@ pub struct AudioEngine {
     restored: bool,
 }
 
+struct Pipeline {
+    capture: Child,
+    playback: Child,
+    stop: Arc<AtomicBool>,
+}
+
+fn spawn_pipeline(
+    target: &str,
+    shared: Arc<Mutex<(u64, EqSettings)>>,
+    revision: Arc<AtomicU64>,
+    frame: Arc<Mutex<Frame>>,
+    stop: Arc<AtomicBool>,
+    settings: EqSettings,
+) -> Result<Pipeline, String> {
+    let capture = Command::new("parec")
+        .args([
+            &format!("--device={SINK}.monitor"),
+            "--format=float32le",
+            &format!("--rate={RATE}"),
+            &format!("--channels={CHANNELS}"),
+            &format!("--latency-msec={LATENCY_MS}"),
+            "--raw",
+        ])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|error| format!("parec: {error}"))?;
+    let playback = Command::new("pacat")
+        .args([
+            "--playback",
+            &format!("--device={target}"),
+            "--format=float32le",
+            &format!("--rate={RATE}"),
+            &format!("--channels={CHANNELS}"),
+            &format!("--latency-msec={LATENCY_MS}"),
+            "--raw",
+        ])
+        .stdin(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|error| format!("pacat: {error}"))?;
+
+    let mut capture = capture;
+    let mut playback = playback;
+    let capture_out = capture.stdout.take().ok_or("parec produced no stream")?;
+    let playback_in = playback.stdin.take().ok_or("pacat accepted no stream")?;
+    let thread_stop = Arc::clone(&stop);
+    std::thread::Builder::new()
+        .name("oureq-dsp".into())
+        .spawn(move || {
+            render(
+                capture_out,
+                playback_in,
+                shared,
+                revision,
+                frame,
+                thread_stop,
+                settings,
+            );
+        })
+        .map_err(|error| format!("audio thread: {error}"))?;
+    Ok(Pipeline {
+        capture,
+        playback,
+        stop,
+    })
+}
+
+fn render(
+    capture_out: std::process::ChildStdout,
+    mut playback_in: std::process::ChildStdin,
+    shared: Arc<Mutex<(u64, EqSettings)>>,
+    revision: Arc<AtomicU64>,
+    frame: Arc<Mutex<Frame>>,
+    stop: Arc<AtomicBool>,
+    settings: EqSettings,
+) {
+    let mut capture_out = BufReader::new(capture_out);
+    let mut processor = EqProcessor::new(settings, CHANNELS, RATE as f32);
+    let mut analyzer = Analyzer::new(RATE as f32);
+    let mut seen = 0u64;
+    let mut bytes = vec![0u8; BLOCK_FRAMES * CHANNELS * 4];
+    let mut block = vec![0f32; BLOCK_FRAMES * CHANNELS];
+    let mut mono = vec![0f32; BLOCK_FRAMES];
+    let mut published = Instant::now();
+    let mut clip_until: Option<Instant> = None;
+    let mut hold_until: Option<Instant> = None;
+    let mut held = 0.0f32;
+    while !stop.load(Ordering::Relaxed) {
+        if capture_out.read_exact(&mut bytes).is_err() {
+            break;
+        }
+        for (index, chunk) in bytes.chunks_exact(4).enumerate() {
+            block[index] = f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+        }
+        for (frame, slot) in block.chunks_exact(CHANNELS).zip(mono.iter_mut()) {
+            *slot = frame.iter().sum::<f32>() / CHANNELS as f32;
+        }
+        let current = revision.load(Ordering::Relaxed);
+        if current != seen
+            && let Ok(settings) = shared.try_lock()
+        {
+            processor.set_settings(settings.1);
+            seen = current;
+        } else if seen == 0 {
+            seen = current;
+        }
+        let analysis = processor.settings().analyze;
+        if analysis == Analysis::Pre {
+            analyzer.push(&mono);
+        }
+        processor.process_interleaved(&mut block);
+        if analysis == Analysis::Post {
+            for (frame, slot) in block.chunks_exact(CHANNELS).zip(mono.iter_mut()) {
+                *slot = frame.iter().sum::<f32>() / CHANNELS as f32;
+            }
+            analyzer.push(&mono);
+        }
+        let report = processor.take_report();
+        for (index, sample) in block.iter().enumerate() {
+            bytes[index * 4..index * 4 + 4].copy_from_slice(&sample.to_le_bytes());
+        }
+        if playback_in.write_all(&bytes).is_err() {
+            break;
+        }
+        let now = Instant::now();
+        if report.peak >= 0.999 {
+            clip_until = Some(now + CLIP_HOLD);
+        }
+        if report.peak >= held || hold_until.is_none_or(|until| now > until) {
+            held = report.peak;
+            hold_until = Some(now + CLIP_HOLD);
+        }
+        if published.elapsed() >= PUBLISH {
+            published = now;
+            if let Ok(mut frame) = frame.lock() {
+                frame.bands = analyzer.bands().to_vec();
+                frame.peaks = analyzer.peaks().to_vec();
+                frame.level = report.peak.min(1.2);
+                frame.peak_hold = held.min(1.2);
+                frame.clipping = clip_until.is_some_and(|until| now < until);
+                frame.limiting = report.reduction_db;
+            }
+        }
+    }
+    stop.store(true, Ordering::Relaxed);
+}
+
 impl AudioEngine {
     pub fn start(settings: EqSettings) -> Result<Self, String> {
         let remembered = load_session().map(|session| session.target);
-        let live = sinks();
-        let target = remembered
-            .filter(|name| name != SINK && live.contains(name))
-            .or_else(|| default_sink().filter(|name| name != SINK && live.contains(name)))
-            .or_else(|| live.iter().find(|name| *name != SINK).cloned())
+        let target = choose_target(remembered)
             .ok_or("Connect a speaker, headphones or interface first.")?;
-
-        if !live.iter().any(|name| name == SINK) {
-            pactl(&[
-                "load-module",
-                "module-null-sink",
-                &format!("sink_name={SINK}"),
-                &format!("sink_properties=device.description={DESCRIPTION}"),
-                "format=float32le",
-                &format!("rate={RATE}"),
-                &format!("channels={CHANNELS}"),
-            ])?;
-            for _ in 0..40 {
-                if sinks().iter().any(|name| name == SINK) {
-                    break;
-                }
-                std::thread::sleep(Duration::from_millis(50));
-            }
-        }
+        install_sink()?;
         pactl(&["set-default-sink", SINK])?;
-
-        let capture = Command::new("parec")
-            .args([
-                &format!("--device={SINK}.monitor"),
-                "--format=float32le",
-                &format!("--rate={RATE}"),
-                &format!("--channels={CHANNELS}"),
-                &format!("--latency-msec={LATENCY_MS}"),
-                "--raw",
-            ])
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .spawn()
-            .map_err(|error| format!("parec: {error}"))?;
-        let playback = Command::new("pacat")
-            .args([
-                "--playback",
-                &format!("--device={target}"),
-                "--format=float32le",
-                &format!("--rate={RATE}"),
-                &format!("--channels={CHANNELS}"),
-                &format!("--latency-msec={LATENCY_MS}"),
-                "--raw",
-            ])
-            .stdin(Stdio::piped())
-            .stderr(Stdio::null())
-            .spawn()
-            .map_err(|error| format!("pacat: {error}"))?;
 
         let shared = Arc::new(Mutex::new((1u64, settings.sanitized())));
         let revision = Arc::new(AtomicU64::new(1));
         let frame = Arc::new(Mutex::new(Frame::default()));
         let stop = Arc::new(AtomicBool::new(false));
-
-        let mut capture = capture;
-        let mut playback = playback;
-        let capture_out = capture.stdout.take().ok_or("parec produced no stream")?;
-        let playback_in = playback.stdin.take().ok_or("pacat accepted no stream")?;
-        {
-            let shared = Arc::clone(&shared);
-            let revision = Arc::clone(&revision);
-            let frame = Arc::clone(&frame);
-            let stop = Arc::clone(&stop);
-            std::thread::Builder::new()
-                .name("oureq-dsp".into())
-                .spawn(move || {
-                    let mut capture_out = BufReader::new(capture_out);
-                    let mut playback_in = playback_in;
-                    let mut processor = EqProcessor::new(settings, CHANNELS, RATE as f32);
-                    let mut analyzer = Analyzer::new(RATE as f32);
-                    let mut seen = 0u64;
-                    let mut bytes = vec![0u8; BLOCK_FRAMES * CHANNELS * 4];
-                    let mut block = vec![0f32; BLOCK_FRAMES * CHANNELS];
-                    let mut mono = vec![0f32; BLOCK_FRAMES];
-                    let mut published = Instant::now();
-                    while !stop.load(Ordering::Relaxed) {
-                        if capture_out.read_exact(&mut bytes).is_err() {
-                            break;
-                        }
-                        for (index, chunk) in bytes.chunks_exact(4).enumerate() {
-                            block[index] =
-                                f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
-                        }
-                        for (frame, slot) in block.chunks_exact(CHANNELS).zip(mono.iter_mut()) {
-                            *slot = frame.iter().sum::<f32>() / CHANNELS as f32;
-                        }
-                        analyzer.push(&mono);
-                        let current = revision.load(Ordering::Relaxed);
-                        if current != seen
-                            && let Ok(shared) = shared.try_lock()
-                        {
-                            processor.set_settings(shared.1);
-                            seen = current;
-                        } else if seen == 0 {
-                            seen = current;
-                        }
-                        processor.process_interleaved(&mut block);
-                        let peak = processor.take_peak();
-                        for (index, sample) in block.iter().enumerate() {
-                            bytes[index * 4..index * 4 + 4].copy_from_slice(&sample.to_le_bytes());
-                        }
-                        if playback_in.write_all(&bytes).is_err() {
-                            break;
-                        }
-                        if published.elapsed() >= PUBLISH {
-                            published = Instant::now();
-                            if let Ok(mut frame) = frame.lock() {
-                                frame.bands = analyzer.bands().to_vec();
-                                frame.peaks = analyzer.peaks().to_vec();
-                                frame.level = peak.min(1.0);
-                                frame.clipping = peak >= 0.999;
-                            }
-                        }
-                    }
-                    stop.store(true, Ordering::Relaxed);
-                })
-                .map_err(|error| format!("audio thread: {error}"))?;
-        }
+        let pipeline = spawn_pipeline(
+            &target,
+            Arc::clone(&shared),
+            Arc::clone(&revision),
+            Arc::clone(&frame),
+            Arc::clone(&stop),
+            settings,
+        )?;
 
         save_session(&settings, &target);
         remember_target(&target);
@@ -283,16 +445,49 @@ impl AudioEngine {
             shared,
             revision,
             frame,
-            stop,
-            capture: Some(capture),
-            playback: Some(playback),
+            stop: Arc::clone(&pipeline.stop),
+            capture: Some(pipeline.capture),
+            playback: Some(pipeline.playback),
             settings: settings.sanitized(),
             restored: false,
         })
     }
 
-    pub fn settings(&self) -> EqSettings {
-        self.settings
+    /// Move playback to another output without dropping the equalizer sink:
+    /// this is how a profile follows the device the owner picked.
+    pub fn switch_target(&mut self, target: &str) -> Result<(), String> {
+        if target == self.target {
+            return Ok(());
+        }
+        if !sinks().iter().any(|name| name == target) {
+            return Err("That output is not connected.".into());
+        }
+        self.stop.store(true, Ordering::Relaxed);
+        if let Some(mut capture) = self.capture.take() {
+            let _ = capture.kill();
+            let _ = capture.wait();
+        }
+        if let Some(mut playback) = self.playback.take() {
+            let _ = playback.kill();
+            let _ = playback.wait();
+        }
+        let stop = Arc::new(AtomicBool::new(false));
+        let pipeline = spawn_pipeline(
+            target,
+            Arc::clone(&self.shared),
+            Arc::clone(&self.revision),
+            Arc::clone(&self.frame),
+            Arc::clone(&stop),
+            self.settings,
+        )?;
+        pactl(&["set-default-sink", SINK])?;
+        self.stop = stop;
+        self.capture = Some(pipeline.capture);
+        self.playback = Some(pipeline.playback);
+        self.target = target.to_string();
+        remember_target(target);
+        save_session(&self.settings, target);
+        Ok(())
     }
 
     pub fn apply(&mut self, settings: EqSettings) {
@@ -349,7 +544,9 @@ impl Drop for AudioEngine {
     }
 }
 
-fn restore_output(target: &str) {
+pub fn restore_output(target: &str) {
+    // Restoring the default first means the system is never pointed at a sink
+    // that is about to be unloaded.
     if !target.is_empty() {
         let _ = pactl(&["set-default-sink", target]);
     }
@@ -376,7 +573,8 @@ pub fn force_restore() -> String {
     let target = load_session()
         .map(|session| session.target)
         .filter(|name| name != SINK && sinks().contains(name))
-        .or_else(|| sinks().into_iter().find(|name| name != SINK));
+        .or_else(|| sinks().into_iter().find(|name| name != SINK))
+        .or_else(default_sink);
     match target {
         Some(target) => {
             let _ = pactl(&["set-default-sink", &target]);
@@ -388,10 +586,6 @@ pub fn force_restore() -> String {
             String::new()
         }
     }
-}
-
-pub fn sink_present() -> bool {
-    sinks().iter().any(|name| name == SINK)
 }
 
 pub fn output_devices() -> Vec<String> {
@@ -409,12 +603,9 @@ fn remember_target(target: &str) {
     }
 }
 
-fn cleanup_target() -> Option<String> {
-    CLEANUP_TARGET.lock().ok().and_then(|target| target.clone())
-}
-
 /// Block the stop signals and clean the output up from a normal thread, because
-/// restoring the sink runs `pactl`, which is not signal-safe.
+/// restoring the sink runs `pactl`, which is not signal-safe. A hard kill skips
+/// this; the guard process and `--restore` cover that case.
 pub fn install_cleanup() {
     unsafe {
         let mut set: libc::sigset_t = std::mem::zeroed();
@@ -449,8 +640,8 @@ pub fn ask_running_instance(message: &str) -> Result<(), String> {
     use std::io::Write;
     use std::os::unix::net::UnixStream;
     let path = control_socket_path();
-    let mut stream = UnixStream::connect(&path)
-        .map_err(|_| "OurEQ is not running".to_string())?;
+    let mut stream =
+        UnixStream::connect(&path).map_err(|_| "OurEQ is not running".to_string())?;
     stream
         .write_all(message.as_bytes())
         .map_err(|error| error.to_string())?;
@@ -493,5 +684,60 @@ fn short_name(device: &str) -> String {
     match characters.next() {
         Some(first) => first.to_uppercase().collect::<String>() + characters.as_str(),
         None => cleaned,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn scratch(name: &str) -> std::path::PathBuf {
+        let directory = std::env::temp_dir().join(format!(
+            "oureq-audio-{}-{name}",
+            std::process::id()
+        ));
+        std::fs::remove_dir_all(&directory).ok();
+        fs::create_dir_all(&directory).unwrap();
+        directory
+    }
+
+    #[test]
+    fn a_profile_round_trips_through_the_profile_file() {
+        let directory = scratch("profile");
+        let path = directory.join("profiles.json");
+        let mut settings = EqSettings::flat();
+        settings.bands[2].gain_db = 4.5;
+        save_profile_at(&path, "alsa_output.usb-volt", &settings, Some("Warm"));
+        let profiles = profiles_at(&path);
+        let profile = profiles.get("alsa_output.usb-volt").expect("a profile");
+        assert_eq!(profile.settings, settings.sanitized());
+        assert_eq!(profile.preset.as_deref(), Some("Warm"));
+        assert!(!profiles.contains_key("alsa_output.speakers"));
+        std::fs::remove_dir_all(&directory).ok();
+    }
+
+    #[test]
+    fn each_output_keeps_its_own_shape() {
+        let directory = scratch("outputs");
+        let path = directory.join("profiles.json");
+        let mut volt = EqSettings::flat();
+        volt.bands[0].gain_db = 5.0;
+        let mut speakers = EqSettings::flat();
+        speakers.bands[0].gain_db = -2.0;
+        save_profile_at(&path, "volt", &volt, None);
+        save_profile_at(&path, "speakers", &speakers, None);
+        let profiles = profiles_at(&path);
+        assert_eq!(profiles["volt"].settings.bands[0].gain_db, 5.0);
+        assert_eq!(profiles["speakers"].settings.bands[0].gain_db, -2.0);
+        std::fs::remove_dir_all(&directory).ok();
+    }
+
+    #[test]
+    fn the_private_sink_is_never_saved_as_the_target() {
+        let directory = scratch("sink");
+        let path = directory.join("profiles.json");
+        save_profile_at(&path, SINK, &EqSettings::flat(), None);
+        assert!(profiles_at(&path).is_empty());
+        std::fs::remove_dir_all(&directory).ok();
     }
 }

@@ -1,0 +1,3 @@
+#!/usr/bin/env bash
+# Endless digital silence: the DSP just needs a stream that keeps flowing.
+exec cat /dev/zero
