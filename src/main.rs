@@ -88,7 +88,52 @@ fn main() {
     start(anchor, flag("--hidden"));
 }
 
+/// Held for the life of the process, so a second launch that races the first
+/// hands its arguments over instead of starting a second engine.
+struct InstanceLock(std::fs::File);
+
+impl InstanceLock {
+    fn path() -> std::path::PathBuf {
+        std::env::var_os("XDG_RUNTIME_DIR")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| std::path::PathBuf::from("/tmp"))
+            .join("oureq.lock")
+    }
+
+    fn acquire() -> Option<Self> {
+        use std::os::fd::AsRawFd;
+        let file = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(Self::path())
+            .ok()?;
+        let locked = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0;
+        if locked { Some(Self(file)) } else { None }
+    }
+}
+
 fn start(anchor: Option<Anchor>, hidden: bool) {
+    // Another process may already own the engine; hand the command over rather
+    // than starting a second one.
+    let mut lock = InstanceLock::acquire();
+    if lock.is_none() {
+        let message = match &anchor {
+            Some(anchor) => format!("toggle at={}", encode_anchor(anchor)),
+            None => "toggle".to_string(),
+        };
+        if audio::ask_running_instance(&message).is_ok() {
+            return;
+        }
+        // The lock outlived its owner: take it over.
+        let _ = std::fs::remove_file(InstanceLock::path());
+        lock = InstanceLock::acquire();
+        if lock.is_none() {
+            eprintln!("OurEQ: another instance is still starting");
+            return;
+        }
+    }
+    let _lock = lock;
     audio::install_cleanup();
     audio::recover_output();
 

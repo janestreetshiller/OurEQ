@@ -270,6 +270,10 @@ pub fn run(app: OurEq, control: Control, open: bool, anchor: Option<Anchor>) -> 
             .roundtrip(&mut sink)
             .map_err(|error| error.to_string())?;
         sink.control.open.store(true, Ordering::Relaxed);
+        // The click that started the application can arrive twice (a press and
+        // a release, or a second launch attempt); the panel that opened with it
+        // must not fold on its own first click.
+        sink.last_toggle = Some(Instant::now());
     }
 
     loop {
