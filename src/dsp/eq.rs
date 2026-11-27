@@ -1,7 +1,7 @@
 use super::biquad::{Biquad, BiquadState};
 use serde::{Deserialize, Serialize};
 
-pub const BAND_COUNT: usize = 10;
+pub const BAND_COUNT: usize = 6;
 
 pub const FREQ_MIN: f32 = 20.0;
 
@@ -181,9 +181,8 @@ impl Band {
         self.kind.q_range()
     }
 
-    #[allow(dead_code)]
     pub fn is_flat(&self) -> bool {
-        !self.kind.uses_gain() || self.gain_db == 0.0
+        self.kind.uses_gain() && self.gain_db == 0.0
     }
 
     pub fn section(&self, sample_rate: f32) -> Biquad {
@@ -207,8 +206,7 @@ impl Default for Band {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(default)]
+#[derive(Clone, Copy, Debug, PartialEq, Serialize)]
 pub struct EqSettings {
     pub bands: [Band; BAND_COUNT],
     pub trim_db: f32,
@@ -228,13 +226,11 @@ impl Default for EqSettings {
     fn default() -> Self {
         let mut bands = [Band::default(); BAND_COUNT];
         bands[0] = Band::new(BandKind::LowShelf, 80.0, 0.0, 0.7);
-        let centres = [
-            120.0, 250.0, 500.0, 1_000.0, 2_000.0, 4_000.0, 8_000.0, 12_000.0,
-        ];
+        let centres = [250.0, 1_000.0, 3_000.0, 8_000.0];
         for (band, freq) in bands.iter_mut().skip(1).zip(centres) {
             *band = Band::new(BandKind::Peaking, freq, 0.0, 1.0);
         }
-        bands[BAND_COUNT - 1] = Band::new(BandKind::HighShelf, 10_000.0, 0.0, 0.7);
+        bands[BAND_COUNT - 1] = Band::new(BandKind::HighShelf, 12_000.0, 0.0, 0.7);
         Self {
             bands,
             trim_db: 0.0,
@@ -244,6 +240,156 @@ impl Default for EqSettings {
             limiter: true,
             analyze: Analysis::Pre,
         }
+    }
+}
+
+/// Accept only the current six nodes or the former ten, without allocating an
+/// intermediate JSON value or vector. All settings readers share this path.
+struct StoredBands {
+    bands: [Band; 10],
+    len: usize,
+}
+
+impl Default for StoredBands {
+    fn default() -> Self {
+        let mut bands = [Band::default(); 10];
+        bands[..BAND_COUNT].copy_from_slice(&EqSettings::default().bands);
+        Self {
+            bands,
+            len: BAND_COUNT,
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for StoredBands {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct BandsVisitor;
+
+        impl<'de> serde::de::Visitor<'de> for BandsVisitor {
+            type Value = StoredBands;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("exactly six or ten equalizer bands")
+            }
+
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(
+                self,
+                mut sequence: A,
+            ) -> Result<Self::Value, A::Error> {
+                let mut stored = StoredBands {
+                    bands: [Band::default(); 10],
+                    len: 0,
+                };
+                while let Some(band) = sequence.next_element::<Band>()? {
+                    if stored.len == stored.bands.len() {
+                        return Err(serde::de::Error::invalid_length(stored.len + 1, &self));
+                    }
+                    stored.bands[stored.len] = band;
+                    stored.len += 1;
+                }
+                if stored.len != BAND_COUNT && stored.len != 10 {
+                    return Err(serde::de::Error::invalid_length(stored.len, &self));
+                }
+                Ok(stored)
+            }
+        }
+
+        deserializer.deserialize_seq(BandsVisitor)
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(default)]
+struct StoredEqSettings {
+    bands: StoredBands,
+    trim_db: f32,
+    bypass: bool,
+    solo: Option<usize>,
+    auto_gain: bool,
+    limiter: bool,
+    analyze: Analysis,
+}
+
+impl Default for StoredEqSettings {
+    fn default() -> Self {
+        let settings = EqSettings::default();
+        Self {
+            bands: StoredBands::default(),
+            trim_db: settings.trim_db,
+            bypass: settings.bypass,
+            solo: settings.solo,
+            auto_gain: settings.auto_gain,
+            limiter: settings.limiter,
+            analyze: settings.analyze,
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for EqSettings {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let stored = StoredEqSettings::deserialize(deserializer)?;
+        let mut indices: [usize; 10] = std::array::from_fn(|index| index);
+        if stored.bands.len == 10 {
+            // Keep every audible filter when it fits. Otherwise prefer a soloed
+            // active node, then passes, then larger absolute gain; ties keep the
+            // original index. A flat solo only wins a spare (flat) slot.
+            indices.sort_unstable_by(|&left, &right| {
+                let a = stored.bands.bands[left];
+                let b = stored.bands.bands[right];
+                (!b.is_flat())
+                    .cmp(&!a.is_flat())
+                    .then_with(|| (stored.solo == Some(right)).cmp(&(stored.solo == Some(left))))
+                    .then_with(|| (!b.kind.uses_gain()).cmp(&!a.kind.uses_gain()))
+                    .then_with(|| {
+                        if a.kind.uses_gain() && b.kind.uses_gain() {
+                            b.gain_db.abs().total_cmp(&a.gain_db.abs())
+                        } else {
+                            std::cmp::Ordering::Equal
+                        }
+                    })
+                    .then_with(|| left.cmp(&right))
+            });
+            // Spare controls should still span the spectrum, not all cluster
+            // in the first six legacy slots. Keep a flat solo, then fill the
+            // widest logarithmic gaps without changing any audible filter.
+            let first_flat = indices.iter().position(|&index| stored.bands.bands[index].is_flat()).unwrap_or(10);
+            let log_freq: [f32; 10] = std::array::from_fn(|index| {
+                stored.bands.bands[index].freq.clamp(FREQ_MIN, FREQ_MAX).ln()
+            });
+            for slot in first_flat.min(BAND_COUNT)..BAND_COUNT {
+                if stored.solo == Some(indices[slot]) {
+                    continue;
+                }
+                let distance = |index: usize| {
+                    if slot == 0 {
+                        -log_freq[index]
+                    } else {
+                        indices[..slot].iter().map(|&kept| {
+                            (log_freq[index] - log_freq[kept]).abs()
+                        }).fold(f32::INFINITY, f32::min)
+                    }
+                };
+                let next = (slot..10).max_by(|&left, &right| {
+                    distance(indices[left]).total_cmp(&distance(indices[right]))
+                        .then_with(|| indices[right].cmp(&indices[left]))
+                }).unwrap();
+                indices.swap(slot, next);
+            }
+            // The cascade must retain the owner's relative order, not the
+            // strength ranking used to choose the six surviving nodes.
+            indices[..BAND_COUNT].sort_unstable();
+        }
+        Ok(Self {
+            bands: std::array::from_fn(|index| stored.bands.bands[indices[index]]),
+            trim_db: stored.trim_db,
+            bypass: stored.bypass,
+            solo: stored
+                .solo
+                .and_then(|solo| indices[..BAND_COUNT].iter().position(|&index| index == solo)),
+            auto_gain: stored.auto_gain,
+            limiter: stored.limiter,
+            analyze: stored.analyze,
+        })
     }
 }
 
@@ -741,7 +887,7 @@ mod tests {
         settings.reorder(4, 0);
         assert_eq!(settings.bands[0].kind, BandKind::LowPass);
         assert_eq!(settings.bands[1].freq, 80.0);
-        assert_eq!(settings.bands[4].freq, 500.0);
+        assert_eq!(settings.bands[4].freq, 3_000.0);
         assert_eq!(settings.solo, Some(0));
         settings.reorder(0, 5);
         assert_eq!(settings.bands[5].kind, BandKind::LowPass);
@@ -782,6 +928,8 @@ mod tests {
         let encoded = serde_json::to_string(&settings).unwrap();
         let decoded: EqSettings = serde_json::from_str(&encoded).unwrap();
         assert_eq!(decoded.sanitized(), settings);
+        assert_eq!(decoded.bands.len(), 6);
+        assert_eq!(serde_json::from_str::<serde_json::Value>(&encoded).unwrap()["bands"].as_array().unwrap().len(), 6);
     }
 
     #[test]
@@ -802,6 +950,146 @@ mod tests {
         assert_eq!(decoded.solo, None);
         assert!(decoded.limiter);
         assert_eq!(decoded.analyze, Analysis::Pre);
+    }
+
+    #[test]
+    fn default_six_nodes_cover_the_range_with_shelves_at_the_edges() {
+        let settings = EqSettings::default();
+        assert!(settings.bands[0].freq <= 100.0 && settings.bands[5].freq >= 10_000.0);
+        assert!(settings.bands.windows(2).all(|pair| pair[0].freq < pair[1].freq));
+        assert_eq!(settings.bands[0].kind, BandKind::LowShelf);
+        assert_eq!(settings.bands[5].kind, BandKind::HighShelf);
+        assert!(settings.bands[1..5].iter().all(|band| band.kind == BandKind::Peaking));
+    }
+
+    fn legacy_document(bands: &[Band], solo: Option<usize>) -> serde_json::Value {
+        serde_json::json!({
+            "bands": bands,
+            "trim_db": -2.5,
+            "bypass": true,
+            "solo": solo,
+            "auto_gain": false,
+            "limiter": false,
+            "analyze": "post"
+        })
+    }
+
+    #[test]
+    fn a_legacy_flat_shape_keeps_controls_across_the_spectrum() {
+        let frequencies = [80.0, 120.0, 250.0, 500.0, 1_000.0, 2_000.0, 4_000.0, 8_000.0, 12_000.0, 10_000.0];
+        let bands = frequencies.map(|freq| Band::new(BandKind::Peaking, freq, 0.0, 1.0));
+        let decoded: EqSettings = serde_json::from_value(legacy_document(&bands, None)).unwrap();
+        assert!(decoded.bands.iter().any(|band| band.freq <= 100.0));
+        assert!(decoded.bands.iter().any(|band| band.freq >= 10_000.0));
+        assert!(decoded.bands.iter().filter(|band| band.freq >= 1_000.0).count() >= 3);
+        assert!(decoded.bands.iter().all(Band::is_flat));
+    }
+
+    #[test]
+    fn legacy_high_index_pass_and_gain_nodes_keep_their_spectrum_and_rendering() {
+        let mut bands = [Band::default(); 10];
+        bands[0] = Band::new(BandKind::LowShelf, 90.0, 2.0, 0.8);
+        bands[2] = Band::new(BandKind::Peaking, 250.0, -1.5, 1.3);
+        bands[4] = Band::new(BandKind::Peaking, 1_500.0, -3.0, 2.1);
+        bands[6] = Band::new(BandKind::Peaking, 4_000.0, 1.0, 1.7);
+        bands[8] = Band::new(BandKind::HighPass, 55.0, 7.0, 0.71);
+        bands[9] = Band::new(BandKind::HighShelf, 10_500.0, 4.0, 0.9);
+        let decoded: EqSettings = serde_json::from_value(legacy_document(&bands, None)).unwrap();
+        assert_eq!(decoded.bands, [bands[0], bands[2], bands[4], bands[6], bands[8], bands[9]]);
+        assert_eq!(decoded.trim_db, -2.5);
+        assert!(decoded.bypass);
+        assert!(!decoded.auto_gain);
+        assert!(!decoded.limiter);
+        assert_eq!(decoded.analyze, Analysis::Post);
+        for frequency in [20.0, 55.0, 90.0, 250.0, 1_500.0, 4_000.0, 10_500.0, 20_000.0] {
+            let original = bands.iter().map(|band| band.magnitude_db(frequency, RATE)).sum::<f32>() - 2.5;
+            assert!((decoded.magnitude_db(frequency, RATE) - original).abs() < 1e-4);
+        }
+        let mut enabled = decoded;
+        enabled.bypass = false;
+        let mut processor = EqProcessor::new(enabled, 1, RATE);
+        let mut block: Vec<f32> = (0..2_048)
+            .map(|index| 0.05 * (std::f32::consts::TAU * 370.0 * index as f32 / RATE).sin())
+            .collect();
+        let mut expected = block.clone();
+        let sections = bands.map(|band| band.section(RATE));
+        let mut states = [BiquadState::default(); 10];
+        for sample in &mut expected {
+            let dry = *sample;
+            for (section, state) in sections.iter().zip(&mut states) {
+                *sample = section.process(state, *sample);
+            }
+            *sample = dry + (*sample * 10f32.powf(-2.5 / 20.0) - dry);
+        }
+        processor.process_interleaved(&mut block);
+        for (actual, expected) in block.iter().zip(expected) {
+            assert!((actual - expected).abs() < 1e-6, "{actual} != {expected}");
+        }
+        let soloed: EqSettings = serde_json::from_value(legacy_document(&bands, Some(8))).unwrap();
+        assert_eq!(soloed.solo, Some(4));
+        assert_eq!(soloed.bands[4], bands[8]);
+    }
+
+    #[test]
+    fn excess_legacy_nodes_prefer_active_solo_passes_and_strongest_gain_with_stable_ties() {
+        let mut bands = std::array::from_fn::<_, 10, _>(|index| {
+            Band::new(BandKind::Peaking, 100.0 * (index + 1) as f32, index as f32 + 1.0, 1.0)
+        });
+        bands[0].gain_db = -9.0;
+        bands[2].gain_db = 9.0;
+        bands[8] = Band::new(BandKind::LowPass, 12_000.0, 0.0, 0.8);
+        bands[9] = Band::new(BandKind::HighPass, 40.0, 0.0, 0.7);
+        let decoded: EqSettings = serde_json::from_value(legacy_document(&bands, Some(1))).unwrap();
+        assert_eq!(decoded.bands, [bands[0], bands[1], bands[2], bands[7], bands[8], bands[9]]);
+        assert_eq!(decoded.solo, Some(1));
+        let again: EqSettings = serde_json::from_value(legacy_document(&bands, Some(1))).unwrap();
+        assert_eq!(again, decoded);
+        let tied_bands: [Band; 10] = std::array::from_fn(|index| {
+            Band::new(BandKind::Peaking, 100.0 * (index + 1) as f32, 2.0, 1.0)
+        });
+        let tied: EqSettings = serde_json::from_value(legacy_document(&tied_bands, None)).unwrap();
+        assert_eq!(tied.bands, tied_bands[..6]);
+    }
+
+    #[test]
+    fn legacy_flat_solo_is_remapped_when_retained_and_cleared_when_excluded() {
+        let mut bands = [Band::default(); 10];
+        bands[9] = Band::new(BandKind::Peaking, 9_000.0, 3.0, 1.4);
+        let retained: EqSettings = serde_json::from_value(legacy_document(&bands, Some(8))).unwrap();
+        assert_eq!(retained.solo, Some(4));
+        assert_eq!(retained.bands[5], bands[9]);
+        for (index, band) in bands[..6].iter_mut().enumerate() {
+            band.gain_db = index as f32 + 1.0;
+        }
+        let excluded: EqSettings = serde_json::from_value(legacy_document(&bands, Some(8))).unwrap();
+        assert_eq!(excluded.solo, None);
+        let invalid: EqSettings = serde_json::from_value(legacy_document(&bands, Some(99))).unwrap();
+        assert_eq!(invalid.solo, None);
+    }
+
+    #[test]
+    fn current_six_node_roundtrip_preserves_every_field_and_order() {
+        let mut settings = EqSettings::default();
+        settings.bands[0] = Band::new(BandKind::HighPass, 45.0, 0.0, 0.81);
+        settings.bands[5] = Band::new(BandKind::Peaking, 12_500.0, -4.0, 2.3);
+        settings.trim_db = 1.5;
+        settings.bypass = true;
+        settings.solo = Some(5);
+        settings.auto_gain = false;
+        settings.limiter = false;
+        settings.analyze = Analysis::Post;
+        let encoded = serde_json::to_value(settings).unwrap();
+        assert_eq!(encoded["bands"].as_array().unwrap().len(), 6);
+        assert_eq!(serde_json::from_value::<EqSettings>(encoded).unwrap(), settings);
+        assert_eq!(serde_json::from_str::<EqSettings>("{}").unwrap(), EqSettings::default());
+    }
+
+    #[test]
+    fn settings_reject_band_counts_other_than_six_or_ten() {
+        for count in [0, 1, 5, 7, 9, 11, 32] {
+            let bands = vec![Band::default(); count];
+            assert!(serde_json::from_value::<EqSettings>(legacy_document(&bands, None)).is_err(), "accepted {count} bands");
+        }
     }
 
     #[test]

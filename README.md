@@ -25,8 +25,8 @@ which happens after a click inside it.
 The picker for where the panel goes is the bar item itself: the widget sends its
 own screen rectangle with `--toggle --at x,y,w,h,screen`, and the application
 clamps the surface under it. At the current Date-widget standard (14 px body),
-the panel is 520×620 logical pixels: curve, selected-band inspector, band strip,
-preset, master volume and EQ trim. Text and geometry follow the shell's font
+the panel is 520×596 logical pixels: curve, selected-band inspector, six-point
+strip, quick modes and preset picker, master volume and EQ trim. Text and geometry follow the shell's font
 base size together. It redraws at 60 frames a second while open, rasterising
 horizontal bands across the machine's cores; `oureq --bench` prints its frame cost.
 Folded, it idles on the state-write tick instead of drawing.
@@ -63,9 +63,20 @@ that auto gain is applying.
 
 ## The equalizer
 
-Ten nodes: low shelf, eight peaks, high shelf; any node can also be a low or
+Six nodes: low shelf, four peaks, high shelf; any node can also be a low or
 high pass. Output gain, click-free bypass, per-node solo, A/B against the
 untouched signal, undo/redo, and drag-to-reorder bands.
+
+Flat, Bass, Voice and Night switch in one click without changing master volume
+or mute. The adjacent picker retains every built-in and saved preset. Node types
+are direct multiple-choice buttons, not another menu. The inspector shows only
+Hz, dB and Q; explanations stay out of the working composition.
+
+Older ten-node sessions, profiles and presets migrate when read. Up to six
+active filters retain their parameters exactly; flat nodes are dropped first.
+If more than six filters are active, the strongest six are retained, prioritizing
+pass filters and an active solo, in their original order. Such a dense old shape
+necessarily changes. New saves and exports contain six nodes.
 
 - **Q is constrained by the node type**, because a control that can be dragged
   into a value the filter does not have is a lie:
@@ -267,7 +278,7 @@ segfaults at startup on the station.
     tools/preview.sh /tmp/oureq-shots
 
 renders the panel offscreen (`oureq --snapshot <file.ppm> --view
-panel|shaped|presets|more|spotify|kinds|keys`) and then, on a private headless
+panel|shaped|presets|more|spotify|keys`) and then, on a private headless
 wlroots compositor, captures it as a drop-down over a window and folded again.
 
     tools/measure.sh

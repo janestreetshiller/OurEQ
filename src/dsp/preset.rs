@@ -1,4 +1,4 @@
-use super::eq::{BAND_COUNT, Band, BandKind, EqSettings};
+use super::eq::{Band, BandKind, EqSettings};
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -21,9 +21,7 @@ impl Preset {
 fn shaped(nodes: &[(usize, BandKind, f32, f32, f32)]) -> EqSettings {
     let mut settings = EqSettings::flat();
     for &(index, kind, freq, gain_db, q) in nodes {
-        if index < BAND_COUNT {
-            settings.bands[index] = Band::new(kind, freq, gain_db, q);
-        }
+        settings.bands[index] = Band::new(kind, freq, gain_db, q);
     }
     settings
 }
@@ -37,44 +35,44 @@ pub fn builtin_presets() -> Vec<Preset> {
                 (0, BandKind::LowShelf, 80.0, 5.5, 0.7),
                 (1, BandKind::Peaking, 140.0, 2.5, 0.8),
                 (2, BandKind::Peaking, 320.0, -0.8, 1.0),
-                (9, BandKind::HighShelf, 11_000.0, -1.0, 0.7),
+                (5, BandKind::HighShelf, 11_000.0, -1.0, 0.7),
             ]),
         ),
         Preset::new(
             "Vocal Presence",
             shaped(&[
                 (0, BandKind::HighPass, 75.0, 0.0, 0.7),
-                (2, BandKind::Peaking, 320.0, -1.8, 1.1),
-                (4, BandKind::Peaking, 2_600.0, 2.6, 1.2),
-                (5, BandKind::Peaking, 4_800.0, 2.0, 1.4),
-                (7, BandKind::Peaking, 9_000.0, 1.2, 1.0),
+                (1, BandKind::Peaking, 320.0, -1.8, 1.1),
+                (2, BandKind::Peaking, 2_600.0, 2.6, 1.2),
+                (3, BandKind::Peaking, 4_800.0, 2.0, 1.4),
+                (4, BandKind::Peaking, 9_000.0, 1.2, 1.0),
             ]),
         ),
         Preset::new(
             "Headphones",
             shaped(&[
                 (0, BandKind::LowShelf, 55.0, 4.0, 0.7),
-                (3, BandKind::Peaking, 1_100.0, -0.6, 1.0),
-                (4, BandKind::Peaking, 3_200.0, -1.5, 1.2),
-                (6, BandKind::Peaking, 6_400.0, 1.2, 1.0),
-                (9, BandKind::HighShelf, 10_000.0, 2.0, 0.7),
+                (2, BandKind::Peaking, 1_100.0, -0.6, 1.0),
+                (3, BandKind::Peaking, 3_200.0, -1.5, 1.2),
+                (4, BandKind::Peaking, 6_400.0, 1.2, 1.0),
+                (5, BandKind::HighShelf, 10_000.0, 2.0, 0.7),
             ]),
         ),
         Preset::new(
             "Loudness",
             shaped(&[
                 (0, BandKind::LowShelf, 100.0, 6.0, 0.7),
-                (3, BandKind::Peaking, 1_000.0, -1.5, 0.9),
-                (9, BandKind::HighShelf, 9_500.0, 4.0, 0.7),
+                (2, BandKind::Peaking, 1_000.0, -1.5, 0.9),
+                (5, BandKind::HighShelf, 9_500.0, 4.0, 0.7),
             ]),
         ),
         Preset::new(
             "Late Night",
             shaped(&[
                 (0, BandKind::LowShelf, 120.0, 2.0, 0.7),
-                (4, BandKind::Peaking, 2_000.0, -1.2, 1.0),
-                (5, BandKind::Peaking, 4_000.0, -2.0, 1.2),
-                (9, BandKind::HighShelf, 8_500.0, -3.0, 0.7),
+                (2, BandKind::Peaking, 2_000.0, -1.2, 1.0),
+                (3, BandKind::Peaking, 4_000.0, -2.0, 1.2),
+                (5, BandKind::HighShelf, 8_500.0, -3.0, 0.7),
             ]),
         ),
     ]
@@ -224,15 +222,17 @@ impl PresetStore {
 }
 
 fn read_settings(text: &str) -> Option<EqSettings> {
-    if let Ok(file) = serde_json::from_str::<PresetFile>(text) {
-        return Some(file.settings.sanitized());
-    }
-    if let Ok(settings) = serde_json::from_str::<EqSettings>(text) {
-        return Some(settings.sanitized());
-    }
-    // Older copies wrapped the shape in a "settings" object with no name.
     let value: serde_json::Value = serde_json::from_str(text).ok()?;
-    serde_json::from_value(value.get("settings")?.clone())
+    // Inspect the envelope before deserializing settings: their field defaults
+    // would otherwise accept an unnamed wrapper as a flat shape, even when its
+    // nested bands are invalid.
+    let serde_json::Value::Object(mut fields) = value else {
+        return None;
+    };
+    let settings = fields
+        .remove("settings")
+        .unwrap_or_else(|| serde_json::Value::Object(fields));
+    serde_json::from_value(settings)
         .ok()
         .map(|settings: EqSettings| settings.sanitized())
 }
@@ -274,6 +274,53 @@ mod tests {
                 assert!((super::super::eq::FREQ_MIN..=super::super::eq::FREQ_MAX).contains(&band.freq));
                 assert!(band.gain_db.abs() <= super::super::eq::GAIN_LIMIT);
             }
+        }
+    }
+
+    #[test]
+    fn built_ins_keep_every_audible_filter_in_six_nodes_with_the_high_shelf_last() {
+        let expected: &[&[Band]] = &[
+            &[],
+            &[
+                Band::new(BandKind::LowShelf, 80.0, 5.5, 0.7),
+                Band::new(BandKind::Peaking, 140.0, 2.5, 0.8),
+                Band::new(BandKind::Peaking, 320.0, -0.8, 1.0),
+                Band::new(BandKind::HighShelf, 11_000.0, -1.0, 0.7),
+            ],
+            &[
+                Band::new(BandKind::HighPass, 75.0, 0.0, 0.7),
+                Band::new(BandKind::Peaking, 320.0, -1.8, 1.1),
+                Band::new(BandKind::Peaking, 2_600.0, 2.6, 1.2),
+                Band::new(BandKind::Peaking, 4_800.0, 2.0, 1.4),
+                Band::new(BandKind::Peaking, 9_000.0, 1.2, 1.0),
+            ],
+            &[
+                Band::new(BandKind::LowShelf, 55.0, 4.0, 0.7),
+                Band::new(BandKind::Peaking, 1_100.0, -0.6, 1.0),
+                Band::new(BandKind::Peaking, 3_200.0, -1.5, 1.2),
+                Band::new(BandKind::Peaking, 6_400.0, 1.2, 1.0),
+                Band::new(BandKind::HighShelf, 10_000.0, 2.0, 0.7),
+            ],
+            &[
+                Band::new(BandKind::LowShelf, 100.0, 6.0, 0.7),
+                Band::new(BandKind::Peaking, 1_000.0, -1.5, 0.9),
+                Band::new(BandKind::HighShelf, 9_500.0, 4.0, 0.7),
+            ],
+            &[
+                Band::new(BandKind::LowShelf, 120.0, 2.0, 0.7),
+                Band::new(BandKind::Peaking, 2_000.0, -1.2, 1.0),
+                Band::new(BandKind::Peaking, 4_000.0, -2.0, 1.2),
+                Band::new(BandKind::HighShelf, 8_500.0, -3.0, 0.7),
+            ],
+        ];
+        let presets = builtin_presets();
+        assert_eq!(presets.len(), expected.len());
+        for (preset, expected) in presets.iter().zip(expected) {
+            assert_eq!(preset.settings.bands.len(), 6);
+            assert_eq!(preset.settings.bands[5].kind, BandKind::HighShelf);
+            let active: Vec<Band> = preset.settings.bands.iter().copied().filter(|band| !band.is_flat()).collect();
+            assert_eq!(active, *expected, "{} lost an audible filter", preset.name);
+            assert!(active.len() <= 5);
         }
     }
 
@@ -367,6 +414,58 @@ mod tests {
         assert_eq!(imported.name, "Legacy");
         assert_eq!(imported.settings.bands[0].gain_db, 6.0);
         fs::remove_dir_all(&directory).ok();
+    }
+
+    #[test]
+    fn legacy_ten_node_imports_migrate_bare_named_and_unnamed_envelopes() {
+        let directory = scratch("legacy-ten");
+        let store = PresetStore::new(directory.join("presets"));
+        let mut bands = [Band::default(); 10];
+        bands[8] = Band::new(BandKind::HighPass, 65.0, 0.0, 0.8);
+        bands[9] = Band::new(BandKind::HighShelf, 10_000.0, 4.0, 0.9);
+        let legacy = serde_json::json!({
+            "bands": bands,
+            "trim_db": -3.0,
+            "solo": 9,
+            "auto_gain": false,
+            "limiter": false,
+            "analyze": "post"
+        });
+        let documents = [
+            legacy.clone(),
+            serde_json::json!({ "name": "Named", "settings": legacy.clone() }),
+            serde_json::json!({ "settings": legacy }),
+        ];
+        for (index, document) in documents.into_iter().enumerate() {
+            let source = directory.join(format!("Legacy-{index}.json"));
+            fs::write(&source, serde_json::to_vec(&document).unwrap()).unwrap();
+            let imported = store.import(&source).unwrap();
+            assert_eq!(imported.settings.bands.len(), 6);
+            assert_eq!(imported.settings.bands[4], bands[8]);
+            assert_eq!(imported.settings.bands[5], bands[9]);
+            assert_eq!(imported.settings.solo, Some(5));
+            assert_eq!(imported.settings.trim_db, -3.0);
+            assert!(!imported.settings.auto_gain);
+            assert!(!imported.settings.limiter);
+            assert_eq!(imported.settings.analyze, super::super::eq::Analysis::Post);
+        }
+        assert_eq!(store.list().len(), 3);
+        fs::remove_dir_all(&directory).ok();
+    }
+
+    #[test]
+    fn invalid_band_counts_are_rejected_in_every_preset_envelope() {
+        for count in [0, 5, 7, 9, 11] {
+            let settings = serde_json::json!({ "bands": vec![Band::default(); count] });
+            let documents = [
+                settings.clone(),
+                serde_json::json!({ "name": "Invalid", "settings": settings.clone() }),
+                serde_json::json!({ "settings": settings }),
+            ];
+            for document in documents {
+                assert!(read_settings(&document.to_string()).is_none(), "accepted {count} bands");
+            }
+        }
     }
 
     #[test]

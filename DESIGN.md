@@ -66,7 +66,7 @@ theme and user `[font]` tokens. At the owner's current 14 px base:
 | subtitle | 15 px | band controls |
 | title | 16 px | product name |
 
-The 520×620 reference composition and pointer mapping scale with the font base.
+The 520×596 reference composition and pointer mapping scale with the font base.
 Per-token overrides retain the shell's exact rounded sizes. Spacing stays on a
 4 px rhythm; larger type receives larger controls, not clipped old rectangles.
 
@@ -97,6 +97,10 @@ The selected filter gets visual emphasis on the graph; the analyzer remains
 real measured audio. The inspector owns precision adjustments. Presets, master
 volume and EQ trim remain distinct rows; secondary settings stay in menus.
 No extra meters, animated decoration or competing copies of settings.
+
+Four direct modes (Flat, Bass, Voice, Night) and five direct filter-type choices
+replace routine menu navigation. The graph has six points. Static explanatory
+captions are omitted; units and values remain in their controls.
 
 ## OurMixer
 

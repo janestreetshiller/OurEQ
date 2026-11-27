@@ -1,6 +1,6 @@
 //! The drop-down content: one quiet card that reads like the rest of the bar.
 //!
-//! The curve and the ten nodes are always visible, and only the band being
+//! The curve and six nodes are always visible, and only the band being
 //! touched gets its values printed. Everything that is not used every minute —
 //! presets, outputs, the analyzer side, compare, undo — lives in a menu.
 
@@ -25,7 +25,7 @@ use std::path::PathBuf;
 // Reference geometry at the Date menu's 14px body size. The shell scales the
 // surface and input together when the user's typography changes.
 pub const WIDTH: f32 = 520.0;
-pub const HEIGHT: f32 = 620.0;
+pub const HEIGHT: f32 = 596.0;
 const PAD_X: f32 = 16.0;
 const PAD_Y: f32 = 12.0;
 const DB_SPAN: f32 = 18.0;
@@ -52,6 +52,7 @@ const GRID_DB_LABELS: [f32; 5] = [12.0, 6.0, 0.0, -6.0, -12.0];
 const SWITCH_WIDTH: f32 = 42.0;
 const MENU_WIDTH: f32 = 330.0;
 const MENU_ROW: f32 = 30.0;
+const QUICK_MODES: [(usize, &str); 4] = [(0, "Flat"), (1, "Bass"), (2, "Voice"), (5, "Night")];
 
 /// One type scale for the whole panel. Nothing is set outside it.
 ///
@@ -192,8 +193,8 @@ fn layout(rect: Rect) -> Layout {
         vec2(inner.width(), 32.0),
     );
     let readout = Rect::from_min_size(
-        pos2(inner.left(), strip.top() - 10.0 - 110.0),
-        vec2(inner.width(), 110.0),
+        pos2(inner.left(), strip.top() - 10.0 - 86.0),
+        vec2(inner.width(), 86.0),
     );
     let graph = Rect::from_min_max(
         pos2(inner.left(), sub.bottom() + 12.0),
@@ -371,7 +372,6 @@ enum Menu {
     None,
     Presets,
     More,
-    Kind,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -1057,15 +1057,35 @@ impl OurEq {
     fn readout_rects(&self, layout: Layout) -> (Rect, Rect, Rect) {
         let row = layout.readout;
         let pill = Rect::from_min_size(pos2(row.left() + 10.0, row.top() + 8.0), vec2(32.0, 24.0));
-        let kind = Rect::from_min_size(
-            pos2(pill.right() + 8.0, pill.top()),
-            vec2(140.0, 24.0),
-        );
         let solo = Rect::from_min_size(
             pos2(row.right() - 66.0, pill.top()),
             vec2(56.0, 24.0),
         );
+        let kind = Rect::from_min_max(
+            pos2(pill.right() + 8.0, pill.top()),
+            pos2(solo.left() - 8.0, pill.bottom()),
+        );
         (pill, kind, solo)
+    }
+
+    fn kind_slots(&self, layout: Layout) -> [Rect; 5] {
+        let (_, row, _) = self.readout_rects(layout);
+        let width = (row.width() - 12.0) / 5.0;
+        std::array::from_fn(|index| Rect::from_min_size(
+            row.min + vec2(index as f32 * (width + 3.0), 0.0),
+            vec2(width, row.height()),
+        ))
+    }
+
+    fn mode_slots(layout: Layout) -> [Rect; 4] {
+        std::array::from_fn(|index| Rect::from_min_size(
+            layout.preset.min + vec2(index as f32 * 64.0, 0.0),
+            vec2(60.0, layout.preset.height()),
+        ))
+    }
+
+    fn preset_button(layout: Layout) -> Rect {
+        Rect::from_min_max(layout.preset.min + vec2(264.0, 0.0), layout.preset.max)
     }
 
     fn strip_slots(&self, layout: Layout) -> Vec<Rect> {
@@ -1280,10 +1300,9 @@ impl OurEq {
 
         if clicked && let Some(position) = pointer {
             if layout.readout.contains(position) {
-                let (_, kind, solo) = self.readout_rects(layout);
-                if kind.contains(position) {
-                    self.menu = Menu::Kind;
-                    self.menu_fresh = true;
+                let (_, _, solo) = self.readout_rects(layout);
+                if let Some(index) = self.kind_slots(layout).iter().position(|slot| slot.contains(position)) {
+                    self.perform(Choice::SetKind(BandKind::ALL[index]));
                 } else if solo.contains(position) {
                     self.perform(Choice::ToggleSolo(self.selected));
                 }
@@ -1291,7 +1310,9 @@ impl OurEq {
             if layout.mute.contains(position) {
                 self.toggle_mute();
             }
-            if layout.preset.contains(position) {
+            if let Some(index) = Self::mode_slots(layout).iter().position(|slot| slot.contains(position)) {
+                self.apply_preset(QUICK_MODES[index].0);
+            } else if Self::preset_button(layout).contains(position) {
                 self.menu = Menu::Presets;
                 self.menu_fresh = true;
             }
@@ -1590,17 +1611,6 @@ impl OurEq {
                 rows.push(row(Choice::ResetShape, "Reset the shape", Some("R"), false, true));
                 rows.push(row(Choice::Help, "Keys", Some("?"), false, true));
             }
-            Menu::Kind => {
-                for kind in BandKind::ALL {
-                    rows.push(row(
-                        Choice::SetKind(kind),
-                        kind.label(),
-                        Some(kind.short_label()),
-                        self.settings.bands[self.selected].kind == kind,
-                        true,
-                    ));
-                }
-            }
             Menu::None => {}
         }
         rows
@@ -1626,13 +1636,6 @@ impl OurEq {
                 layout.card.right() - 8.0 - MENU_WIDTH,
                 layout.header.bottom() + 4.0,
             ),
-            Menu::Kind => {
-                let (_, kind, _) = self.readout_rects(layout);
-                (
-                    (kind.left() - 40.0).max(layout.card.left() + 8.0),
-                    kind.bottom() + 6.0,
-                )
-            }
             Menu::None => (layout.card.left(), layout.card.top()),
         };
         let left = left.min(layout.card.right() - MENU_WIDTH - 8.0);
@@ -2029,7 +2032,7 @@ impl OurEq {
             painter.text(
                 pos2(layout.sub.right(), layout.sub.center().y),
                 Align2::RIGHT_CENTER,
-                self.spotify.volume.map(|level| format!("Spotify · source {level}%")).unwrap_or_else(|| "Spotify · source —".into()),
+                self.spotify.volume.map(|level| format!("Spotify {level}%")).unwrap_or_else(|| "Spotify —".into()),
                 ui_font(scale::MICRO),
                 theme.accent,
             );
@@ -2375,18 +2378,26 @@ impl OurEq {
         let ui_font = |size| ui_font(theme.font_size(size));
         let medium_font = |size| medium_font(theme.font_size(size));
         let mut band = self.settings.bands[self.selected];
-        let (pill, kind, solo) = self.readout_rects(layout);
+        let (pill, _, solo) = self.readout_rects(layout);
         painter.line_segment([layout.readout.left_top(), layout.readout.right_top()], Stroke::new(1.0_f32, alpha(theme.foreground, 0.08)));
         painter.text(pill.center(), Align2::CENTER_CENTER, format!("{:02}", self.selected + 1), medium_font(scale::BODY), theme.accent);
-        let hovered = pointer.is_some_and(|position| kind.contains(position));
-        painter.rect_filled(kind, Rounding::ZERO, alpha(theme.foreground, if hovered { 0.09 } else { 0.04 }));
-        painter.text(pos2(kind.left() + 8.0, kind.center().y), Align2::LEFT_CENTER, band.kind.label(), ui_font(scale::BODY), theme.foreground);
-        painter.text(pos2(kind.right() - 8.0, kind.center().y), Align2::RIGHT_CENTER, "▾", ui_font(scale::LABEL), theme.muted);
+        for (slot, kind) in self.kind_slots(layout).into_iter().zip(BandKind::ALL) {
+            let selected = band.kind == kind;
+            let hovered = pointer.is_some_and(|position| slot.contains(position));
+            painter.rect_filled(slot, Rounding::ZERO, alpha(
+                if selected { theme.accent } else { theme.foreground },
+                if selected { 0.15 } else if hovered { 0.08 } else { 0.025 },
+            ));
+            painter.text(slot.center(), Align2::CENTER_CENTER, kind.short_label(),
+                ui_font(scale::BODY), if selected { theme.accent } else { theme.muted });
+            ui.interact(slot, ui.id().with(("filter-kind", kind.short_label())), egui::Sense::hover())
+                .on_hover_text(kind.label());
+        }
         let soloed = self.settings.solo == Some(self.selected);
         painter.rect_filled(solo, Rounding::ZERO, if soloed { theme.accent } else { alpha(theme.foreground, 0.04) });
         painter.text(solo.center(), Align2::CENTER_CENTER, "SOLO", medium_font(scale::LABEL), if soloed { theme.background } else { theme.muted });
         let fields = Self::inspector_fields(layout);
-        for (field, label) in fields.iter().zip(["FREQUENCY · Hz", "GAIN · dB", "Q"]) {
+        for (field, label) in fields.iter().zip(["Hz", "dB", "Q"]) {
             painter.text(pos2(field.left(), field.top() - 5.0), Align2::LEFT_BOTTOM, label, ui_font(scale::LABEL), theme.muted);
         }
         let enabled = self.menu == Menu::None && !self.show_help;
@@ -2425,15 +2436,6 @@ impl OurEq {
             self.settings.bands[self.selected] = band;
             self.commit(!finished);
         }
-        let guidance = match band.kind {
-            BandKind::Peaking => format!("Width {:.2} oct · higher Q narrows", band.bandwidth_octaves().unwrap_or(0.0)),
-            BandKind::LowShelf | BandKind::HighShelf => "Shelf slope · higher Q steepens".into(),
-            BandKind::LowPass | BandKind::HighPass => "12 dB/oct · Q controls resonance".into(),
-        };
-        painter.text(
-            pos2(layout.readout.left() + 10.0, layout.readout.bottom() - 9.0),
-            Align2::LEFT_BOTTOM, guidance, ui_font(scale::LABEL), theme.muted,
-        );
     }
 
     fn draw_strip(&self, painter: &egui::Painter, layout: Layout, pointer: Option<Pos2>) {
@@ -2498,15 +2500,18 @@ impl OurEq {
     fn draw_preset_row(&self, painter: &egui::Painter, layout: Layout, pointer: Option<Pos2>) {
         let theme = &self.theme;
         let ui_font = |size| ui_font(theme.font_size(size));
-        let row = layout.preset;
-        painter.text(
-            pos2(row.left(), row.center().y),
-            Align2::LEFT_CENTER,
-            "PRESET",
-            ui_font(scale::LABEL),
-            alpha(theme.muted, 0.65),
-        );
-        let button = Rect::from_min_max(pos2(row.left() + 64.0, row.top()), row.max);
+        for (slot, (index, label)) in Self::mode_slots(layout).into_iter().zip(QUICK_MODES) {
+            let selected = self.preset_name.as_deref() == Some(self.presets[index].name.as_str())
+                && !self.is_dirty();
+            let hovered = pointer.is_some_and(|position| slot.contains(position));
+            painter.rect_filled(slot, Rounding::ZERO, alpha(
+                if selected { theme.accent } else { theme.foreground },
+                if selected { 0.15 } else if hovered { 0.08 } else { 0.035 },
+            ));
+            painter.text(slot.center(), Align2::CENTER_CENTER, label, ui_font(scale::BODY),
+                if selected { theme.accent } else { theme.foreground });
+        }
+        let button = Self::preset_button(layout);
         let hovered = pointer.is_some_and(|position| button.contains(position));
         painter.rect_filled(
             button,
@@ -2999,13 +3004,12 @@ pub fn snapshot(settings: EqSettings, view: &str, path: &std::path::Path) -> Res
                 .find(|preset| preset.name == "Headphones")
                 .ok_or("no built-in preset to draw")?;
             app.settings = preset.settings;
-            app.selected = 6;
+            app.selected = 4;
             app.settings.bands[2].gain_db = 10.0;
             app.preset_name = None;
             app.preset_snapshot = None;
             app.spotify_polled = f64::MAX;
         }
-        "kinds" => app.menu = Menu::Kind,
         "keys" => app.show_help = true,
         "shaped" => {
             let preset = builtin_presets()
@@ -3013,7 +3017,7 @@ pub fn snapshot(settings: EqSettings, view: &str, path: &std::path::Path) -> Res
                 .find(|preset| preset.name == "Headphones")
                 .ok_or("no built-in preset to draw")?;
             app.settings = preset.settings;
-            app.selected = 6;
+            app.selected = 4;
             app.preset_name = Some(preset.name);
             app.preset_snapshot = Some(preset.settings);
             app.show_help = false;
@@ -3365,7 +3369,11 @@ mod tests {
         let ctx = egui::Context::default();
         install_fonts(&ctx);
         apply_style(&ctx);
-        let app = OurEq::new(None, EqSettings::flat(), None);
+        let mut app = OurEq::new(None, EqSettings::flat(), None);
+        // Interaction fixtures own their device state, not the host's mixer.
+        app.volume_polled = f64::MAX;
+        app.spotify_polled = f64::MAX;
+        app.devices_refreshed = f64::MAX;
         (ctx, app)
     }
 
@@ -3374,7 +3382,8 @@ mod tests {
         let (ctx, mut app) = ready();
         let layout = layout(Rect::from_min_size(pos2(0.0, 0.0), vec2(WIDTH, HEIGHT)));
         let mut time = 1.0;
-        click(&ctx, &mut app, layout.preset.center().x, layout.preset.center().y, &mut time);
+        let button = OurEq::preset_button(layout);
+        click(&ctx, &mut app, button.center().x, button.center().y, &mut time);
         assert_eq!(app.menu, Menu::Presets);
         // The click that opened the menu must not also land on a row.
         assert!(app.text_entry == TextEntry::None);
@@ -3386,7 +3395,8 @@ mod tests {
         let (ctx, mut app) = ready();
         let layout = layout(Rect::from_min_size(pos2(0.0, 0.0), vec2(WIDTH, HEIGHT)));
         let mut time = 1.0;
-        click(&ctx, &mut app, layout.preset.center().x, layout.preset.center().y, &mut time);
+        let button = OurEq::preset_button(layout);
+        click(&ctx, &mut app, button.center().x, button.center().y, &mut time);
         frame(&ctx, &mut app, vec![], time + 0.05);
         let row = app
             .menu_rows_drawn
@@ -3505,22 +3515,34 @@ mod tests {
     }
 
     #[test]
-    fn the_kind_menu_changes_the_node_type() {
+    fn filter_choices_change_type_without_opening_a_menu() {
         let (ctx, mut app) = ready();
         let layout = layout(Rect::from_min_size(pos2(0.0, 0.0), vec2(WIDTH, HEIGHT)));
         let mut time = 1.0;
-        let (_, kind, _) = app.readout_rects(layout);
-        click(&ctx, &mut app, kind.center().x, kind.center().y, &mut time);
-        assert_eq!(app.menu, Menu::Kind);
-        frame(&ctx, &mut app, vec![], time + 0.05);
-        let low_pass = app
-            .menu_rows_drawn
-            .iter()
-            .find(|(_, label)| label == "Low pass")
-            .map(|(rect, _)| *rect)
-            .expect("a Low pass row");
-        click(&ctx, &mut app, low_pass.center().x, low_pass.center().y, &mut time);
-        assert_eq!(app.settings.bands[app.selected].kind, BandKind::LowPass);
+        for (slot, kind) in app.kind_slots(layout).into_iter().zip(BandKind::ALL) {
+            click(&ctx, &mut app, slot.center().x, slot.center().y, &mut time);
+            assert_eq!(app.settings.bands[app.selected].kind, kind);
+            assert_eq!(app.menu, Menu::None);
+        }
+    }
+
+    #[test]
+    fn quick_modes_apply_in_one_click_without_changing_master_gain() {
+        let (ctx, mut app) = ready();
+        let layout = layout(Rect::from_min_size(pos2(0.0, 0.0), vec2(WIDTH, HEIGHT)));
+        app.volume = 0.31;
+        app.muted = true;
+        app.settings.auto_gain = false;
+        let mut time = 1.0;
+        for (slot, (index, _)) in OurEq::mode_slots(layout).into_iter().zip(QUICK_MODES) {
+            click(&ctx, &mut app, slot.center().x, slot.center().y, &mut time);
+            assert_eq!(app.settings.bands, app.presets[index].settings.bands);
+            assert_eq!(app.preset_name.as_deref(), Some(app.presets[index].name.as_str()));
+            assert_eq!(app.menu, Menu::None);
+            assert!(!app.settings.auto_gain);
+            assert_eq!(app.volume, 0.31);
+            assert!(app.muted);
+        }
     }
 
     #[test]
@@ -3594,7 +3616,6 @@ mod tests {
         assert!(layout.mute.right() <= layout.mixer.right());
         assert!(layout.mute.top() >= layout.mixer.top());
         assert!(layout.mute.bottom() <= layout.mixer.bottom());
-        assert!(layout.readout.height() >= 100.0, "editable inspector needs two rows");
         let fields = OurEq::inspector_fields(layout);
         assert!(fields.iter().all(|field| layout.readout.contains_rect(*field)));
         assert!(fields.windows(2).all(|pair| pair[0].right() < pair[1].left()));
