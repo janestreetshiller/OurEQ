@@ -12,6 +12,22 @@ change the loudness.
 boosted shape needs, and `AUTO` prints the cut auto gain is applying. They are
 labelled apart and live apart.
 
+## Cautious volume
+
+The output must never be louder because of something the application did, and
+must never jump. The rules, in order:
+
+1. A device whose level cannot be read is not taken over at all.
+2. The mixer is set to the device's level *before* the device is opened to
+   unity; a failure at either step puts the device back as it was.
+3. Every change walks to its target in 2% steps. No single command moves the
+   output by more than that.
+4. Relative steps are measured against the live mixer, never a cached state.
+5. A fader is grabbed, not jumped: a press away from the cap changes nothing
+   until the pointer moves.
+6. Quitting carries the mute state; it never unmutes into sound.
+7. The limiter and auto gain can only cut; the curve cannot clip itself.
+
 ## Squared chrome
 
 Cards, menus, buttons, switches, fader caps and the bar mark are square. The

@@ -361,8 +361,13 @@ enum TextEntry {
 enum Drag {
     Move(usize),
     Q(usize),
-    Trim,
-    Volume,
+    /// Output gain drag: the offset between the value and the pointer at the
+    /// moment of the press, so the fader slides where it was grabbed instead of
+    /// jumping to a clicked position.
+    Trim(f32),
+    /// Mixer drag, with the same grab offset. A click away from the cap must
+    /// never jump the output.
+    Volume(f32),
     Reorder(usize),
 }
 
@@ -527,6 +532,15 @@ impl OurEq {
     /// wheel all land here.
     pub fn set_output_level(&mut self, level: f32) {
         self.set_volume(level);
+        self.flush_volume();
+    }
+
+    /// Move the mixer by a relative step. The live level is the reference, not
+    /// a cached number: a stale cache must never turn one notch into a jump.
+    pub fn step_output_level(&mut self, percent: f32) {
+        let live = audio::output_volume().unwrap_or(self.volume);
+        let next = (live + percent / 100.0).clamp(0.0, 1.0);
+        self.set_volume(next);
         self.flush_volume();
     }
 
@@ -1000,6 +1014,7 @@ impl OurEq {
         }
         let pointer = ctx.input(|input| input.pointer.hover_pos());
         let clicked = ctx.input(|input| input.pointer.primary_clicked());
+        let pressed = ctx.input(|input| input.pointer.primary_pressed());
         let double = ctx.input(|input| {
             input
                 .pointer
@@ -1115,26 +1130,27 @@ impl OurEq {
             self.commit(true);
             self.wheel_note = Some((index, self.now() + 1.4));
         }
-        if let Some(Drag::Trim) = self.drag
+        if let Some(Drag::Trim(offset)) = self.drag
             && let Some(position) = pointer
             && ctx.input(|input| input.pointer.primary_down())
         {
             let ratio =
                 ((position.x - layout.trim.left()) / layout.trim.width()).clamp(0.0, 1.0);
-            self.settings.trim_db = snap::gain(ratio * 2.0 * TRIM_LIMIT - TRIM_LIMIT, fine);
+            let db = (ratio + offset) * 2.0 * TRIM_LIMIT - TRIM_LIMIT;
+            let db = db.clamp(-TRIM_LIMIT, TRIM_LIMIT);
+            self.settings.trim_db = snap::gain(db, fine);
             self.commit(true);
         }
-        if let Some(Drag::Volume) = self.drag
+        if let Some(Drag::Volume(offset)) = self.drag
             && let Some(position) = pointer
             && ctx.input(|input| input.pointer.primary_down())
         {
-            let ratio = ((position.x - layout.volume.left()) / layout.volume.width())
-                .clamp(0.0, 1.0);
-            self.set_volume(ratio);
+            let ratio = (position.x - layout.volume.left()) / layout.volume.width();
+            self.set_volume(ratio + offset);
         }
 
         let slots = self.strip_slots(layout);
-        if ctx.input(|input| input.pointer.primary_pressed())
+        if pressed
             && let Some(position) = pointer
         {
             for (index, slot) in slots.iter().enumerate() {
@@ -1144,15 +1160,18 @@ impl OurEq {
                 }
             }
             // Faders start taking the pointer on press, not on release: a drag
-            // that began on release would end in the same frame.
+            // that began on release would end in the same frame. The grab
+            // offset means a press away from the cap does not change the value;
+            // only moving the pointer does.
             if layout.trim.expand2(vec2(8.0, 10.0)).contains(position) {
-                self.drag = Some(Drag::Trim);
+                let ratio =
+                    ((position.x - layout.trim.left()) / layout.trim.width()).clamp(0.0, 1.0);
+                let value = (self.settings.trim_db + TRIM_LIMIT) / (2.0 * TRIM_LIMIT);
+                self.drag = Some(Drag::Trim(value - ratio));
             }
             if layout.volume.expand2(vec2(8.0, 10.0)).contains(position) {
-                self.drag = Some(Drag::Volume);
-                let ratio = ((position.x - layout.volume.left()) / layout.volume.width())
-                    .clamp(0.0, 1.0);
-                self.set_volume(ratio);
+                let ratio = (position.x - layout.volume.left()) / layout.volume.width();
+                self.drag = Some(Drag::Volume(self.volume - ratio));
             }
         }
         if let Some(Drag::Reorder(from)) = self.drag
@@ -1168,7 +1187,7 @@ impl OurEq {
         }
 
         if ctx.input(|input| input.pointer.any_released()) {
-            if self.drag == Some(Drag::Volume) {
+            if matches!(self.drag, Some(Drag::Volume(_))) {
                 self.flush_volume();
             }
             self.drag = None;
@@ -2438,7 +2457,7 @@ impl OurEq {
         let cap = Rect::from_center_size(
             pos2(track.left() + track.width() * ratio, track.center().y),
             vec2(
-                if handle || self.drag == Some(Drag::Volume) {
+                if handle || matches!(self.drag, Some(Drag::Volume(_))) {
                     7.0
                 } else {
                     6.0
@@ -2518,7 +2537,7 @@ impl OurEq {
         let cap = Rect::from_center_size(
             pos2(track.left() + track.width() * ratio, track.center().y),
             vec2(
-                if handle || self.drag == Some(Drag::Trim) {
+                if handle || matches!(self.drag, Some(Drag::Trim(_))) {
                     7.0
                 } else {
                     6.0
@@ -2691,7 +2710,7 @@ impl OurEq {
         // hardware knob all land on the same sink this fader reads.
         if self.engine.is_some() && now - self.volume_polled > 0.5 {
             self.volume_polled = now;
-            if self.drag != Some(Drag::Volume)
+            if !matches!(self.drag, Some(Drag::Volume(_)))
                 && let Some(level) = audio::output_volume()
             {
                 self.volume = level;
@@ -2705,11 +2724,19 @@ impl OurEq {
             // and an external Spotify volume change is moved into the mixer
             // once, so the panel's number is always what is actually heard.
             if self.spotify.linked()
+                && !matches!(self.drag, Some(Drag::Volume(_)))
                 && let Some(remote) = self.spotify.volume
                 && remote != soloist::UNITY_VOLUME
+                && let Some(live) = audio::output_volume()
             {
-                let level = self.volume * remote as f32 / 100.0;
-                self.set_volume(level);
+                // Only ever down, and only by the factor the source was
+                // attenuating: the product stays where it was, and the mixer
+                // (the one control the owner sees) owns the level afterwards.
+                let lowered = live * remote as f32 / 100.0;
+                if lowered < live {
+                    self.set_volume(lowered);
+                    self.flush_volume();
+                }
                 soloist::set_volume(soloist::UNITY_VOLUME);
             }
         }
@@ -3359,12 +3386,13 @@ mod tests {
     }
 
     #[test]
-    fn the_mixer_fader_sets_the_output_level() {
+    fn the_mixer_fader_slides_from_the_cap() {
         let (ctx, mut app) = ready();
         let layout = layout(Rect::from_min_size(pos2(0.0, 0.0), vec2(WIDTH, HEIGHT)));
         let mut time = 1.0;
+        app.volume = 0.5;
         let track = layout.volume;
-        let start = pos2(track.left() + track.width() * 0.2, track.center().y);
+        let start = pos2(track.left() + track.width() * 0.5, track.center().y);
         let target = pos2(track.left() + track.width() * 0.8, track.center().y);
         frame(&ctx, &mut app, vec![move_to(start.x, start.y)], time);
         time += 0.05;
@@ -3381,6 +3409,37 @@ mod tests {
     }
 
     #[test]
+    fn clicking_away_from_the_cap_does_not_jump_the_output() {
+        let (ctx, mut app) = ready();
+        let layout = layout(Rect::from_min_size(pos2(0.0, 0.0), vec2(WIDTH, HEIGHT)));
+        let mut time = 1.0;
+        app.volume = 0.35;
+        let track = layout.volume;
+        let far = pos2(track.left() + track.width() * 0.95, track.center().y);
+        frame(&ctx, &mut app, vec![move_to(far.x, far.y)], time);
+        time += 0.05;
+        frame(&ctx, &mut app, vec![button(far.x, far.y, true)], time);
+        time += 0.05;
+        frame(&ctx, &mut app, vec![], time);
+        assert!(
+            (app.volume - 0.35).abs() < 1e-4,
+            "a click away from the cap jumped the level to {}",
+            app.volume
+        );
+        // Moving from there slides by the distance moved, not to the pointer.
+        let shifted = pos2(far.x + track.width() * 0.1, far.y);
+        time += 0.05;
+        frame(&ctx, &mut app, vec![move_to(shifted.x, shifted.y)], time);
+        time += 0.05;
+        frame(&ctx, &mut app, vec![button(shifted.x, shifted.y, false)], time);
+        let moved = app.volume - 0.35;
+        assert!(
+            (moved - 0.1).abs() < 0.02,
+            "the fader moved {moved} instead of about 0.1"
+        );
+    }
+
+    #[test]
     fn the_mute_pill_mutes_and_the_fader_unmutes() {
         let (ctx, mut app) = ready();
         let layout = layout(Rect::from_min_size(pos2(0.0, 0.0), vec2(WIDTH, HEIGHT)));
@@ -3393,14 +3452,18 @@ mod tests {
             &mut time,
         );
         assert!(app.muted, "the mute pill did not mute");
-        // A fader move is a deliberate level: it comes back unmuted.
-        click(
-            &ctx,
-            &mut app,
-            layout.volume.center().x,
-            layout.volume.center().y,
-            &mut time,
-        );
+        // A fader move is a deliberate level: it comes back unmuted. A mere
+        // click on the track is not a move, so it leaves mute alone.
+        let track = layout.volume;
+        let cap = pos2(track.left() + track.width() * app.volume, track.center().y);
+        let target = pos2(cap.x - track.width() * 0.1, cap.y);
+        frame(&ctx, &mut app, vec![move_to(cap.x, cap.y)], time);
+        time += 0.05;
+        frame(&ctx, &mut app, vec![button(cap.x, cap.y, true)], time);
+        time += 0.05;
+        frame(&ctx, &mut app, vec![move_to(target.x, target.y)], time);
+        time += 0.05;
+        frame(&ctx, &mut app, vec![button(target.x, target.y, false)], time);
         assert!(!app.muted, "moving the fader should unmute");
     }
 

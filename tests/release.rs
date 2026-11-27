@@ -252,6 +252,19 @@ fn the_mixer_is_the_device_volume() {
     // leaves the device at 65% rather than at full scale.
     assert_eq!(lab.field(&format!("vol.{DEVICE}")), "65");
     assert_eq!(lab.field(&format!("mute.{DEVICE}")), "no");
+    // The device is only opened to unity after the mixer already carries the
+    // level: no instant of the hand-over is louder than the owner's level.
+    let log = lab.log();
+    let mixer = log
+        .find("set-sink-volume ouros_eq 31%")
+        .unwrap_or_else(|| panic!("the mixer was never set: {log:?}"));
+    let unity = log
+        .find(&format!("set-sink-volume {DEVICE} 100%"))
+        .unwrap_or_else(|| panic!("the device was never opened: {log:?}"));
+    assert!(
+        mixer < unity,
+        "the device was opened before the mixer was set: {log:?}"
+    );
     assert!(
         lab.log()
             .contains(&format!("set-sink-volume ouros_eq 65%")),
@@ -261,7 +274,46 @@ fn the_mixer_is_the_device_volume() {
 }
 
 #[test]
-fn a_mute_is_not_left_behind_on_the_device() {
+fn an_unreadable_device_level_stops_the_takeover() {
+    let mut lab = Lab::new("unreadable");
+    // No volume line for the device: `pactl get-sink-volume` fails, the way a
+    // device that just went away behaves. OurEQ must not guess.
+    lab.write_state(&format!("default={DEVICE}\nsinks={DEVICE}\nmodule=0\nmute.{DEVICE}=no\n"));
+    lab.start();
+    std::thread::sleep(Duration::from_millis(700));
+    assert!(
+        !lab.engaged(),
+        "the equalizer took a device it could not measure: {:?}",
+        lab.state()
+    );
+    assert_eq!(lab.field("default"), DEVICE);
+    assert!(
+        !lab.log().contains("set-sink-volume"),
+        "a volume was written without a measured level: {:?}",
+        lab.log()
+    );
+    if let Some(mut child) = lab.child.take() {
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+}
+
+#[test]
+fn a_volume_step_never_uses_a_stale_level() {
+    let mut lab = Lab::new("step");
+    lab.start();
+    lab.wait_for("the equalizer sink", Lab::engaged);
+    lab.wait_until_listening();
+    // 31% adopted, then one notch down is 26%, not a jump computed from a
+    // state file that still says 100%.
+    let output = lab.run(&["--volume-step", "-5"]);
+    assert!(output.status.success());
+    lab.wait_for("the stepped level", |lab| lab.field("vol.ouros_eq") == "26");
+    assert_eq!(lab.field(&format!("vol.{DEVICE}")), "100");
+}
+
+#[test]
+fn a_mute_survives_the_hand_back() {
     let mut lab = Lab::new("mute");
     lab.start();
     lab.wait_for("the equalizer sink", Lab::engaged);
@@ -277,8 +329,8 @@ fn a_mute_is_not_left_behind_on_the_device() {
     lab.wait_for("the output to be restored", Lab::released);
     assert_eq!(
         lab.field(&format!("mute.{DEVICE}")),
-        "no",
-        "quitting while muted must not leave the device silent"
+        "yes",
+        "quitting must not unmute into sound"
     );
 }
 
@@ -288,7 +340,7 @@ fn restore_cleans_up_a_session_that_died() {
     lab.prime();
     // What a killed run leaves behind: the private sink is the default.
     lab.write_state(&format!(
-        "default=ouros_eq\nsinks={DEVICE} ouros_eq\nmodule=1\n"
+        "default=ouros_eq\nsinks={DEVICE} ouros_eq\nmodule=1\nvol.{DEVICE}=31\nmute.{DEVICE}=no\n"
     ));
     let output = lab.run(&["--restore"]);
     assert!(output.status.success());
@@ -305,7 +357,7 @@ fn launching_after_a_dead_session_recovers_first() {
     lab.prime();
     fs::remove_file(lab.path("pactl.log")).ok();
     lab.write_state(&format!(
-        "default=ouros_eq\nsinks={DEVICE} ouros_eq\nmodule=1\n"
+        "default=ouros_eq\nsinks={DEVICE} ouros_eq\nmodule=1\nvol.{DEVICE}=31\nmute.{DEVICE}=no\n"
     ));
     lab.start();
     lab.wait_for("the new sink to be installed", |lab| {

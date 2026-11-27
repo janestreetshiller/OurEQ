@@ -35,8 +35,12 @@ case "${1:-}" in
     ;;
   get-sink-volume)
     level=$(sink_key vol "${2:-}")
+    if [ -z "$level" ]; then
+      echo "Failed to get sink information: No such entity" >&2
+      exit 1
+    fi
     printf 'Volume: front-left: 30000 / %s%% / -9.29 dB,   front-right: 30000 / %s%% / -9.29 dB\n' \
-      "${level:-50}" "${level:-50}"
+      "$level" "$level"
     printf '        balance 0.00\n'
     ;;
   set-sink-volume)

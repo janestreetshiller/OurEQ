@@ -160,6 +160,7 @@ sink and loads that output's profile.
                               fold or unfold a running panel; with an anchor and
                               nothing running, start with it open under the bar
     oureq --volume 65         set the mixer (the device volume) to 65%
+    oureq --volume-step -5    step it, measured against the live level
     oureq --hide              fold the panel, keep the audio running
     oureq --bypass            flip bypass without opening the panel
     oureq --quit              stop and restore the output

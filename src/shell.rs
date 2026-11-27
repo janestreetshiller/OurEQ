@@ -79,6 +79,7 @@ pub enum Command {
     Hide,
     Bypass,
     Volume(u8),
+    VolumeStep(f32),
     Quit,
 }
 
@@ -326,6 +327,9 @@ pub fn run(app: OurEq, control: Control, open: bool, anchor: Option<Anchor>) -> 
             }
             Command::Volume(percent) => {
                 sink.app.set_output_level(percent as f32 / 100.0);
+            }
+            Command::VolumeStep(percent) => {
+                sink.app.step_output_level(percent);
             }
             Command::None => {}
         }

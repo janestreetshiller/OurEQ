@@ -47,6 +47,24 @@ fn main() {
         return;
     }
 
+    if let Some(value) = argument_value(&arguments, "--volume-step") {
+        match value.trim().parse::<f32>() {
+            Ok(percent) => {
+                let percent = percent.clamp(-100.0, 100.0);
+                let message = format!("volume-step {percent}");
+                if audio::ask_running_instance(&message).is_err() {
+                    audio::step_output_volume_blocking(percent);
+                }
+                println!("volume stepped {percent:+.0}%");
+            }
+            Err(_) => {
+                eprintln!("oureq: --volume-step needs a percentage, for example -5");
+                std::process::exit(2);
+            }
+        }
+        return;
+    }
+
     if let Some(value) = argument_value(&arguments, "--volume") {
         let percent = value.trim().trim_end_matches('%').parse::<f32>();
         match percent {
@@ -54,7 +72,7 @@ fn main() {
                 let percent = percent.clamp(0.0, 100.0);
                 let message = format!("volume {}", percent.round() as u8);
                 if audio::ask_running_instance(&message).is_err() {
-                    audio::set_output_volume(percent / 100.0);
+                    audio::set_output_volume_blocking(percent / 100.0);
                 }
                 println!("volume {:.0}%", percent);
             }
@@ -211,6 +229,7 @@ fn headless_loop(control: &Control, app: &mut ui::OurEq) -> Result<(), String> {
         match control.take() {
             Command::Quit => return Ok(()),
             Command::Volume(percent) => app.set_output_level(percent as f32 / 100.0),
+            Command::VolumeStep(percent) => app.step_output_level(percent),
             Command::Bypass => app.toggle_bypass(),
             Command::Toggle(_) | Command::Hide | Command::Show(_) => {}
             Command::None => {}
@@ -275,6 +294,11 @@ fn control_socket(control: Arc<Control>) -> Result<std::path::PathBuf, ()> {
                 "volume" => {
                     if let Ok(percent) = rest.parse::<u8>() {
                         control.send(Command::Volume(percent.min(100)));
+                    }
+                }
+                "volume-step" => {
+                    if let Ok(percent) = rest.parse::<f32>() {
+                        control.send(Command::VolumeStep(percent.clamp(-100.0, 100.0)));
                     }
                 }
                 "quit" => control.send(Command::Quit),

@@ -13,8 +13,15 @@ fi
 log="${XDG_RUNTIME_DIR:-/tmp}/oureq.log"
 socket="${XDG_RUNTIME_DIR:-/tmp}/oureq.sock"
 
+# Volume is a plain sink control: never start the equalizer to turn a knob.
 for argument in "$@"; do
-  if [ "$argument" = "--bypass" ] || [ "$argument" = "--volume" ]; then
+  case "$argument" in
+    --volume|--volume-step) exec oureq "$@" ;;
+  esac
+done
+
+for argument in "$@"; do
+  if [ "$argument" = "--bypass" ]; then
     # Nothing to talk to yet: start folded, then hand over the command.
     setsid oureq --hidden >"$log" 2>&1 &
     for _ in $(seq 120); do

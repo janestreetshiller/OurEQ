@@ -56,8 +56,9 @@ BarWidget {
   // The wheel is the mixer: five points a notch, the same volume the panel's
   // fader and the system's own keys move.
   function nudgeVolume(delta) {
-    var next = Math.max(0, Math.min(100, root.volumePercent + (delta > 0 ? 5 : -5)))
-    Quickshell.execDetached(["oureq-open", "--volume", String(next)])
+    // A relative step: the application measures it against the live mixer, so
+    // a stale state file can never turn one notch into a jump.
+    Quickshell.execDetached(["oureq-open", "--volume-step", delta > 0 ? "5" : "-5"])
   }
 
   BarIconButton {
