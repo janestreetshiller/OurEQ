@@ -4,10 +4,10 @@ import Quickshell.Io
 import qs.Commons
 import qs.Ui
 
-// The equalizer lives in the bar as three faders. Clicking it drops the panel
-// down under the item; clicking again (or the panel's own click-away) folds it
-// back. Right-click bypasses without opening anything. The mark follows the
-// state the panel publishes, so a bypass reads without opening it.
+// OurEQ lives in the bar as three faders. Clicking drops the panel down under
+// the item; clicking again folds it. Right-click bypasses without opening
+// anything. The mark takes its colour from the bar button itself, so it reads
+// like every other mark on the bar and dims when the equalizer is off.
 BarWidget {
   id: root
   moduleName: "oureq.bar"
@@ -21,18 +21,10 @@ BarWidget {
     }
   }
 
-  readonly property color foreground: (root.bar && root.bar.barForeground)
-    ? root.bar.barForeground
-    : "#f5f5f7"
-  readonly property color markColor: (root.shaping || root.open)
-    ? foreground
-    : Qt.darker(foreground, 1.7)
   readonly property bool open: state.open === true
   readonly property bool running: state.engine === true
   readonly property bool bypassed: state.bypass === true
   readonly property bool shaping: running && !bypassed
-  // Open and shaping read as the bar's foreground; a bypassed or stopped
-  // equalizer sits back the way a dimmed bar mark does.
 
   implicitWidth: button.implicitWidth
   implicitHeight: button.implicitHeight
@@ -67,19 +59,20 @@ BarWidget {
     tooltipText: "OurEQ — " + (root.bypassed ? "bypassed" : root.shaping ? "on" : "off")
     iconComponent: Component {
       Item {
-        implicitWidth: 15
-        implicitHeight: 15
+        implicitWidth: 16
+        implicitHeight: 16
 
-        // Three faders: a low shelf, a peak and a high shelf, which is exactly
-        // what the panel draws.
-        Rectangle { x: 2.5; y: 2; width: 1; height: 11; color: root.markColor; opacity: root.shaping ? 0.55 : 0.4 }
-        Rectangle { x: 7; y: 2; width: 1; height: 11; color: root.markColor; opacity: root.shaping ? 0.55 : 0.4 }
-        Rectangle { x: 11.5; y: 2; width: 1; height: 11; color: root.markColor; opacity: root.shaping ? 0.55 : 0.4 }
-        Rectangle { x: 1; y: 9; width: 4; height: 2; color: root.markColor }
-        Rectangle { x: 5.5; y: 4; width: 4; height: 2; color: root.markColor }
-        Rectangle { x: 10; y: 7; width: 4; height: 2; color: root.markColor }
+        // Three faders: a low shelf, a peak and a high shelf, which is what
+        // the panel draws. The handles sit at the heights the response has.
+        Rectangle { x: 2; y: 2; width: 1.5; height: 12; radius: 0.75; color: button.foreground; opacity: 0.5 }
+        Rectangle { x: 7.25; y: 2; width: 1.5; height: 12; radius: 0.75; color: button.foreground; opacity: 0.5 }
+        Rectangle { x: 12.5; y: 2; width: 1.5; height: 12; radius: 0.75; color: button.foreground; opacity: 0.5 }
+        Rectangle { x: 0.5; y: 10; width: 4.5; height: 2.5; radius: 1.25; color: button.foreground }
+        Rectangle { x: 5.75; y: 5; width: 4.5; height: 2.5; radius: 1.25; color: button.foreground }
+        Rectangle { x: 11; y: 7.5; width: 4.5; height: 2.5; radius: 1.25; color: button.foreground }
       }
     }
+    opacity: root.shaping || root.open ? 1.0 : 0.55
     onPressed: function(buttonCode) {
       if (buttonCode === Qt.RightButton) root.bypass()
       else root.toggle()
