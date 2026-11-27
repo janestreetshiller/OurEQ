@@ -26,8 +26,11 @@ The picker for where the panel goes is the bar item itself: the widget sends its
 own screen rectangle with `--toggle --at x,y,w,h,screen`, and the application
 clamps the surface under it. The panel is 400×464 logical pixels, sized for a
 readable curve, the band strip, the mixer and one row of secondary controls,
-and redraws at 60 frames a second while it is open. Folded, it idles on the
-state-write tick instead of drawing
+and redraws at 60 frames a second while it is open. The frame is rasterised in
+horizontal bands across the machine's cores, so a hi-dpi 800×928 buffer keeps
+its budget; `oure q --bench` prints the panel's frame cost and ceiling on the
+machine it runs on. Folded, it idles on the state-write tick instead of
+drawing
 
 ## The mixer
 
@@ -110,7 +113,9 @@ flat, bypassed shape is sample-identical by capture.
   20 Hz to 20 kHz, with band edges at the geometric means between them. A 1 kHz
   tone lights the 1 kHz band.
 - Each FFT bin belongs to exactly one band and band power is summed, not
-  peak-picked. A 8192-point Hann window gives a 171 ms frame at 48 kHz.
+  peak-picked. An 8192-point Hann window with a 1024-sample hop gives a ~43 Hz
+  update at a 44.1 kHz output, so the bars move at UI speed instead of in
+  186 ms steps.
 - Levels are **dBFS RMS**: a full-scale sine reads −3.0 dBFS, a half-scale sine
   −9.0 dBFS. The display floor is −60 dBFS and is labelled on the plot.
 - The curve grid is the same ISO third-octave series, with labels at 20, 50,
@@ -185,6 +190,7 @@ sink and loads that output's profile.
     oureq --quit              stop and restore the output
     oureq --restore           put the output back after a run that was killed
     oureq --status            print the state the bar item reads
+    oureq --bench [frames]    render the panel offscreen and print its frame cost
     oureq --headless          run the audio path with no panel
 
 State lives in `~/.local/share/oureq/session.json`; the live status the bar item

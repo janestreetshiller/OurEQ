@@ -28,7 +28,9 @@ pub const DEFAULT_CHANNELS: usize = 2;
 const DESCRIPTION: &str = "OurEQ";
 const LATENCY_MS: u32 = 20;
 const BLOCK_FRAMES: usize = 480;
-const PUBLISH: Duration = Duration::from_millis(33);
+/// The UI reads a fresh analyzer and meter frame at about 60 Hz; without this
+/// the panel would draw the same spectrum twice or three times.
+const PUBLISH: Duration = Duration::from_millis(12);
 const CLIP_HOLD: Duration = Duration::from_millis(1200);
 
 #[derive(Clone, Debug)]

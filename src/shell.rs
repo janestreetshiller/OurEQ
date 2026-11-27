@@ -193,6 +193,9 @@ struct Sink {
     started: Instant,
     last_state_write: Instant,
     last_frame: Instant,
+    frames_drawn: u32,
+    fps_window: Instant,
+    fps: f32,
 }
 
 pub fn run(app: OurEq, control: Control, open: bool, anchor: Option<Anchor>) -> Result<(), String> {
@@ -244,6 +247,9 @@ pub fn run(app: OurEq, control: Control, open: bool, anchor: Option<Anchor>) -> 
         started: Instant::now(),
         last_state_write: Instant::now(),
         last_frame: Instant::now(),
+        frames_drawn: 0,
+        fps_window: Instant::now(),
+        fps: 0.0,
     };
 
     for global in globals.contents().clone_list() {
@@ -374,11 +380,19 @@ pub fn run(app: OurEq, control: Control, open: bool, anchor: Option<Anchor>) -> 
         if open && sink.last_frame.elapsed() >= FRAME_INTERVAL {
             frame(&mut sink);
             sink.last_frame = Instant::now();
+            sink.frames_drawn += 1;
+            let window = sink.fps_window.elapsed();
+            if window >= Duration::from_secs(1) {
+                sink.fps = sink.frames_drawn as f32 / window.as_secs_f32();
+                sink.frames_drawn = 0;
+                sink.fps_window = Instant::now();
+            }
         }
 
         if sink.last_state_write.elapsed() > Duration::from_millis(400) {
             sink.last_state_write = Instant::now();
             sink.app.refresh();
+            sink.app.set_fps(if open { sink.fps } else { 0.0 });
             sink.app.write_state(open);
         }
 
@@ -636,7 +650,10 @@ fn frame(sink: &mut Sink) {
     let primitives = context.tessellate(output.shapes, pixels_per_point);
     canvas.clear();
     canvas.scale = scale as f32;
-    canvas.draw(&primitives, textures);
+    let bands = std::thread::available_parallelism()
+        .map(|threads| threads.get().min(8))
+        .unwrap_or(1);
+    canvas.draw_parallel(&primitives, textures, bands);
 
     let Some(panel) = &mut sink.panel else { return };
     let Some(index) = panel.buffers.iter().position(ShmBuffer::is_free) else {

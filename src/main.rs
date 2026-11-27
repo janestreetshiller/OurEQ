@@ -46,6 +46,23 @@ fn main() {
         println!("{state}");
         return;
     }
+    if flag("--bench") {
+        let frames = argument_value(&arguments, "--bench")
+            .or_else(|| argument_value(&arguments, "--frames"))
+            .and_then(|value| value.parse::<u32>().ok())
+            .unwrap_or(240);
+        let settings = audio::load_settings();
+        match ui::benchmark(settings, frames, 2.0) {
+            Ok((ms, fps)) => {
+                println!("panel 2x: {ms:.2} ms/frame, {fps:.0} fps");
+            }
+            Err(error) => {
+                eprintln!("oureq: {error}");
+                std::process::exit(1);
+            }
+        }
+        return;
+    }
 
     if let Some(value) = argument_value(&arguments, "--volume-step") {
         match value.trim().parse::<f32>() {

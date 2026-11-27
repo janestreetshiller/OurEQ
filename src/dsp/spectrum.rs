@@ -28,9 +28,14 @@ pub const ISO_THIRD_OCTAVE: [f32; BAND_BINS] = [
     6_300.0, 8_000.0, 10_000.0, 12_500.0, 16_000.0, 20_000.0,
 ];
 
-const ATTACK: f32 = 0.55;
-const RELEASE: f32 = 0.16;
-const PEAK_DECAY_DB: f32 = 0.22;
+/// One transform every `HOP` samples over a `FFT_SIZE` window: an 8192-point
+/// window keeps the low third-octave bands resolvable, and a 1024-sample hop
+/// makes it move at ~43 frames a second instead of one every 186 ms. A slow
+/// attack and a gentler release keep the bars from flickering.
+const HOP: usize = FFT_SIZE / 8;
+const ATTACK: f32 = 0.45;
+const RELEASE: f32 = 0.10;
+const PEAK_DECAY_DB: f32 = 0.05;
 
 fn hann(index: usize) -> f32 {
     let phase = std::f64::consts::TAU * index as f64 / FFT_SIZE as f64;
@@ -86,7 +91,12 @@ pub struct Analyzer {
     #[allow(dead_code)]
     sample_rate: f32,
     window: Vec<f32>,
-    buffer: Vec<f32>,
+    /// A ring of the most recent `FFT_SIZE` samples; each analysis reads the
+    /// window out of it in order, so frames overlap.
+    history: Vec<f32>,
+    position: usize,
+    filled: usize,
+    since_analysis: usize,
     re: Vec<f32>,
     im: Vec<f32>,
     /// The band index for each FFT bin, so no bin is counted twice and none is
@@ -122,7 +132,10 @@ impl Analyzer {
         Self {
             sample_rate,
             window,
-            buffer: Vec::with_capacity(FFT_SIZE),
+            history: vec![0.0; FFT_SIZE],
+            position: 0,
+            filled: 0,
+            since_analysis: 0,
             re: vec![0.0; FFT_SIZE],
             im: vec![0.0; FFT_SIZE],
             bin_band,
@@ -155,8 +168,11 @@ impl Analyzer {
     pub fn push(&mut self, mono: &[f32]) -> bool {
         let mut completed = false;
         for &sample in mono {
-            self.buffer.push(if sample.is_finite() { sample } else { 0.0 });
-            if self.buffer.len() == FFT_SIZE {
+            self.history[self.position] = if sample.is_finite() { sample } else { 0.0 };
+            self.position = (self.position + 1) % FFT_SIZE;
+            self.filled = (self.filled + 1).min(FFT_SIZE);
+            self.since_analysis += 1;
+            if self.filled == FFT_SIZE && self.since_analysis >= HOP {
                 self.analyse();
                 completed = true;
             }
@@ -165,11 +181,14 @@ impl Analyzer {
     }
 
     fn analyse(&mut self) {
+        // Oldest sample first, so the window lines up with the Hann taper.
+        let start = self.position;
         for index in 0..FFT_SIZE {
-            self.re[index] = self.buffer[index] * self.window[index];
+            let sample = self.history[(start + index) % FFT_SIZE];
+            self.re[index] = sample * self.window[index];
             self.im[index] = 0.0;
         }
-        self.buffer.clear();
+        self.since_analysis = 0;
         transform(&mut self.re, &mut self.im);
         let mut power = [0f32; BAND_BINS];
         for bin in 0..=FFT_SIZE / 2 {
@@ -276,6 +295,19 @@ mod tests {
             assert_eq!(found, index, "{centre} Hz lit {}", band_freq(found));
             assert!(level > -20.0, "{centre} Hz read only {level} dBFS");
         }
+    }
+
+    #[test]
+    fn the_analyzer_moves_at_ui_speed_not_window_speed() {
+        // A 1 second feed at 44.1 kHz is a 8192-sample window with a
+        // 1024-sample hop: about 36 analyses, not five.
+        let mut analyzer = Analyzer::new(44_100.0);
+        feed(&mut analyzer, 1_000.0, 0.5, 44_100);
+        assert!(
+            analyzer.frames() >= 30,
+            "only {} analyses in a second",
+            analyzer.frames()
+        );
     }
 
     #[test]

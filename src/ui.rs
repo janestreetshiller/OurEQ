@@ -430,6 +430,9 @@ pub struct OurEq {
     volume_polled: f64,
     spotify: soloist::State,
     spotify_polled: f64,
+    /// The draw rate the shell achieved over its last window; published so the
+    /// panel's smoothness can be checked from `--status`.
+    fps: f32,
     link_result: Option<Arc<Mutex<Option<Result<String, String>>>>>,
 }
 
@@ -495,6 +498,7 @@ impl OurEq {
             volume_polled: 0.0,
             spotify: soloist::State::default(),
             spotify_polled: 0.0,
+            fps: 0.0,
             link_result: None,
         }
     }
@@ -565,6 +569,10 @@ impl OurEq {
 
     /// Set the mixer from outside the panel: the bar, a script or the volume
     /// wheel all land here.
+    pub fn set_fps(&mut self, fps: f32) {
+        self.fps = fps;
+    }
+
     pub fn set_output_level(&mut self, level: f32) {
         self.set_volume(level);
         self.flush_volume();
@@ -2069,11 +2077,10 @@ impl OurEq {
                 .layout_no_wrap(label.to_string(), ui_font(scale::LABEL), Color32::WHITE)
                 .size()
                 .x;
+            let half = width / 2.0;
+            let x = x.clamp(plot.left() + half, (plot.right() - half).max(plot.left() + half));
             painter.text(
-                pos2(
-                    x.clamp(plot.left() + width / 2.0, plot.right() - width / 2.0),
-                    layout.graph.bottom() - 1.0,
-                ),
+                pos2(x, layout.graph.bottom() - 1.0),
                 Align2::CENTER_BOTTOM,
                 label,
                 ui_font(scale::LABEL),
@@ -2251,8 +2258,11 @@ impl OurEq {
                 galley = painter.layout_no_wrap(short, font, theme.foreground);
             }
             let centre = node_position(plot, band);
-            let x = (centre.x - galley.size().x / 2.0)
-                .clamp(plot.left() + 1.0, plot.right() - galley.size().x - 1.0);
+            let half = galley.size().x / 2.0;
+            let x = (centre.x - half).clamp(
+                plot.left() + 1.0,
+                (plot.right() - half - 1.0).max(plot.left() + 1.0),
+            );
             // Above the node normally; below it when the node is near the top,
             // so the chip never covers the value it is describing.
             let height = galley.size().y + 6.0;
@@ -2912,6 +2922,7 @@ impl OurEq {
             "clipping": self.frame.clipping,
             "volume": self.volume,
             "muted": self.muted,
+            "fps": self.fps.round(),
             "rate": self.engine.as_ref().map(|engine| engine.rate()).unwrap_or(audio::DEFAULT_RATE),
             "channels": self.engine.as_ref().map(|engine| engine.channels()).unwrap_or(audio::DEFAULT_CHANNELS),
             "spotify": self.spotify.linked(),
@@ -3023,7 +3034,10 @@ pub fn snapshot(settings: EqSettings, view: &str, path: &std::path::Path) -> Res
         textures.apply(&output.textures_delta);
         let primitives = ctx.tessellate(output.shapes, 1.0);
         canvas.clear();
-        canvas.draw(&primitives, &textures);
+        let bands = std::thread::available_parallelism()
+            .map(|threads| threads.get().min(8))
+            .unwrap_or(1);
+        canvas.draw_parallel(&primitives, &textures, bands);
     }
     let mut ppm = format!("P6\n{width} {height}\n255\n").into_bytes();
     for pixel in canvas.pixels.chunks_exact(4) {
@@ -3035,6 +3049,58 @@ pub fn snapshot(settings: EqSettings, view: &str, path: &std::path::Path) -> Res
         ppm.push((blue as f32 * alpha) as u8);
     }
     std::fs::write(path, ppm).map_err(|error| error.to_string())
+}
+
+/// Render the real panel offscreen at a given buffer scale, with no
+/// compositor and no audio, and report the frame cost. This is how the panel's
+/// smoothness is measured on the machine that uses it.
+pub fn benchmark(settings: EqSettings, frames: u32, scale: f32) -> Result<(f64, f64), String> {
+    let preset = builtin_presets()
+        .into_iter()
+        .find(|preset| preset.name == "Headphones")
+        .ok_or("no built-in preset to draw")?;
+    let mut app = OurEq::new(None, settings, None);
+    app.settings = preset.settings;
+    app.preset_name = Some(preset.name);
+    app.preset_snapshot = None;
+    app.just_opened = false;
+    let ctx = egui::Context::default();
+    install_fonts(&ctx);
+    apply_style(&ctx);
+    ctx.set_pixels_per_point(scale);
+    let mut textures = Textures::default();
+    let width = (WIDTH * scale) as usize;
+    let height = (HEIGHT * scale) as usize;
+    let mut canvas = Canvas::new(width, height);
+    canvas.scale = scale;
+    let bands = std::thread::available_parallelism()
+        .map(|threads| threads.get().min(8))
+        .unwrap_or(1);
+    let mut primitives = Vec::new();
+    let frames = frames.max(1);
+    let mut total = 0.0;
+    for index in 0..frames {
+        let input = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(WIDTH, HEIGHT))),
+            ..Default::default()
+        };
+        let start = std::time::Instant::now();
+        let output = ctx.run(input, |ctx| {
+            app.panel(ctx);
+        });
+        textures.apply(&output.textures_delta);
+        primitives = ctx.tessellate(output.shapes, scale);
+        canvas.clear();
+        canvas.draw_parallel(&primitives, &textures, bands);
+        let each = start.elapsed().as_secs_f64();
+        // The first frames include the font atlas upload; keep them out.
+        if index >= 3 {
+            total += each;
+        }
+    }
+    let measured = frames.saturating_sub(3).max(1) as f64;
+    let average_ms = total * 1000.0 / measured;
+    Ok((average_ms, 1000.0 / average_ms))
 }
 
 fn ease_out(t: f32) -> f32 {
@@ -3144,7 +3210,10 @@ mod tests {
             textures.apply(&output.textures_delta);
             let primitives = ctx.tessellate(output.shapes, 1.0);
             canvas.clear();
-            canvas.draw(&primitives, &textures);
+            let bands = std::thread::available_parallelism()
+                .map(|threads| threads.get().min(8))
+                .unwrap_or(1);
+            canvas.draw_parallel(&primitives, &textures, bands);
         }
         canvas
     }
@@ -3157,6 +3226,108 @@ mod tests {
             canvas.pixels[index],
             canvas.pixels[index + 3],
         ]
+    }
+
+    #[test]
+    #[ignore]
+    fn panel_frame_budget() {
+        let preset = builtin_presets()
+            .into_iter()
+            .find(|preset| preset.name == "Headphones")
+            .expect("a preset");
+        let mut app = OurEq::new(None, preset.settings, None);
+        app.preset_name = Some(preset.name);
+        app.just_opened = false;
+        let frames = 240;
+        let bands = std::thread::available_parallelism()
+            .map(|threads| threads.get().min(8))
+            .unwrap_or(1);
+        for scale in [1.0f32, 2.0] {
+        let ctx = egui::Context::default();
+        install_fonts(&ctx);
+        apply_style(&ctx);
+        let mut textures = Textures::default();
+        let mut canvas = Canvas::new((WIDTH * scale) as usize, (HEIGHT * scale) as usize);
+        canvas.scale = scale;
+        ctx.set_pixels_per_point(scale);
+        let (mut run_time, mut tess_time, mut draw_time) = (0.0, 0.0, 0.0);
+        let mut primitives = Vec::new();
+        let start = std::time::Instant::now();
+        for _ in 0..frames {
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(
+                    pos2(0.0, 0.0),
+                    vec2(WIDTH, HEIGHT),
+                )),
+                ..Default::default()
+            };
+            let before = std::time::Instant::now();
+            let output = ctx.run(input, |ctx| {
+                app.panel(ctx);
+            });
+            run_time += before.elapsed().as_secs_f64();
+            textures.apply(&output.textures_delta);
+            let before = std::time::Instant::now();
+            primitives = ctx.tessellate(output.shapes, 1.0);
+            tess_time += before.elapsed().as_secs_f64();
+            let before = std::time::Instant::now();
+            canvas.clear();
+            canvas.draw_parallel(&primitives, &textures, bands);
+            draw_time += before.elapsed().as_secs_f64();
+        }
+        let each = start.elapsed().as_secs_f64() * 1000.0 / frames as f64;
+        println!(
+            "scale {scale}: {each:.2} ms ({:.0} fps ceiling); run {:.2} ms, tessellate {:.2} ms, raster {:.2} ms",
+            1000.0 / each,
+            run_time * 1000.0 / frames as f64,
+            tess_time * 1000.0 / frames as f64,
+            draw_time * 1000.0 / frames as f64,
+        );
+        let mut single_time = 0.0;
+        for _ in 0..20 {
+            let before = std::time::Instant::now();
+            canvas.clear();
+            canvas.draw(&primitives, &textures);
+            single_time += before.elapsed().as_secs_f64();
+        }
+        println!(
+            "scale {scale}: single-thread raster {:.2} ms",
+            single_time * 1000.0 / 20.0
+        );
+        assert!(each < 16.0, "a frame costs {each:.2} ms");
+        }
+    }
+
+    #[test]
+    fn the_parallel_raster_matches_the_one_threaded_one() {
+        let mut app = OurEq::new(None, EqSettings::flat(), None);
+        app.just_opened = false;
+        let ctx = egui::Context::default();
+        install_fonts(&ctx);
+        apply_style(&ctx);
+        let mut textures = Textures::default();
+        let width = WIDTH as usize;
+        let height = HEIGHT as usize;
+        let mut primitives = Vec::new();
+        for _ in 0..3 {
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(
+                    pos2(0.0, 0.0),
+                    vec2(WIDTH, HEIGHT),
+                )),
+                ..Default::default()
+            };
+            let output = ctx.run(input, |ctx| {
+                app.panel(ctx);
+            });
+            textures.apply(&output.textures_delta);
+            primitives = ctx.tessellate(output.shapes, 1.0);
+        }
+        let mut single = Canvas::new(width, height);
+        single.draw(&primitives, &textures);
+        let mut parallel = Canvas::new(width, height);
+        parallel.draw_parallel(&primitives, &textures, 6);
+        assert_eq!(single.pixels, parallel.pixels);
     }
 
     #[test]

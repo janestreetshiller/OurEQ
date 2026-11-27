@@ -110,7 +110,60 @@ impl Canvas {
         self.pixels.fill(0);
     }
 
+    /// Rasterise the frame on one thread.
     pub fn draw(&mut self, primitives: &[ClippedPrimitive], textures: &Textures) {
+        let (width, height, scale) = (self.width, self.height, self.scale);
+        let mut target = Target {
+            pixels: &mut self.pixels,
+            width,
+            scale,
+            y0: 0,
+            y1: height,
+        };
+        target.draw(primitives, textures);
+    }
+
+    /// Rasterise the frame in horizontal bands. Every band walks the same
+    /// primitive list and clips itself to its rows, so the result is identical
+    /// to `draw` and scales with the machine's cores. The panel is a hi-dpi
+    /// surface; one core cannot keep a 800×928 buffer at 60 fps.
+    pub fn draw_parallel(&mut self, primitives: &[ClippedPrimitive], textures: &Textures, bands: usize) {
+        if bands <= 1 || self.height < 64 {
+            self.draw(primitives, textures);
+            return;
+        }
+        let (width, height, scale) = (self.width, self.height, self.scale);
+        let rows = self.height.div_ceil(bands);
+        std::thread::scope(|scope| {
+            for (index, chunk) in self.pixels.chunks_mut(rows * width * 4).enumerate() {
+                let y0 = index * rows;
+                let y1 = (y0 + rows).min(height);
+                scope.spawn(move || {
+                    let mut target = Target {
+                        pixels: chunk,
+                        width,
+                        scale,
+                        y0,
+                        y1,
+                    };
+                    target.draw(primitives, textures);
+                });
+            }
+        });
+    }
+}
+
+/// A rasteriser restricted to a band of rows, so bands can run in parallel.
+struct Target<'a> {
+    pixels: &'a mut [u8],
+    width: usize,
+    scale: f32,
+    y0: usize,
+    y1: usize,
+}
+
+impl Target<'_> {
+    fn draw(&mut self, primitives: &[ClippedPrimitive], textures: &Textures) {
         for primitive in primitives {
             match &primitive.primitive {
                 Primitive::Mesh(mesh) => {
@@ -149,9 +202,24 @@ impl Canvas {
             return;
         }
         let left = a_pos.x.min(b_pos.x).min(c_pos.x).max(clip.left()).max(0.0);
-        let right = a_pos.x.max(b_pos.x).max(c_pos.x).min(clip.right()).min(self.width as f32);
-        let top = a_pos.y.min(b_pos.y).min(c_pos.y).max(clip.top()).max(0.0);
-        let bottom = a_pos.y.max(b_pos.y).max(c_pos.y).min(clip.bottom()).min(self.height as f32);
+        let right = a_pos
+            .x
+            .max(b_pos.x)
+            .max(c_pos.x)
+            .min(clip.right())
+            .min(self.width as f32);
+        let top = a_pos
+            .y
+            .min(b_pos.y)
+            .min(c_pos.y)
+            .max(clip.top())
+            .max(self.y0 as f32);
+        let bottom = a_pos
+            .y
+            .max(b_pos.y)
+            .max(c_pos.y)
+            .min(clip.bottom())
+            .min(self.y1 as f32);
         if right <= left || bottom <= top {
             return;
         }
@@ -162,35 +230,131 @@ impl Canvas {
         let start_y = top.floor() as usize;
         let end_y = bottom.ceil() as usize;
 
+        // Each edge is a half-plane in x for a given scanline. Solving the
+        // three constraints gives the exact span of the triangle on that row,
+        // so the rasteriser never tests pixels outside it.
+        let edges = [
+            Edge::new(b_pos, c_pos, sign),
+            Edge::new(c_pos, a_pos, sign),
+            Edge::new(a_pos, b_pos, sign),
+        ];
+        let uniform = texture.is_none() && a.color == b.color && b.color == c.color;
+
         for y in start_y..end_y {
             let sample_y = y as f32 + 0.5;
-            let mut index = y * self.width + start_x;
-            for x in start_x..end_x {
-                let sample = Pos2::new(x as f32 + 0.5, sample_y);
-                let w0 = edge(b_pos, c_pos, sample) * sign;
-                let w1 = edge(c_pos, a_pos, sample) * sign;
-                let w2 = edge(a_pos, b_pos, sample) * sign;
-                if w0 >= 0.0 && w1 >= 0.0 && w2 >= 0.0 {
-                    let (w0, w1, w2) = (w0 * inverse, w1 * inverse, w2 * inverse);
-                    let mut color = [
-                        a.color.r() as f32 * w0 + b.color.r() as f32 * w1 + c.color.r() as f32 * w2,
-                        a.color.g() as f32 * w0 + b.color.g() as f32 * w1 + c.color.g() as f32 * w2,
-                        a.color.b() as f32 * w0 + b.color.b() as f32 * w1 + c.color.b() as f32 * w2,
-                        a.color.a() as f32 * w0 + b.color.a() as f32 * w1 + c.color.a() as f32 * w2,
-                    ];
-                    if let Some((pixels, width, height)) = texture {
-                        let u = a.uv.x * w0 + b.uv.x * w1 + c.uv.x * w2;
-                        let v = a.uv.y * w0 + b.uv.y * w1 + c.uv.y * w2;
-                        let texel = sample_texture(pixels, width, height, u, v);
-                        color[0] = color[0] * texel[0] / 255.0;
-                        color[1] = color[1] * texel[1] / 255.0;
-                        color[2] = color[2] * texel[2] / 255.0;
-                        color[3] = color[3] * texel[3] / 255.0;
+            let mut low = start_x as f32;
+            let mut high = end_x as f32;
+            let mut empty = false;
+            for edge in &edges {
+                match edge.span(sample_y) {
+                    Some((lo, hi)) => {
+                        low = low.max(lo);
+                        high = high.min(hi);
                     }
-                    blend(&mut self.pixels[index * 4..index * 4 + 4], color);
+                    None => {
+                        empty = true;
+                        break;
+                    }
                 }
+            }
+            if empty {
+                continue;
+            }
+            let first = low.ceil().max(start_x as f32) as usize;
+            let last = high.ceil().min(end_x as f32) as usize;
+            if last <= first {
+                continue;
+            }
+            let mut index = (y - self.y0) * self.width + first;
+            if uniform {
+                let color = [
+                    a.color.r() as f32,
+                    a.color.g() as f32,
+                    a.color.b() as f32,
+                    a.color.a() as f32,
+                ];
+                for _ in first..last {
+                    blend(&mut self.pixels[index * 4..index * 4 + 4], color);
+                    index += 1;
+                }
+                continue;
+            }
+            // Interpolate from the first covered pixel with per-pixel steps.
+            let px = first as f32 + 0.5;
+            let (mut w0, _) = edges[0].value(px, sample_y);
+            let (mut w1, _) = edges[1].value(px, sample_y);
+            let (mut w2, _) = edges[2].value(px, sample_y);
+            for _ in first..last {
+                let w0n = w0 * sign * inverse;
+                let w1n = w1 * sign * inverse;
+                let w2n = w2 * sign * inverse;
+                w0 += edges[0].step_x;
+                w1 += edges[1].step_x;
+                w2 += edges[2].step_x;
+                let mut color = [
+                    a.color.r() as f32 * w0n + b.color.r() as f32 * w1n + c.color.r() as f32 * w2n,
+                    a.color.g() as f32 * w0n + b.color.g() as f32 * w1n + c.color.g() as f32 * w2n,
+                    a.color.b() as f32 * w0n + b.color.b() as f32 * w1n + c.color.b() as f32 * w2n,
+                    a.color.a() as f32 * w0n + b.color.a() as f32 * w1n + c.color.a() as f32 * w2n,
+                ];
+                if let Some((pixels, width, height)) = texture {
+                    let u = a.uv.x * w0n + b.uv.x * w1n + c.uv.x * w2n;
+                    let v = a.uv.y * w0n + b.uv.y * w1n + c.uv.y * w2n;
+                    let texel = sample_texture(pixels, width, height, u, v);
+                    color[0] = color[0] * texel[0] / 255.0;
+                    color[1] = color[1] * texel[1] / 255.0;
+                    color[2] = color[2] * texel[2] / 255.0;
+                    color[3] = color[3] * texel[3] / 255.0;
+                }
+                blend(&mut self.pixels[index * 4..index * 4 + 4], color);
                 index += 1;
             }
+        }
+    }
+}
+
+/// One signed half-plane of a triangle, for span rasterisation.
+struct Edge {
+    /// Value at (0, 0) for the edge's own function.
+    origin: f32,
+    step_x: f32,
+    step_y: f32,
+    sign: f32,
+}
+
+impl Edge {
+    /// The edge from `p` to `q`, oriented by the triangle's winding.
+    fn new(p: Pos2, q: Pos2, sign: f32) -> Self {
+        // edge(p, q, r) = (q.x - p.x)(r.y - p.y) - (q.y - p.y)(r.x - p.x)
+        let step_x = -(q.y - p.y);
+        let step_y = q.x - p.x;
+        Self {
+            origin: step_x * (0.0 - p.x) + step_y * (0.0 - p.y),
+            step_x,
+            step_y,
+            sign,
+        }
+    }
+
+    /// The edge value and its x step (the step is constant).
+    #[inline]
+    fn value(&self, x: f32, y: f32) -> (f32, f32) {
+        (self.origin + self.step_x * x + self.step_y * y, self.step_x)
+    }
+
+    /// The x interval where this edge is inside, on one scanline.
+    fn span(&self, y: f32) -> Option<(f32, f32)> {
+        let value = self.origin + self.step_y * y;
+        let step = self.sign * self.step_x;
+        if step.abs() < 1e-6 {
+            // Parallel to the scanline: either the whole row is inside or none.
+            return (self.sign * value >= 0.0).then_some((f32::MIN, f32::MAX));
+        }
+        let boundary = -value / self.step_x;
+        if step > 0.0 {
+            Some((boundary, f32::MAX))
+        } else {
+            Some((f32::MIN, boundary))
         }
     }
 }
@@ -219,28 +383,55 @@ fn sample_texture(pixels: &[Color32], width: usize, height: usize, u: f32, v: f3
     let y0 = y0 as usize;
     let x1 = (x0 + 1).min(width - 1);
     let y1 = (y0 + 1).min(height - 1);
+    let p00 = pixels[y0 * width + x0];
+    let p10 = pixels[y0 * width + x1];
+    let p01 = pixels[y1 * width + x0];
+    let p11 = pixels[y1 * width + x1];
+    let left = [
+        p00.r() as f32,
+        p00.g() as f32,
+        p00.b() as f32,
+        p00.a() as f32,
+    ];
+    let right = [
+        p10.r() as f32,
+        p10.g() as f32,
+        p10.b() as f32,
+        p10.a() as f32,
+    ];
+    let lower_left = [
+        p01.r() as f32,
+        p01.g() as f32,
+        p01.b() as f32,
+        p01.a() as f32,
+    ];
+    let lower_right = [
+        p11.r() as f32,
+        p11.g() as f32,
+        p11.b() as f32,
+        p11.a() as f32,
+    ];
     let mut out = [0.0f32; 4];
-    for (index, channel) in out.iter_mut().enumerate() {
-        let value = |color: Color32| -> f32 {
-            match index {
-                0 => color.r() as f32,
-                1 => color.g() as f32,
-                2 => color.b() as f32,
-                _ => color.a() as f32,
-            }
-        };
-        let top = value(pixels[y0 * width + x0]) * (1.0 - fx) + value(pixels[y0 * width + x1]) * fx;
-        let bottom =
-            value(pixels[y1 * width + x0]) * (1.0 - fx) + value(pixels[y1 * width + x1]) * fx;
-        *channel = top * (1.0 - fy) + bottom * fy;
+    for channel in 0..4 {
+        let top = left[channel] * (1.0 - fx) + right[channel] * fx;
+        let bottom = lower_left[channel] * (1.0 - fx) + lower_right[channel] * fx;
+        out[channel] = top * (1.0 - fy) + bottom * fy;
     }
     out
+
 }
 
 #[inline]
 fn blend(destination: &mut [u8], source: [f32; 4]) {
     let alpha = source[3];
     if alpha <= 0.0 {
+        return;
+    }
+    if alpha >= 254.5 {
+        destination[2] = source[0].clamp(0.0, 255.0) as u8;
+        destination[1] = source[1].clamp(0.0, 255.0) as u8;
+        destination[0] = source[2].clamp(0.0, 255.0) as u8;
+        destination[3] = 255;
         return;
     }
     let keep = 1.0 - alpha / 255.0;

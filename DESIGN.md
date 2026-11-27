@@ -45,6 +45,11 @@ The panel draws at 60 fps while open, on a deadline rather than on every
 compositor event, and stops drawing when folded. The analyzer, the meter and
 the fader caps are the reason; 30 fps reads as a stutter on a hi-dpi panel.
 
+The frame is a hi-dpi buffer rasterised on the CPU. It is split into horizontal
+bands across the available cores, opaque spans are written without blending,
+triangles are filled by exact per-row spans, and the analyzer updates at ~43 Hz
+over a long window. `oureq --bench` is the receipt on the machine that runs it.
+
 ## Squared chrome
 
 Cards, menus, buttons, switches, fader caps and the bar mark are square. The
