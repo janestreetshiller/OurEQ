@@ -162,11 +162,11 @@ fn layout(rect: Rect) -> Layout {
         vec2(inner.width(), 28.0),
     );
     let strip = Rect::from_min_size(
-        pos2(inner.left(), preset.top() - 10.0 - 22.0),
+        pos2(inner.left(), preset.top() - 8.0 - 22.0),
         vec2(inner.width(), 22.0),
     );
     let readout = Rect::from_min_size(
-        pos2(inner.left(), strip.top() - 6.0 - 22.0),
+        pos2(inner.left(), strip.top() - 8.0 - 22.0),
         vec2(inner.width(), 22.0),
     );
     let graph = Rect::from_min_max(
@@ -2138,8 +2138,16 @@ impl OurEq {
             let centre = node_position(plot, band);
             let x = (centre.x - galley.size().x / 2.0)
                 .clamp(plot.left() + 1.0, plot.right() - galley.size().x - 1.0);
-            let y = (centre.y - 21.0).max(plot.top() + 1.0);
-            let chip = Rect::from_min_size(pos2(x - 5.0, y - 3.0), galley.size() + vec2(10.0, 6.0));
+            // Above the node normally; below it when the node is near the top,
+            // so the chip never covers the value it is describing.
+            let height = galley.size().y + 6.0;
+            let y = if centre.y - 24.0 < plot.top() + 1.0 {
+                centre.y + 11.0
+            } else {
+                centre.y - 24.0
+            };
+            let y = y.min(plot.bottom() - height - 1.0).max(plot.top() + 1.0);
+            let chip = Rect::from_min_size(pos2(x - 5.0, y), galley.size() + vec2(10.0, 6.0));
             painter.rect_filled(
                 chip,
                 Rounding::ZERO,
@@ -2150,7 +2158,7 @@ impl OurEq {
                 Rounding::ZERO,
                 Stroke::new(1.0_f32, alpha(theme.foreground, 0.09)),
             );
-            painter.galley(pos2(x, y), galley, theme.foreground);
+            painter.galley(pos2(x, y + 3.0), galley, theme.foreground);
         }
     }
 
@@ -2834,6 +2842,18 @@ pub fn snapshot(settings: EqSettings, view: &str, path: &std::path::Path) -> Res
             };
             app.spotify_polled = f64::MAX;
         }
+        "hover" => {
+            let preset = builtin_presets()
+                .into_iter()
+                .find(|preset| preset.name == "Headphones")
+                .ok_or("no built-in preset to draw")?;
+            app.settings = preset.settings;
+            app.selected = 6;
+            app.settings.bands[2].gain_db = 10.0;
+            app.preset_name = None;
+            app.preset_snapshot = None;
+            app.spotify_polled = f64::MAX;
+        }
         "kinds" => app.menu = Menu::Kind,
         "keys" => app.show_help = true,
         "shaped" => {
@@ -2849,6 +2869,12 @@ pub fn snapshot(settings: EqSettings, view: &str, path: &std::path::Path) -> Res
         }
         _ => {}
     }
+    // A hover view needs a pointer, not just a field: the panel derives the
+    // hovered node from the pointer every frame, the way a real one does.
+    let hover_at = (view == "hover").then(|| {
+        let layout = layout(Rect::from_min_size(pos2(0.0, 0.0), vec2(WIDTH, HEIGHT)));
+        node_position(layout.plot, &app.settings.bands[2])
+    });
     let width = WIDTH as usize;
     let height = HEIGHT as usize;
     let ctx = egui::Context::default();
@@ -2862,6 +2888,9 @@ pub fn snapshot(settings: EqSettings, view: &str, path: &std::path::Path) -> Res
                 pos2(0.0, 0.0),
                 vec2(width as f32, height as f32),
             )),
+            events: hover_at
+                .map(|position| vec![egui::Event::PointerMoved(position)])
+                .unwrap_or_default(),
             ..Default::default()
         };
         let output = ctx.run(input, |ctx| {

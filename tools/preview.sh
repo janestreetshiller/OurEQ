@@ -39,7 +39,7 @@ shot() {
 }
 
 # The panel itself, in every state it can hold.
-for view in panel shaped linked presets kinds more spotify keys; do
+for view in panel shaped linked hover presets kinds more spotify keys; do
   "$binary" --snapshot "$out/$view.ppm" --view "$view"
   shot "$view"
 done
