@@ -33,6 +33,10 @@ pub const PANEL_HEIGHT: usize = ui::HEIGHT as usize;
 const GAP_BELOW_BAR: i32 = 6;
 const SCREEN_MARGIN: i32 = 12;
 const FOLD_AFTER_LEAVING: Duration = Duration::from_millis(900);
+/// Two toggles closer together than this are one click: a bar button can
+/// report a press and a release, and a panel that folds on the second report
+/// would never stay open.
+const TOGGLE_FLOOR: Duration = Duration::from_millis(280);
 const FRAME_INTERVAL: Duration = Duration::from_millis(33);
 
 /// Where the bar item sits, in its monitor's coordinate space.
@@ -166,6 +170,10 @@ struct Sink {
     keyboard_focus: bool,
     pointer_position: Option<Pos2>,
     pointer_left_at: Option<Instant>,
+    pointer_entered: bool,
+    interacted: bool,
+    opened_at: Option<Instant>,
+    last_toggle: Option<Instant>,
     events: Vec<Event>,
     modifiers: Modifiers,
     panel: Option<Panel>,
@@ -212,6 +220,10 @@ pub fn run(app: OurEq, control: Control, open: bool, anchor: Option<Anchor>) -> 
         keyboard_focus: false,
         pointer_position: None,
         pointer_left_at: None,
+        pointer_entered: false,
+        interacted: false,
+        opened_at: None,
+        last_toggle: None,
         events: Vec::new(),
         modifiers: Modifiers::default(),
         panel: None,
@@ -264,7 +276,13 @@ pub fn run(app: OurEq, control: Control, open: bool, anchor: Option<Anchor>) -> 
         match sink.control.take() {
             Command::Quit => break,
             Command::Toggle(anchor) => {
-                if open {
+                let now = Instant::now();
+                let repeat = toggle_repeats(sink.last_toggle, now);
+                sink.last_toggle = Some(now);
+                if repeat {
+                    // The bar can deliver a press and a release for one click;
+                    // a second toggle that close is the same gesture.
+                } else if open {
                     close_panel(&mut sink);
                     open = false;
                 } else {
@@ -322,8 +340,12 @@ pub fn run(app: OurEq, control: Control, open: bool, anchor: Option<Anchor>) -> 
         }
 
         if open
+            && sink.pointer_entered
             && sink.pointer_left_at.is_some_and(|left| left.elapsed() > FOLD_AFTER_LEAVING)
             && !sink.keyboard_focus
+            && sink
+                .opened_at
+                .is_some_and(|opened| opened.elapsed() > Duration::from_millis(300))
         {
             close_panel(&mut sink);
             open = false;
@@ -470,6 +492,9 @@ fn open_panel(sink: &mut Sink) {
     sink.app.opened();
     sink.pointer_left_at = None;
     sink.keyboard_focus = false;
+    sink.pointer_entered = false;
+    sink.interacted = false;
+    sink.opened_at = Some(Instant::now());
 }
 
 fn prepare_buffers(sink: &mut Sink) {
@@ -811,6 +836,7 @@ impl Dispatch<wl_pointer::WlPointer, ()> for Sink {
                 let position = pos2(surface_x as f32, surface_y as f32);
                 state.pointer_position = Some(position);
                 state.pointer_left_at = None;
+                state.pointer_entered = true;
                 state.events.push(Event::PointerMoved(position));
             }
             wl_pointer::Event::Leave { .. } => {
@@ -830,6 +856,9 @@ impl Dispatch<wl_pointer::WlPointer, ()> for Sink {
                 };
                 let pressed =
                     matches!(button_state, WEnum::Value(wl_pointer::ButtonState::Pressed));
+                if pressed {
+                    state.interacted = true;
+                }
                 state.events.push(Event::PointerButton {
                     pos: position,
                     button,
@@ -914,9 +943,16 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for Sink {
             }
             wl_keyboard::Event::Leave { .. } => {
                 state.keyboard_focus = false;
-                // A click somewhere else takes the keyboard with it: that is the
-                // click-away gesture, and the panel folds.
-                state.fold = true;
+                // A compositor may hand a fresh layer surface the keyboard and
+                // take it back while it maps. Only a leave after the owner has
+                // actually worked in the panel is the click-away gesture.
+                if state.interacted
+                    && state
+                        .opened_at
+                        .is_some_and(|opened| opened.elapsed() > Duration::from_millis(300))
+                {
+                    state.fold = true;
+                }
             }
             wl_keyboard::Event::Modifiers {
                 mods_depressed,
@@ -980,6 +1016,10 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for Sink {
             _ => {}
         }
     }
+}
+
+fn toggle_repeats(last: Option<Instant>, now: Instant) -> bool {
+    last.is_some_and(|last| now.duration_since(last) < TOGGLE_FLOOR)
 }
 
 /// The keymap a compositor sends is NUL-terminated, and the xkb binding
@@ -1067,6 +1107,15 @@ mod tests {
             xkb::KEYMAP_COMPILE_NO_FLAGS,
         );
         assert!(compiled.is_some(), "the compositor's keymap did not compile");
+    }
+
+    #[test]
+    fn a_press_and_release_pair_is_one_toggle() {
+        let start = Instant::now();
+        assert!(!toggle_repeats(None, start));
+        assert!(toggle_repeats(Some(start), start + Duration::from_millis(60)));
+        assert!(toggle_repeats(Some(start), start + Duration::from_millis(270)));
+        assert!(!toggle_repeats(Some(start), start + Duration::from_millis(400)));
     }
 
     #[test]
