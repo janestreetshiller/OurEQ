@@ -120,15 +120,30 @@ flat, bypassed shape is sample-identical by capture.
 - **31 one-third-octave bands**, the ISO 266 / IEC 61260 preferred centres from
   20 Hz to 20 kHz, with band edges at the geometric means between them. A 1 kHz
   tone lights the 1 kHz band.
-- Each FFT bin belongs to exactly one band and band power is summed, not
-  peak-picked. An 8192-point Hann window with a 1024-sample hop gives a ~43 Hz
-  update at a 44.1 kHz output, so the bars move at UI speed instead of in
-  186 ms steps.
+- Channel **power**, not PCM averages, is combined. Out-of-phase stereo
+  therefore remains visible instead of cancelling before the analyzer.
+- Above 500 Hz, a 2048-point Hann window with a 1024-sample hop follows
+  transients promptly. Bass retains 8192-point resolution with a 2048-sample hop.
+  Power-domain smoothing uses an 8 ms attack and 150 ms release, derived from
+  the real sample rate. Bass needs more history; no playback delay is added.
 - Levels are **dBFS RMS**: a full-scale sine reads −3.0 dBFS, a half-scale sine
   −9.0 dBFS. The display floor is −60 dBFS and is labelled on the plot.
+- The analyzer fixture starts in **L/R**, with **Mix** and **M/S** one click
+  away. Paired bars have matching legends; wheel over the view buttons to cycle.
+  These display choices do not alter EQ, master gain or undo history.
+- Mix averages every channel's power. L/R uses the first stereo pair.
+  Mid = (L + R) / 2 and Side = (L − R) / 2; their powers sum to stereo mean power.
+- The phase-correlation meter uses recent, DC-removed stereo covariance:
+  +1 is mono, 0 uncorrelated and −1 opposite phase. Silence or a near-silent
+  channel has no defined coefficient and displays a dash, not a fabricated zero.
+- Bars measure the actual sound passing through the EQ, not Spotify's clock
+  or a decorative beat animation. Other playing applications belong to that mix.
 - The curve grid is the same ISO third-octave series, with labels at 20, 50,
   100, 200, 500, 1k, 2k, 5k, 10k and 20k. Gain lines are drawn every 3 dB,
   labelled every 6 dB, with 0 dB carrying more weight.
+
+Mixer and device polling runs outside the UI thread. A late read cannot undo a
+newer fader or mute change.
 
 Dragging a node snaps to octave and third-octave centres, to 0 dB and to
 half-decibel steps. `Alt` turns snapping off and resolves to a tenth of a
@@ -155,9 +170,10 @@ decode. The equalizer runs on the float mix after it; nothing is re-encoded.
   Relabeling the source or resetting its slider would not solve that constraint.
 - `Unlink Spotify` clears the key and stops the service. Playback hands back to
   whatever Spotify last used.
-- `Spotify` sits beside `OurEQ` in the header, followed by previous, play/pause
-  and next controls. Track and artist share the existing output line; the
-  physical output remains visible at its right. No extra player card or volume.
+- The header stays focused on OurEQ. Click the track line (or `⋯ → Spotify`)
+  for an orderly playback popover with previous, play/pause, next and connection
+  settings. Track and artist share the output line; the physical output remains
+  visible at its right. No permanent player controls, card or second master volume.
 - Playback comes from Soloist's local WebSocket events on one background
   worker, not blocking CLI calls during rendering. Buttons follow observed
   state, disable while a command is pending, and show command failures rather
@@ -284,7 +300,7 @@ segfaults at startup on the station.
     tools/preview.sh /tmp/oureq-shots
 
 renders the panel offscreen (`oureq --snapshot <file.ppm> --view
-panel|shaped|presets|more|spotify|keys`) and then, on a private headless
+panel|shaped|presets|more|spotify|stereo|mid-side|keys`) and then, on a private headless
 wlroots compositor, captures it as a drop-down over a window and folded again.
 
     tools/measure.sh

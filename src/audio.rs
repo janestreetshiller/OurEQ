@@ -37,10 +37,30 @@ const CLIP_HOLD: Duration = Duration::from_millis(1200);
 pub struct Frame {
     pub bands: Vec<f32>,
     pub peaks: Vec<f32>,
+    /// First stereo pair (mono duplicates L/R); calibrated dBFS RMS.
+    pub left: [f32; BAND_BINS],
+    pub right: [f32; BAND_BINS],
+    pub mid: [f32; BAND_BINS],
+    pub side: [f32; BAND_BINS],
+    /// Recent sample correlation; absent when either channel is near silence.
+    pub correlation: Option<f32>,
     pub level: f32,
     pub peak_hold: f32,
     pub clipping: bool,
     pub limiting: f32,
+}
+
+impl Frame {
+    /// Reuse the UI frame's existing storage on every publication.
+    fn update_spectrum(&mut self, analyzer: &Analyzer) {
+        self.bands.copy_from_slice(analyzer.bands());
+        self.peaks.copy_from_slice(analyzer.peaks());
+        self.left.copy_from_slice(analyzer.left());
+        self.right.copy_from_slice(analyzer.right());
+        self.mid.copy_from_slice(analyzer.mid());
+        self.side.copy_from_slice(analyzer.side());
+        self.correlation = analyzer.correlation();
+    }
 }
 
 impl Default for Frame {
@@ -48,6 +68,11 @@ impl Default for Frame {
         Self {
             bands: vec![FLOOR_DB; BAND_BINS],
             peaks: vec![FLOOR_DB; BAND_BINS],
+            left: [FLOOR_DB; BAND_BINS],
+            right: [FLOOR_DB; BAND_BINS],
+            mid: [FLOOR_DB; BAND_BINS],
+            side: [FLOOR_DB; BAND_BINS],
+            correlation: None,
             level: 0.0,
             peak_hold: 0.0,
             clipping: false,
@@ -741,11 +766,10 @@ fn render(
     let channels = format.channels;
     let mut capture_out = BufReader::new(capture_out);
     let mut processor = EqProcessor::new(settings, channels, format.rate as f32);
-    let mut analyzer = Analyzer::new(format.rate as f32);
+    let mut analyzer = Analyzer::with_channels(format.rate as f32, channels);
     let mut seen = 0u64;
     let mut bytes = vec![0u8; BLOCK_FRAMES * channels * 4];
     let mut block = vec![0f32; BLOCK_FRAMES * channels];
-    let mut mono = vec![0f32; BLOCK_FRAMES];
     let mut published = Instant::now();
     let mut clip_until: Option<Instant> = None;
     let mut hold_until: Option<Instant> = None;
@@ -756,9 +780,6 @@ fn render(
         }
         for (index, chunk) in bytes.chunks_exact(4).enumerate() {
             block[index] = f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
-        }
-        for (frame, slot) in block.chunks_exact(channels).zip(mono.iter_mut()) {
-            *slot = frame.iter().sum::<f32>() / channels as f32;
         }
         let current = revision.load(Ordering::Relaxed);
         if current != seen
@@ -771,14 +792,11 @@ fn render(
         }
         let analysis = processor.settings().analyze;
         if analysis == Analysis::Pre {
-            analyzer.push(&mono);
+            analyzer.push(&block);
         }
         processor.process_interleaved(&mut block);
         if analysis == Analysis::Post {
-            for (frame, slot) in block.chunks_exact(channels).zip(mono.iter_mut()) {
-                *slot = frame.iter().sum::<f32>() / channels as f32;
-            }
-            analyzer.push(&mono);
+            analyzer.push(&block);
         }
         let report = processor.take_report();
         for (index, sample) in block.iter().enumerate() {
@@ -797,9 +815,8 @@ fn render(
         }
         if published.elapsed() >= PUBLISH {
             published = now;
-            if let Ok(mut frame) = frame.lock() {
-                frame.bands = analyzer.bands().to_vec();
-                frame.peaks = analyzer.peaks().to_vec();
+            if let Ok(mut frame) = frame.try_lock() {
+                frame.update_spectrum(&analyzer);
                 frame.level = report.peak.min(1.2);
                 frame.peak_hold = held.min(1.2);
                 frame.clipping = clip_until.is_some_and(|until| now < until);
@@ -977,11 +994,22 @@ impl AudioEngine {
         self.revision.fetch_add(1, Ordering::Relaxed);
     }
 
-    pub fn frame(&self) -> Frame {
-        self.frame
-            .lock()
-            .map(|frame| frame.clone())
-            .unwrap_or_default()
+    /// Copy into the UI's reusable frame. A busy audio publisher costs one UI
+    /// refresh, never a wait on either thread or new spectrum allocations.
+    pub fn read_frame(&self, destination: &mut Frame) {
+        if let Ok(frame) = self.frame.try_lock() {
+            destination.bands.copy_from_slice(&frame.bands);
+            destination.peaks.copy_from_slice(&frame.peaks);
+            destination.left = frame.left;
+            destination.right = frame.right;
+            destination.mid = frame.mid;
+            destination.side = frame.side;
+            destination.correlation = frame.correlation;
+            destination.level = frame.level;
+            destination.peak_hold = frame.peak_hold;
+            destination.clipping = frame.clipping;
+            destination.limiting = frame.limiting;
+        }
     }
 
     pub fn alive(&self) -> bool {
@@ -1214,6 +1242,109 @@ mod tests {
         std::fs::remove_dir_all(&directory).ok();
         fs::create_dir_all(&directory).unwrap();
         directory
+    }
+
+    #[test]
+    fn reading_a_frame_reuses_storage_and_skips_a_contended_publication() {
+        let shared_frame = Arc::new(Mutex::new(Frame {
+            bands: vec![-12.0; BAND_BINS],
+            peaks: vec![-9.0; BAND_BINS],
+            left: [-13.0; BAND_BINS],
+            right: [-14.0; BAND_BINS],
+            mid: [-15.0; BAND_BINS],
+            side: [-16.0; BAND_BINS],
+            correlation: Some(-0.5),
+            level: 0.3,
+            peak_hold: 0.6,
+            clipping: true,
+            limiting: 2.0,
+        }));
+        let settings = EqSettings::flat();
+        let engine = AudioEngine {
+            target: String::new(),
+            shared: Arc::new(Mutex::new((0, settings))),
+            revision: Arc::new(AtomicU64::new(0)),
+            frame: Arc::clone(&shared_frame),
+            stop: Arc::new(AtomicBool::new(true)),
+            capture: None,
+            playback: None,
+            settings,
+            device_volume: None,
+            rate: DEFAULT_RATE,
+            channels: DEFAULT_CHANNELS,
+            mixer: Mixer::named("test-only"),
+            restored: true,
+        };
+        let mut destination = Frame::default();
+        let bands_storage = destination.bands.as_ptr();
+        let peaks_storage = destination.peaks.as_ptr();
+        engine.read_frame(&mut destination);
+        assert_eq!(destination.bands, vec![-12.0; BAND_BINS]);
+        assert_eq!(destination.peaks, vec![-9.0; BAND_BINS]);
+        assert_eq!(destination.left, [-13.0; BAND_BINS]);
+        assert_eq!(destination.right, [-14.0; BAND_BINS]);
+        assert_eq!(destination.mid, [-15.0; BAND_BINS]);
+        assert_eq!(destination.side, [-16.0; BAND_BINS]);
+        assert_eq!(destination.correlation, Some(-0.5));
+        assert_eq!(
+            (destination.level, destination.peak_hold, destination.clipping, destination.limiting),
+            (0.3, 0.6, true, 2.0),
+        );
+        let mut guard = shared_frame.lock().unwrap();
+        guard.level = 0.9;
+        engine.read_frame(&mut destination);
+        assert_eq!(destination.level, 0.3);
+        drop(guard);
+        engine.read_frame(&mut destination);
+        assert_eq!(destination.level, 0.9);
+        assert_eq!(destination.bands.as_ptr(), bands_storage);
+        assert_eq!(destination.peaks.as_ptr(), peaks_storage);
+    }
+
+    #[test]
+    fn published_pre_and_post_frames_measure_antiphase_stereo_without_changing_audio() {
+        for rate in [44_100.0, 48_000.0] {
+            for mode in [Analysis::Pre, Analysis::Post] {
+                let mut settings = EqSettings::flat();
+                settings.analyze = mode;
+                let mut processor = EqProcessor::new(settings, 2, rate);
+                let mut analyzer = Analyzer::with_channels(rate, 2);
+                let mut frame = Frame::default();
+                let bands_storage = frame.bands.as_ptr();
+                let peaks_storage = frame.peaks.as_ptr();
+                let mut block = [0.0; BLOCK_FRAMES * 2];
+                for offset in (0..24_000).step_by(BLOCK_FRAMES) {
+                    for (index, pair) in block.chunks_exact_mut(2).enumerate() {
+                        let sample = 0.5 * (
+                            std::f32::consts::TAU * 1_000.0 * (offset + index) as f32 / rate
+                        ).sin();
+                        pair.copy_from_slice(&[sample, -sample]);
+                    }
+                    let original = block;
+                    if mode == Analysis::Pre {
+                        analyzer.push(&block);
+                    }
+                    processor.process_interleaved(&mut block);
+                    if mode == Analysis::Post {
+                        analyzer.push(&block);
+                    }
+                    assert_eq!(block, original, "measurement changed flat playback");
+                    frame.update_spectrum(&analyzer);
+                    assert_eq!(frame.bands.as_ptr(), bands_storage);
+                    assert_eq!(frame.peaks.as_ptr(), peaks_storage);
+                }
+                let (band, level) = frame.bands.iter().enumerate()
+                    .max_by(|left, right| left.1.total_cmp(right.1)).unwrap();
+                assert_eq!(band, 17);
+                assert!((*level + 9.0309).abs() < 0.5, "{rate} Hz {mode:?}: {level}");
+                assert!(frame.peaks[17] >= *level);
+                assert!((frame.left[17] + 9.0309).abs() < 0.5);
+                assert!((frame.right[17] + 9.0309).abs() < 0.5);
+                assert!((frame.side[17] + 9.0309).abs() < 0.5);
+                assert_eq!(frame.mid, [FLOOR_DB; BAND_BINS]);
+                assert_eq!(frame.correlation, Some(-1.0));
+            }
+        }
     }
 
     #[test]

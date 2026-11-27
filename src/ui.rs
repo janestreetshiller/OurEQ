@@ -14,7 +14,7 @@ use crate::dsp::{
 };
 use crate::paint::{Canvas, Textures};
 use crate::soloist;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, mpsc};
 use crate::theme::{self, Theme};
 use egui::{
     self, Align2, Color32, FontData, FontDefinitions, FontFamily, FontId, Mesh, Pos2, Rect,
@@ -201,7 +201,7 @@ fn layout(rect: Rect) -> Layout {
         pos2(inner.right(), readout.top() - 12.0),
     );
     let plot = Rect::from_min_max(
-        pos2(graph.left() + 30.0, graph.top() + 8.0),
+        pos2(graph.left() + 30.0, graph.top() + 30.0),
         pos2(graph.right() - 3.0, graph.bottom() - 24.0),
     );
     let trim = Rect::from_min_size(
@@ -363,6 +363,8 @@ enum Choice {
     ToggleLimiter,
     ResetShape,
     Help,
+    Player,
+    Transport(usize),
     LinkSpotify,
     UnlinkSpotify,
 }
@@ -372,6 +374,30 @@ enum Menu {
     None,
     Presets,
     More,
+    Player,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SpectrumView {
+    Mix,
+    Stereo,
+    MidSide,
+}
+
+impl SpectrumView {
+    const ALL: [Self; 3] = [Self::Mix, Self::Stereo, Self::MidSide];
+
+    fn label(self) -> &'static str {
+        match self { Self::Mix => "Mix", Self::Stereo => "L/R", Self::MidSide => "M/S" }
+    }
+
+    fn cycle(self, forward: bool) -> Self {
+        match (self, forward) {
+            (Self::Mix, true) | (Self::MidSide, false) => Self::Stereo,
+            (Self::Stereo, true) | (Self::Mix, false) => Self::MidSide,
+            _ => Self::Mix,
+        }
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -452,6 +478,10 @@ pub struct OurEq {
     /// changes instead of being recomputed on every frame.
     auto_cut: f32,
     volume_polled: f64,
+    mixer_poll: Option<MixerPoll>,
+    mixer_pending: bool,
+    mixer_revision: u64,
+    spectrum_view: SpectrumView,
     spotify: soloist::State,
     spotify_client: Option<soloist::Client>,
     spotify_pending: bool,
@@ -460,6 +490,38 @@ pub struct OurEq {
     /// panel's smoothness can be checked from `--status`.
     fps: f32,
     player_result: Option<Arc<Mutex<Option<Result<String, String>>>>>,
+}
+
+struct MixerSnapshot {
+    volume: Option<f32>,
+    muted: Option<bool>,
+    devices: Option<Vec<String>>,
+    revision: u64,
+}
+
+struct MixerPoll {
+    request: mpsc::SyncSender<(Option<String>, bool, u64)>,
+    result: mpsc::Receiver<MixerSnapshot>,
+}
+
+impl MixerPoll {
+    fn new() -> Self {
+        let (request, requests) = mpsc::sync_channel::<(Option<String>, bool, u64)>(1);
+        let (results, result) = mpsc::sync_channel(1);
+        std::thread::spawn(move || {
+            while let Ok((target, devices, revision)) = requests.recv() {
+                let mixer = target.map(audio::Mixer::named).or_else(audio::Mixer::default_sink);
+                let snapshot = MixerSnapshot {
+                    volume: mixer.as_ref().and_then(audio::Mixer::level),
+                    muted: mixer.as_ref().and_then(audio::Mixer::muted),
+                    devices: devices.then(audio::output_devices),
+                    revision,
+                };
+                if results.send(snapshot).is_err() { break; }
+            }
+        });
+        Self { request, result }
+    }
 }
 
 impl OurEq {
@@ -520,6 +582,10 @@ impl OurEq {
             volume_written: 0.0,
             volume_dirty: false,
             volume_polled: 0.0,
+            mixer_poll: None,
+            mixer_pending: false,
+            mixer_revision: 0,
+            spectrum_view: SpectrumView::Stereo,
             spotify: soloist::State::default(),
             spotify_client: None,
             spotify_pending: false,
@@ -550,6 +616,7 @@ impl OurEq {
     /// The physical output owns both level and mute. Moving the fader must not
     /// clear a mute the owner deliberately left in place.
     fn set_volume(&mut self, level: f32) {
+        self.mixer_revision = self.mixer_revision.wrapping_add(1);
         let level = level.clamp(0.0, 1.0);
         self.volume = level;
         let now = self.now();
@@ -574,6 +641,7 @@ impl OurEq {
     }
 
     fn write_mute(&mut self, muted: bool) {
+        self.mixer_revision = self.mixer_revision.wrapping_add(1);
         if let Some(engine) = &self.engine {
             engine.set_muted(muted);
         } else {
@@ -618,27 +686,40 @@ impl OurEq {
     /// item reads the volume and the meter from the same file whether the panel
     /// is open or not, so a folded equalizer must not publish a stale meter.
     pub fn refresh(&mut self) {
-        self.poll_engine(self.now());
+        self.poll_engine();
     }
 
     /// Read the physical authority. Omarchy resolves our named downstream
     /// playback node directly, so no polling-time gain transfer is needed.
     fn mirror_mixer(&mut self) {
-        let Some(engine) = &self.engine else {
-            if let Some(level) = audio::output_volume() {
-                self.volume = level;
+        if let Some(poll) = &self.mixer_poll {
+            match poll.result.try_recv() {
+                Ok(snapshot) => {
+                    self.mixer_pending = false;
+                    if let Some(devices) = snapshot.devices { self.devices = devices; }
+                    if snapshot.revision == self.mixer_revision
+                        && !matches!(self.drag, Some(Drag::Volume(_)))
+                    {
+                        if let Some(volume) = snapshot.volume { self.volume = volume; }
+                        if let Some(muted) = snapshot.muted { self.muted = muted; }
+                    }
+                }
+                Err(mpsc::TryRecvError::Empty) => {}
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    self.mixer_poll = None;
+                    self.mixer_pending = false;
+                }
             }
-            self.muted = audio::output_muted();
-            return;
-        };
-        if matches!(self.drag, Some(Drag::Volume(_))) {
-            return;
         }
-        if let Some(level) = engine.volume() {
-            self.volume = level;
-        }
-        if let Some(muted) = engine.muted() {
-            self.muted = muted;
+        let now = self.now();
+        if self.mixer_pending || now - self.volume_polled <= 0.5 { return; }
+        let target = self.engine.as_ref().map(|engine| engine.target_name().to_owned());
+        let devices = now - self.devices_refreshed > 3.0;
+        let poll = self.mixer_poll.get_or_insert_with(MixerPoll::new);
+        if poll.request.try_send((target, devices, self.mixer_revision)).is_ok() {
+            self.mixer_pending = true;
+            self.volume_polled = now;
+            if devices { self.devices_refreshed = now; }
         }
     }
 
@@ -932,26 +1013,30 @@ impl OurEq {
                 }
             }
             Choice::Output(name) => {
-                if let Some(engine) = &mut self.engine {
-                    match engine.switch_target(&name) {
-                        Ok(()) => {
-                            self.devices = audio::output_devices();
-                            self.device_label = audio::describe_device(&name);
-                            if let Some(profile) = audio::profile_for(&name) {
-                                self.settings = profile.settings;
-                                self.preset_name = profile.preset;
-                                self.preset_snapshot = None;
-                                self.auto_cut = -self.settings.peak_boost_db_at(self.sample_rate());
-                                if let Some(engine) = &mut self.engine {
-                                    engine.apply(self.settings);
-                                }
-                            }
-                            self.history.reset(self.settings);
-                            let label = self.device_label.clone();
-                            self.notice(label, 1.6);
+                let result = if let Some(engine) = &mut self.engine {
+                    engine.switch_target(&name)
+                } else {
+                    AudioEngine::start(self.settings).and_then(|mut engine| {
+                        engine.switch_target(&name)?;
+                        self.engine = Some(engine);
+                        Ok(())
+                    })
+                };
+                match result {
+                    Ok(()) => {
+                        self.startup_error = None;
+                        self.mixer_revision = self.mixer_revision.wrapping_add(1);
+                        self.device_label = audio::describe_device(&name);
+                        if let Some(profile) = audio::profile_for(&name) {
+                            self.settings = profile.settings;
+                            self.preset_name = profile.preset;
+                            self.preset_snapshot = None;
+                            self.auto_cut = -self.settings.peak_boost_db_at(self.sample_rate());
+                            if let Some(engine) = &mut self.engine { engine.apply(self.settings); }
                         }
-                        Err(error) => self.notice(error, 2.4),
+                        self.history.reset(self.settings);
                     }
+                    Err(error) => self.notice(error, 2.4),
                 }
                 self.menu = Menu::None;
             }
@@ -976,6 +1061,11 @@ impl OurEq {
                 self.show_help = true;
                 self.menu = Menu::None;
             }
+            Choice::Player => {
+                self.menu = Menu::Player;
+                self.menu_fresh = true;
+            }
+            Choice::Transport(index) => self.request_transport(index),
             Choice::LinkSpotify => {
                 if soloist::installed() {
                     self.text = String::new();
@@ -1087,11 +1177,8 @@ impl OurEq {
         (undo, redo)
     }
 
-    fn transport_rects(layout: Layout) -> [Rect; 3] {
-        std::array::from_fn(|index| Rect::from_min_size(
-            pos2(layout.header.left() + 160.0 + index as f32 * 28.0, layout.header.center().y - 12.0),
-            vec2(24.0, 24.0),
-        ))
+    fn player_rect(layout: Layout) -> Rect {
+        Rect::from_min_max(layout.sub.min, layout.sub.right_bottom() - vec2(152.0, 0.0))
     }
 
     fn readout_rects(&self, layout: Layout) -> (Rect, Rect, Rect) {
@@ -1126,6 +1213,19 @@ impl OurEq {
 
     fn preset_button(layout: Layout) -> Rect {
         Rect::from_min_max(layout.preset.min + vec2(264.0, 0.0), layout.preset.max)
+    }
+
+    fn analyzer_slots(layout: Layout) -> [Rect; 3] {
+        std::array::from_fn(|index| Rect::from_min_size(
+            pos2(layout.graph.left() + 30.0 + index as f32 * 52.0, layout.graph.top() + 2.0),
+            vec2(48.0, 20.0),
+        ))
+    }
+
+    fn analyzer_tap(layout: Layout) -> Rect {
+        Rect::from_min_size(
+            pos2(layout.graph.left() + 194.0, layout.graph.top() + 2.0), vec2(36.0, 20.0),
+        )
     }
 
     fn strip_slots(&self, layout: Layout) -> Vec<Rect> {
@@ -1169,6 +1269,11 @@ impl OurEq {
         });
         let scroll = ctx.input(|input| input.raw_scroll_delta.y);
         let fine = ctx.input(|input| input.modifiers.alt);
+        if scroll != 0.0 && pointer.is_some_and(|position| {
+            Self::analyzer_slots(layout).iter().any(|slot| slot.contains(position))
+        }) {
+            self.spectrum_view = self.spectrum_view.cycle(scroll < 0.0);
+        }
 
         self.hovered = pointer
             .filter(|position| layout.plot.contains(*position))
@@ -1331,16 +1436,24 @@ impl OurEq {
         }
 
         if ctx.input(|input| input.pointer.any_released()) {
-            if matches!(self.drag, Some(Drag::Volume(_))) {
-                self.flush_volume();
+            match self.drag.take() {
+                Some(Drag::Volume(_)) => self.flush_volume(),
+                Some(_) => self.commit(false),
+                None => {}
             }
-            self.drag = None;
-            self.commit(false);
         }
 
         if clicked && let Some(position) = pointer {
-            if let Some(index) = Self::transport_rects(layout).iter().position(|slot| slot.contains(position)) {
-                self.request_transport(index);
+            if let Some(index) = Self::analyzer_slots(layout).iter().position(|slot| slot.contains(position)) {
+                self.spectrum_view = SpectrumView::ALL[index];
+            }
+            if Self::analyzer_tap(layout).contains(position) {
+                self.perform(Choice::Analyze(match self.settings.analyze {
+                    Analysis::Pre => Analysis::Post, Analysis::Post => Analysis::Pre,
+                }));
+            }
+            if self.spotify.linked() && Self::player_rect(layout).contains(position) {
+                self.perform(Choice::Player);
             }
             if layout.readout.contains(position) {
                 let (_, _, solo) = self.readout_rects(layout);
@@ -1546,24 +1659,7 @@ impl OurEq {
             Menu::More => {
                 let spotify = self.spotify.summary();
                 if self.spotify.linked() {
-                    if let Some(level) = self.spotify.volume {
-                        rows.push(Row {
-                            rect: Rect::NOTHING,
-                            choice: None,
-                            label: "Source level".into(),
-                            meta: Some(format!("{level}%")),
-                            checked: false,
-                            enabled: false,
-                            divider: false,
-                        });
-                    }
-                    rows.push(row(
-                        Choice::UnlinkSpotify,
-                        "Unlink Spotify",
-                        Some("linked"),
-                        false,
-                        self.player_result.is_none(),
-                    ));
+                    rows.push(row(Choice::Player, "Spotify", Some(&spotify), false, true));
                 } else {
                     rows.push(row(
                         Choice::LinkSpotify,
@@ -1599,7 +1695,7 @@ impl OurEq {
                 let cut = self.auto_cut;
                 rows.push(row(
                     Choice::ToggleAutoGain,
-                    "Auto gain",
+                    "Headroom",
                     (self.settings.auto_gain && cut < -0.05)
                         .then(|| format!("{cut:.1} dB"))
                         .as_deref(),
@@ -1654,6 +1750,26 @@ impl OurEq {
                 rows.push(row(Choice::ResetShape, "Reset the shape", Some("R"), false, true));
                 rows.push(row(Choice::Help, "Keys", Some("?"), false, true));
             }
+            Menu::Player => {
+                let play = if !self.spotify.active { "Play here" }
+                    else if self.spotify.playing { "Pause" } else { "Play" };
+                for (index, label) in ["Previous track", play, "Next track"].into_iter().enumerate() {
+                    rows.push(row(Choice::Transport(index), label, None, false,
+                        self.transport_action(index).is_some()));
+                }
+                rows.push(Row {
+                    rect: Rect::NOTHING, choice: None, label: String::new(),
+                    meta: None, checked: false, enabled: false, divider: true,
+                });
+                if let Some(level) = self.spotify.volume {
+                    rows.push(Row {
+                        rect: Rect::NOTHING, choice: None, label: "Source level".into(),
+                        meta: Some(format!("{level}%")), checked: false, enabled: false, divider: false,
+                    });
+                }
+                rows.push(row(Choice::UnlinkSpotify, "Unlink Spotify", None, false,
+                    self.spotify.linked() && self.player_result.is_none()));
+            }
             Menu::None => {}
         }
         rows
@@ -1679,6 +1795,7 @@ impl OurEq {
                 layout.card.right() - 8.0 - MENU_WIDTH,
                 layout.header.bottom() + 4.0,
             ),
+            Menu::Player => (layout.sub.left(), layout.sub.bottom() + 6.0),
             Menu::None => (layout.card.left(), layout.card.top()),
         };
         let left = left.min(layout.card.right() - MENU_WIDTH - 8.0);
@@ -1876,7 +1993,7 @@ impl OurEq {
             ("Shift ↑↓", "Q"),
             ("Alt", "fine, no snapping"),
             ("1–5", "node type"),
-            ("B", "bypass"),
+            ("B", "EQ on/off"),
             ("S", "solo the node"),
             ("A", "compare with untouched"),
             ("R", "reset the shape"),
@@ -1948,6 +2065,7 @@ impl OurEq {
         );
 
         self.draw_header(ui, &painter, layout, pointer);
+        self.draw_analyzer_bar(ui, &painter, layout, pointer);
         self.draw_graph(&painter, layout, pointer);
         self.draw_readout(ui, layout, pointer);
         self.draw_strip(&painter, layout, pointer);
@@ -1956,10 +2074,6 @@ impl OurEq {
         self.draw_footer(&painter, layout, pointer);
         self.draw_toast(&painter, layout);
 
-        if self.startup_error.is_some() {
-            let message = self.startup_error.clone().unwrap_or_default();
-            self.draw_startup_error(&painter, layout, &message);
-        }
         if matches!(self.drag, Some(Drag::Q { .. }))
             || pointer.is_some_and(|position| {
                 Rect::from_center_size(q_handle(layout.plot, &self.settings.bands[self.selected]), vec2(14.0, 18.0)).contains(position)
@@ -1993,26 +2107,6 @@ impl OurEq {
             strong_font(scale::TITLE),
             if bypassed { theme.muted } else { theme.foreground },
         );
-        if self.spotify.linked() {
-            painter.text(
-                pos2(row.left() + 84.0, row.center().y), Align2::LEFT_CENTER,
-                "Spotify", ui_font(scale::MICRO),
-                if self.spotify.active { theme.accent } else { theme.muted },
-            );
-            for (index, rect) in Self::transport_rects(layout).into_iter().enumerate() {
-                let enabled = self.transport_action(index).is_some();
-                self.draw_transport(painter, rect, index, enabled, pointer);
-                let label = match index {
-                    0 => "Previous",
-                    1 if self.spotify.active && self.spotify.playing => "Pause",
-                    1 if self.spotify.active => "Play",
-                    1 => "Play here",
-                    _ => "Next",
-                };
-                ui.interact(rect, ui.id().with(("transport", index)), egui::Sense::hover())
-                    .on_hover_text(label);
-            }
-        }
 
         let (undo, redo) = Self::undo_rects(layout);
         if self.history.can_undo() {
@@ -2079,15 +2173,21 @@ impl OurEq {
         }
 
         if let Some(track) = self.spotify.track.as_deref().filter(|_| self.spotify.linked()) {
-            let device_width = 140.0;
+            let player = Self::player_rect(layout);
+            let hovered = pointer.is_some_and(|position| player.contains(position));
             painter.text(
-                pos2(layout.sub.left(), layout.sub.center().y), Align2::LEFT_CENTER,
-                truncate(painter, track, ui_font(scale::BODY), layout.sub.width() - device_width - 12.0),
-                ui_font(scale::BODY), theme.muted,
+                pos2(player.left(), player.center().y), Align2::LEFT_CENTER,
+                truncate(painter, track, ui_font(scale::BODY), player.width() - 18.0),
+                ui_font(scale::BODY), if hovered { theme.foreground } else { theme.muted },
             );
             painter.text(
+                pos2(player.right() - 4.0, player.center().y), Align2::RIGHT_CENTER,
+                "▾", ui_font(scale::LABEL), theme.muted,
+            );
+            ui.interact(player, ui.id().with("player"), egui::Sense::hover()).on_hover_text(track);
+            painter.text(
                 pos2(layout.sub.right(), layout.sub.center().y), Align2::RIGHT_CENTER,
-                truncate(painter, &self.device_label, ui_font(scale::MICRO), device_width),
+                truncate(painter, &self.device_label, ui_font(scale::MICRO), 140.0),
                 ui_font(scale::MICRO), alpha(theme.muted, 0.7),
             );
         } else {
@@ -2096,6 +2196,12 @@ impl OurEq {
                 truncate(painter, &self.device_label, ui_font(scale::BODY), layout.sub.width()),
                 ui_font(scale::BODY), theme.muted,
             );
+        }
+        if let Some(error) = &self.startup_error {
+            let output = Rect::from_min_max(
+                pos2(layout.sub.right() - 140.0, layout.sub.top()), layout.sub.right_bottom());
+            ui.interact(output, ui.id().with("output_status"), egui::Sense::hover())
+                .on_hover_text(error);
         }
     }
 
@@ -2128,39 +2234,6 @@ impl OurEq {
         );
     }
 
-    fn draw_transport(
-        &self, painter: &egui::Painter, rect: Rect, index: usize,
-        enabled: bool, pointer: Option<Pos2>,
-    ) {
-        let theme = &self.theme;
-        let hovered = enabled && pointer.is_some_and(|position| rect.contains(position));
-        painter.rect_filled(rect, Rounding::ZERO, alpha(theme.foreground, if hovered { 0.10 } else { 0.0 }));
-        let ink = if enabled {
-            if hovered { theme.accent } else { theme.foreground }
-        } else { alpha(theme.muted, 0.28) };
-        let centre = rect.center();
-        if index == 1 && self.spotify.active && self.spotify.playing {
-            for x in [-3.5, 1.5] {
-                painter.rect_filled(
-                    Rect::from_min_size(centre + vec2(x, -4.5), vec2(2.0, 9.0)),
-                    Rounding::ZERO, ink,
-                );
-            }
-        } else {
-            let direction = if index == 0 { -1.0 } else { 1.0 };
-            painter.add(Shape::convex_polygon(vec![
-                centre + vec2(4.0 * direction, 0.0),
-                centre + vec2(-3.0 * direction, -4.5),
-                centre + vec2(-3.0 * direction, 4.5),
-            ], ink, Stroke::NONE));
-            if index != 1 {
-                painter.rect_filled(
-                    Rect::from_min_size(centre + vec2(6.0 * direction - 0.75, -4.5), vec2(1.5, 9.0)),
-                    Rounding::ZERO, ink,
-                );
-            }
-        }
-    }
 
     fn draw_graph(&self, painter: &egui::Painter, layout: Layout, pointer: Option<Pos2>) {
         let theme = &self.theme;
@@ -2338,15 +2411,6 @@ impl OurEq {
             painter.circle_filled(centre, radius, fill);
         }
 
-        if settings.bypass {
-            painter.text(
-                pos2(plot.right() - 1.0, plot.top() + 1.0),
-                Align2::RIGHT_TOP,
-                "BYPASS",
-                medium_font(scale::LABEL),
-                alpha(theme.muted, 0.9),
-            );
-        }
         if self.compare.is_some() {
             painter.text(
                 pos2(plot.right() - 1.0, plot.top() + 1.0),
@@ -2356,13 +2420,6 @@ impl OurEq {
                 theme.accent,
             );
         }
-        painter.text(
-            pos2(plot.left() + 2.0, plot.top() + 2.0),
-            Align2::LEFT_TOP,
-            settings.analyze.label(),
-            ui_font(scale::LABEL),
-            alpha(theme.muted, 0.55),
-        );
 
         let chip_for = self.hovered.filter(|index| *index != self.selected).filter(|index| {
             self.wheel_note
@@ -2418,52 +2475,98 @@ impl OurEq {
         }
     }
 
-    /// The 31-band RTA, drawn on the same log axis as the curve and aligned to
-    /// the ISO centres, from a −60 dBFS display floor.
-    fn draw_spectrum(&self, painter: &egui::Painter, plot: Rect) {
-        let bands = &self.frame.bands;
-        if bands.len() < 2 || bands.iter().all(|band| *band <= DISPLAY_FLOOR_DB + 0.5) {
-            return;
-        }
+    fn draw_analyzer_bar(&self, ui: &mut egui::Ui, painter: &egui::Painter, layout: Layout, pointer: Option<Pos2>) {
         let theme = &self.theme;
-        let ui_font = |size| ui_font(theme.font_size(size));
-        let baseline = plot.bottom();
-        for (index, level) in bands.iter().enumerate() {
-            let centre = ISO_THIRD_OCTAVE[index.min(ISO_THIRD_OCTAVE.len() - 1)];
-            let low = if index == 0 {
-                centre / 2f32.powf(1.0 / 6.0)
-            } else {
-                (ISO_THIRD_OCTAVE[index - 1] * centre).sqrt()
+        let font = |size| ui_font(theme.font_size(size));
+        for (slot, view) in Self::analyzer_slots(layout).into_iter().zip(SpectrumView::ALL) {
+            let selected = self.spectrum_view == view;
+            let hovered = pointer.is_some_and(|position| slot.contains(position));
+            painter.rect_filled(slot, Rounding::ZERO, alpha(
+                if selected { theme.accent } else { theme.foreground },
+                if selected { 0.15 } else if hovered { 0.08 } else { 0.025 },
+            ));
+            painter.text(slot.center(), Align2::CENTER_CENTER, view.label(), font(scale::MICRO),
+                if selected { theme.accent } else { theme.muted });
+            let description = match view {
+                SpectrumView::Mix => "Mean channel power. Wheel to cycle views.",
+                SpectrumView::Stereo => "Left / Right: first stereo pair. Wheel to cycle views.",
+                SpectrumView::MidSide => "Mid / Side: centre and width. Wheel to cycle views.",
             };
-            let high = if index + 1 == bands.len() {
-                centre * 2f32.powf(1.0 / 6.0)
-            } else {
-                (centre * ISO_THIRD_OCTAVE[index + 1]).sqrt()
-            };
+            ui.interact(slot, ui.id().with(("spectrum-view", view.label())), egui::Sense::hover())
+                .on_hover_text(description);
+        }
+        let tap = Self::analyzer_tap(layout);
+        painter.text(tap.center(), Align2::CENTER_CENTER, self.settings.analyze.label(),
+            font(scale::LABEL), theme.muted);
+        ui.interact(tap, ui.id().with("analyzer-tap"), egui::Sense::hover())
+            .on_hover_text("Switch analysis before / after EQ.");
+        let labels = match self.spectrum_view {
+            SpectrumView::Mix => None,
+            SpectrumView::Stereo => Some(("L", "R")),
+            SpectrumView::MidSide => Some(("M", "S")),
+        };
+        if let Some((left, right)) = labels {
+            for (x, label, color) in [(244.0, left, theme.accent), (268.0, right, theme.foreground)] {
+                painter.text(pos2(layout.graph.left() + x, tap.center().y), Align2::LEFT_CENTER,
+                    label, font(scale::LABEL), color);
+            }
+        }
+        let correlation = Rect::from_min_size(
+            pos2(layout.graph.right() - 148.0, layout.graph.top() + 2.0), vec2(148.0, 20.0),
+        );
+        let track = Rect::from_min_size(
+            pos2(correlation.left() + 20.0, correlation.center().y - 1.0), vec2(72.0, 2.0),
+        );
+        painter.text(correlation.left_center(), Align2::LEFT_CENTER, "ρ", font(scale::LABEL), theme.muted);
+        painter.rect_filled(track, Rounding::ZERO, alpha(theme.foreground, 0.12));
+        painter.line_segment([pos2(track.center().x, track.top() - 3.0), pos2(track.center().x, track.bottom() + 3.0)],
+            Stroke::new(1.0_f32, alpha(theme.foreground, 0.3)));
+        let text = if let Some(value) = self.frame.correlation {
+            let x = track.center().x + value.clamp(-1.0, 1.0) * track.width() * 0.5;
+            painter.line_segment([track.center(), pos2(x, track.center().y)],
+                Stroke::new(2.0_f32, if value < 0.0 { theme.urgent } else { theme.accent }));
+            format!("{value:+.2}")
+        } else { "—".into() };
+        painter.text(correlation.right_center(), Align2::RIGHT_CENTER, text, font(scale::LABEL), theme.muted);
+        ui.interact(correlation, ui.id().with("phase-correlation"), egui::Sense::hover())
+            .on_hover_text("Phase correlation: +1 mono, 0 uncorrelated, −1 opposite phase. — means undefined or silent.");
+    }
+
+    /// Every lane uses the same calibrated dBFS scale and ISO frequency axis.
+    fn draw_spectrum(&self, painter: &egui::Painter, plot: Rect) {
+        let theme = &self.theme;
+        let series: [(&[f32], Color32); 2] = match self.spectrum_view {
+            SpectrumView::Mix => [(&self.frame.bands, theme.accent), (&[], theme.foreground)],
+            SpectrumView::Stereo => [(&self.frame.left, theme.accent), (&self.frame.right, theme.foreground)],
+            SpectrumView::MidSide => [(&self.frame.mid, theme.accent), (&self.frame.side, theme.foreground)],
+        };
+        let lanes = if self.spectrum_view == SpectrumView::Mix { 1 } else { 2 };
+        for (index, &centre) in ISO_THIRD_OCTAVE.iter().enumerate() {
+            let low = if index == 0 { centre / 2f32.powf(1.0 / 6.0) }
+                else { (ISO_THIRD_OCTAVE[index - 1] * centre).sqrt() };
+            let high = if index + 1 == ISO_THIRD_OCTAVE.len() { centre * 2f32.powf(1.0 / 6.0) }
+                else { (centre * ISO_THIRD_OCTAVE[index + 1]).sqrt() };
             let left = plot_x(plot, low.max(FREQ_MIN));
             let right = plot_x(plot, high.min(FREQ_MAX));
-            let width = (right - left - 1.2).clamp(1.0, 9.0);
-            let ratio = ((level - DISPLAY_FLOOR_DB) / -DISPLAY_FLOOR_DB).clamp(0.0, 1.0);
-            let height = ratio * plot.height() * 0.92;
-            if height < 1.0 {
-                continue;
+            let width = (right - left - 1.2).clamp(1.0, 12.0);
+            let gap = if lanes == 2 { (width * 0.15).min(1.0) } else { 0.0 };
+            let lane_width = (width - gap) / lanes as f32;
+            let start = (left + right) * 0.5 - width * 0.5;
+            for (lane, (levels, color)) in series.iter().take(lanes).enumerate() {
+                let ratio = ((levels[index] - DISPLAY_FLOOR_DB) / -DISPLAY_FLOOR_DB).clamp(0.0, 1.0);
+                let height = ratio * plot.height() * 0.92;
+                if height < 1.0 { continue; }
+                let x = start + lane as f32 * (lane_width + gap);
+                let bar = Rect::from_min_size(pos2(x, plot.bottom() - height), vec2(lane_width, height));
+                painter.rect_filled(bar, Rounding::ZERO, alpha(*color, 0.08 + ratio * 0.22));
+                if lanes == 2 {
+                    painter.line_segment([bar.left_top(), bar.right_top()],
+                        Stroke::new(1.0_f32, alpha(*color, 0.65)));
+                }
             }
-            let x = (left + right) / 2.0 - width / 2.0;
-            let bar = Rect::from_min_max(pos2(x, baseline - height), pos2(x + width, baseline));
-            let strength = 0.10 + ratio * 0.28;
-            painter.rect_filled(
-                bar,
-                Rounding::ZERO,
-                alpha(theme.accent, strength * 0.8),
-            );
         }
-        painter.text(
-            pos2(plot.right() - 1.0, plot.bottom() - 1.0),
-            Align2::RIGHT_BOTTOM,
-            "RTA −60 dBFS",
-            ui_font(scale::LABEL),
-            alpha(theme.muted, 0.45),
-        );
+        painter.text(pos2(plot.right() - 1.0, plot.bottom() - 1.0), Align2::RIGHT_BOTTOM,
+            "RTA −60 dBFS", ui_font(theme.font_size(scale::LABEL)), alpha(theme.muted, 0.45));
     }
 
     fn draw_readout(&mut self, ui: &mut egui::Ui, layout: Layout, pointer: Option<Pos2>) {
@@ -2842,12 +2945,7 @@ impl OurEq {
                 },
             ),
         );
-        let cut = self.auto_cut;
-        let auto_label = if self.settings.auto_gain && cut < -0.05 {
-            format!("AUTO {cut:.1}")
-        } else {
-            "AUTO".to_string()
-        };
+        let auto_label = "HEADROOM";
         painter.text(
             auto.center(),
             Align2::CENTER_CENTER,
@@ -2895,46 +2993,22 @@ impl OurEq {
         );
     }
 
-    fn draw_startup_error(&self, painter: &egui::Painter, layout: Layout, message: &str) {
-        let theme = &self.theme;
-        let ui_font = |size| ui_font(theme.font_size(size));
-        let galley = painter.layout(
-            format!("{message}\nPick an output from the menu once one is connected."),
-            ui_font(scale::BODY),
-            theme.muted,
-            layout.plot.width() - 30.0,
-        );
-        let rect = Rect::from_center_size(layout.plot.center(), galley.size() + vec2(24.0, 18.0));
-        painter.rect_filled(
-            rect,
-            Rounding::ZERO,
-            with_alpha(theme.background, 238),
-        );
-        painter.rect_stroke(
-            rect,
-            Rounding::ZERO,
-            Stroke::new(1.0_f32, alpha(theme.foreground, 0.10)),
-        );
-        painter.galley(rect.min + vec2(12.0, 9.0), galley, theme.muted);
-    }
 
     // ------------------------------------------------------------------ frames
 
-    fn poll_engine(&mut self, now: f64) {
+    fn poll_engine(&mut self) {
         if let Some(engine) = &self.engine {
-            self.frame = engine.frame();
+            engine.read_frame(&mut self.frame);
             if !engine.alive() {
-                let error = "The output stopped. OurEQ released the device.".to_string();
+                let error = "Audio engine stopped".to_string();
                 if let Some(engine) = &mut self.engine {
                     engine.shutdown();
                 }
                 self.engine = None;
+                self.frame = Frame::default();
+                self.device_label = "—".into();
                 self.startup_error = Some(error);
             }
-        }
-        if now - self.devices_refreshed > 3.0 {
-            self.devices_refreshed = now;
-            self.devices = audio::output_devices();
         }
         if self.engine.as_ref().is_some_and(|engine| {
             !self.devices.iter().any(|device| device == engine.target_name())
@@ -2943,20 +3017,22 @@ impl OurEq {
                 engine.shutdown();
             }
             self.engine = None;
-            self.startup_error = Some("The output disconnected. Pick another output.".into());
+            self.frame = Frame::default();
+            self.device_label = "—".into();
+            self.startup_error = Some("Output disconnected".into());
         }
         // Follow the system mixer: the volume keys, the shell's slider and a
         // hardware knob all land on the same sink this fader reads.
-        if now - self.volume_polled > 0.5 {
-            self.volume_polled = now;
-            self.mirror_mixer();
-        }
+        self.mirror_mixer();
         if self.spotify_enabled {
             self.spotify_client.get_or_insert_with(soloist::Client::new);
             loop {
                 let update = self.spotify_client.as_ref().and_then(|client| client.poll());
                 let Some(update) = update else { break };
                 self.spotify = update.state;
+                if !self.spotify.linked() && self.menu == Menu::Player {
+                    self.menu = Menu::None;
+                }
                 self.spotify_pending = update.pending;
                 if let Some(error) = update.error {
                     self.notice(error, 2.4);
@@ -2983,8 +3059,7 @@ impl OurEq {
 
     /// Draw one frame of the drop-down.
     pub fn panel(&mut self, ctx: &egui::Context) -> Outcome {
-        let now = self.now();
-        self.poll_engine(now);
+        self.poll_engine();
 
         let escape = ctx.input(|input| {
             input.key_pressed(egui::Key::Escape)
@@ -3054,6 +3129,8 @@ impl OurEq {
             "spotify_volume": self.spotify.volume,
             "spotify_playing": self.spotify.playing,
             "spotify_pending": self.spotify_pending,
+            "spectrum_view": self.spectrum_view.label(),
+            "stereo_correlation": self.frame.correlation,
         });
         let Ok(encoded) = serde_json::to_vec(&state) else {
             return;
@@ -3083,7 +3160,7 @@ pub fn snapshot(settings: EqSettings, view: &str, path: &std::path::Path) -> Res
         "presets" => app.menu = Menu::Presets,
         "more" => app.menu = Menu::More,
         "spotify" => {
-            app.menu = Menu::More;
+            app.menu = Menu::Player;
             app.spotify = soloist::State {
                 installed: true,
                 running: true,
@@ -3117,6 +3194,8 @@ pub fn snapshot(settings: EqSettings, view: &str, path: &std::path::Path) -> Res
             app.preset_snapshot = None;
         }
         "keys" => app.show_help = true,
+        "stereo" => app.spectrum_view = SpectrumView::Stereo,
+        "mid-side" => app.spectrum_view = SpectrumView::MidSide,
         "shaped" => {
             let preset = builtin_presets()
                 .into_iter()
@@ -3520,6 +3599,56 @@ mod tests {
         assert!(app.transport_action(0).is_some() && app.transport_action(2).is_some());
         app.spotify.logged_in = false;
         assert!(app.transport_action(1).is_none());
+    }
+
+    #[test]
+    fn analyzer_views_cycle_without_changing_the_eq_or_master() {
+        let (ctx, mut app) = ready();
+        let layout = layout(Rect::from_min_size(pos2(0.0, 0.0), vec2(WIDTH, HEIGHT)));
+        app.settings.bands[2].gain_db = 4.0;
+        let settings = app.settings;
+        app.volume = 0.31;
+        app.muted = true;
+        let mut time = 1.0;
+        for (slot, view) in OurEq::analyzer_slots(layout).into_iter().zip(SpectrumView::ALL) {
+            click(&ctx, &mut app, slot.center().x, slot.center().y, &mut time);
+            assert_eq!(app.spectrum_view, view);
+        }
+        let slot = OurEq::analyzer_slots(layout)[0];
+        time += 0.05;
+        frame(&ctx, &mut app, vec![move_to(slot.center().x, slot.center().y),
+            egui::Event::MouseWheel { unit: egui::MouseWheelUnit::Point,
+                delta: vec2(0.0, -30.0), modifiers: egui::Modifiers::default() }], time);
+        assert_eq!(app.spectrum_view, SpectrumView::Mix);
+        time += 0.05;
+        frame(&ctx, &mut app, vec![
+            egui::Event::MouseWheel { unit: egui::MouseWheelUnit::Point,
+                delta: vec2(0.0, 30.0), modifiers: egui::Modifiers::default() }], time);
+        assert_eq!(app.spectrum_view, SpectrumView::MidSide);
+        assert_eq!(app.settings, settings);
+        assert_eq!(app.volume, 0.31);
+        assert!(app.muted);
+    }
+
+    #[test]
+    fn the_player_popover_does_not_pass_clicks_through_to_the_eq() {
+        let (ctx, mut app) = ready();
+        let layout = layout(Rect::from_min_size(pos2(0.0, 0.0), vec2(WIDTH, HEIGHT)));
+        app.spotify = soloist::State {
+            installed: true, running: true, logged_in: true, active: true,
+            track: Some("Observed track".into()), volume: Some(100), ..Default::default()
+        };
+        let mut time = 1.0;
+        let player = OurEq::player_rect(layout);
+        click(&ctx, &mut app, player.center().x, player.center().y, &mut time);
+        assert_eq!(app.menu, Menu::Player);
+        let settings = app.settings;
+        let selected = app.selected;
+        let behind = node_position(layout.plot, &app.settings.bands[2]) - vec2(0.0, 4.0);
+        assert!(app.menu_rect(layout).contains(behind));
+        click(&ctx, &mut app, behind.x, behind.y, &mut time);
+        assert_eq!(app.settings, settings, "the player must cover the EQ controls");
+        assert_eq!(app.selected, selected);
     }
 
     #[test]
@@ -4062,5 +4191,28 @@ mod tests {
         assert_eq!(band.kind, BandKind::LowShelf);
         assert!((band.freq - 1_500.0).abs() < 0.1);
         assert!(app.compare.is_none(), "Ctrl+A in a value must not start A/B");
+    }
+}
+
+#[cfg(test)]
+mod mixer_poll_tests {
+    use super::*;
+
+    #[test]
+    fn a_delayed_mixer_read_cannot_undo_a_newer_gain_or_mute_change() {
+        let mut app = OurEq::new(None, EqSettings::default(), None);
+        let (request, _requests) = mpsc::sync_channel(1);
+        let (results, result) = mpsc::sync_channel(1);
+        app.mixer_poll = Some(MixerPoll { request, result });
+        app.mixer_pending = true;
+        app.mixer_revision = 1;
+        app.volume = 0.73;
+        app.muted = true;
+        results.send(MixerSnapshot {
+            volume: Some(0.12), muted: Some(false), devices: None, revision: 0,
+        }).unwrap();
+        app.mirror_mixer();
+        assert_eq!(app.volume, 0.73);
+        assert!(app.muted);
     }
 }

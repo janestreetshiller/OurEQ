@@ -102,8 +102,14 @@ Four direct modes (Flat, Bass, Voice, Night) and five direct filter-type choices
 replace routine menu navigation. The graph has six points. Static explanatory
 captions are omitted; units and values remain in their controls.
 
-Spotify is a source label beside OurEQ, not a second product panel. Three
-quiet header controls own transport; the existing subline owns track and output.
+The graph is a curated analyzer fixture: Mix, L/R and M/S views, a direct
+IN/OUT tap and a measured correlation indicator. Channel power is never collapsed
+by averaging stereo PCM. Every lane shares the same ISO frequency and dBFS axes;
+view changes never write an audio setting. No invented beat or random animation.
+
+The header belongs to OurEQ alone. Track and output share the existing subline;
+the track's disclosure opens a dedicated playback popover, not a row of header
+buttons. Transport and connection settings stay together there.
 Player events arrive off the drawing thread. An accepted command is not an
 observed playback change, so no optimistic play/pause state is drawn.
 
