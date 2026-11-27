@@ -1,3 +1,4 @@
 #!/usr/bin/env bash
 # Swallow the rendered stream.
+printf 'pacat %s\n' "$*" >>"$LAB/pacat.log"
 exec cat >/dev/null

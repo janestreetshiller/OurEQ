@@ -27,7 +27,7 @@ impl Lab {
             fs::create_dir_all(directory.join(part)).unwrap();
         }
         let support = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/support");
-        for tool in ["pactl", "parec", "pacat"] {
+        for tool in ["pactl", "parec", "pacat", "soloist"] {
             let target = directory.join("bin").join(tool);
             fs::copy(support.join(tool), &target).unwrap();
             let mut permissions = fs::metadata(&target).unwrap().permissions();
@@ -66,6 +66,22 @@ impl Lab {
 
     fn log(&self) -> String {
         fs::read_to_string(self.path("pactl.log")).unwrap_or_default()
+    }
+
+    fn published(&self) -> serde_json::Value {
+        fs::read_to_string(self.path("runtime/oureq.state"))
+            .ok()
+            .and_then(|text| serde_json::from_str(&text).ok())
+            .unwrap_or(serde_json::Value::Null)
+    }
+
+    fn pactl(&self, arguments: &[&str]) {
+        let output = Command::new(self.path("bin/pactl"))
+            .env("LAB", &self.directory)
+            .args(arguments)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
     }
 
     fn command(&self) -> Command {
@@ -314,10 +330,10 @@ fn a_muted_device_stays_silent_through_the_hand_over() {
     ));
     lab.start();
     lab.wait_for("the equalizer sink", Lab::engaged);
-    // The mixer takes the mute and the device is unmuted underneath it: the
-    // output is still silent, and nothing was made louder.
-    lab.wait_for("the muted mixer", |lab| lab.field("mute.ouros_eq") == "yes");
-    assert_eq!(lab.field(&format!("mute.{DEVICE}")), "no");
+    // The physical output retains the mute; the private sink is routing only.
+    lab.wait_until_listening();
+    assert_eq!(lab.field("mute.ouros_eq"), "no");
+    assert_eq!(lab.field(&format!("mute.{DEVICE}")), "yes");
     assert_eq!(lab.field(&format!("vol.{DEVICE}")), "31");
     assert!(
         !lab.log().contains(&format!("set-sink-volume {DEVICE}")),
@@ -327,6 +343,11 @@ fn a_muted_device_stays_silent_through_the_hand_over() {
     lab.quit();
     lab.wait_for("the output to be restored", Lab::released);
     assert_eq!(lab.field(&format!("mute.{DEVICE}")), "yes");
+    assert!(
+        !lab.log().contains(&format!("set-sink-mute {DEVICE} 0")),
+        "startup or quit cleared the physical mute: {:?}",
+        lab.log()
+    );
 }
 
 #[test]
@@ -335,7 +356,7 @@ fn a_mute_survives_the_hand_back() {
     lab.start();
     lab.wait_for("the equalizer sink", Lab::engaged);
     lab.wait_until_listening();
-    // Mute the mixer the way the panel does, then quit.
+    // A legacy/default-sink mute is also a safety barrier at hand-back.
     Command::new(lab.path("bin").join("pactl"))
         .env("LAB", &lab.directory)
         .args(["set-sink-mute", "ouros_eq", "1"])
@@ -394,4 +415,141 @@ fn launching_after_a_dead_session_recovers_first() {
     );
     lab.quit();
     lab.wait_for("the output to be restored", Lab::released);
+}
+
+#[test]
+fn unified_output_identity_is_visible_to_omarchy() {
+    let mut lab = Lab::new("downstream-identity");
+    lab.start();
+    lab.wait_until_listening();
+    lab.wait_for("the named physical playback stream", |lab| {
+        fs::read_to_string(lab.path("pacat.log"))
+            .unwrap_or_default()
+            .contains("--property=node.name=ouros_eq.output")
+    });
+    let log = fs::read_to_string(lab.path("pacat.log")).unwrap();
+    assert!(log.contains(&format!("--device={DEVICE}")));
+    assert!(log.contains("--property=node.dont-reconnect=true"));
+    assert!(!lab.log().contains("set-sink-volume"));
+    assert!(!lab.log().contains("set-sink-mute"));
+}
+
+#[test]
+fn unified_headless_polling_reads_physical_changes_without_writing_gain() {
+    let mut lab = Lab::new("headless-physical");
+    lab.start();
+    lab.wait_until_listening();
+    for percent in [17, 72, 31] {
+        lab.pactl(&["set-sink-volume", DEVICE, &format!("{percent}%")]);
+        lab.wait_for("the physical level in published status", |lab| {
+            lab.published()["volume"].as_f64().is_some_and(|level| {
+                (level - percent as f64 / 100.0).abs() < 0.001
+            })
+        });
+    }
+    lab.pactl(&["set-sink-mute", DEVICE, "1"]);
+    lab.wait_for("the physical mute in published status", |lab| {
+        lab.published()["muted"] == true
+    });
+    assert_eq!(
+        lab.log().lines().filter(|line| line.contains("set-sink-volume")).count(),
+        3,
+        "polling must never transfer or multiply a gain"
+    );
+    assert_eq!(lab.field("vol.ouros_eq"), "100");
+}
+
+#[test]
+fn unified_level_requests_preserve_an_explicit_physical_mute() {
+    let mut lab = Lab::new("muted-level-request");
+    lab.write_state(&format!(
+        "default={DEVICE}\nsinks={DEVICE}\nmodule=0\nvol.{DEVICE}=31\nmute.{DEVICE}=yes\n"
+    ));
+    lab.start();
+    lab.wait_until_listening();
+    assert!(lab.run(&["--volume", "40"]).status.success());
+    lab.wait_for("the requested level while muted", |lab| {
+        lab.field(&format!("vol.{DEVICE}")) == "40"
+    });
+    lab.quit();
+    lab.wait_for("the muted output to be restored", Lab::released);
+    assert_eq!(lab.field(&format!("mute.{DEVICE}")), "yes");
+    assert!(!lab.log().contains(&format!("set-sink-mute {DEVICE} 0")));
+}
+
+#[test]
+fn unified_unplug_mutes_a_fallback_before_routing_without_writing_levels() {
+    let mut lab = Lab::new("unplug");
+    lab.start();
+    lab.wait_until_listening();
+    let fallback = "alsa_output.fallback";
+    lab.write_state(&format!(
+        "default=ouros_eq\nsinks={fallback} ouros_eq\nmodule=1\nvol.{fallback}=67\nmute.{fallback}=no\nvol.ouros_eq=100\nmute.ouros_eq=no\n"
+    ));
+    lab.wait_for("the disconnected output to be released", |lab| {
+        lab.field("default") == fallback && lab.field("module") == "0"
+    });
+    assert_eq!(lab.field(&format!("vol.{fallback}")), "67");
+    assert_eq!(lab.field(&format!("mute.{fallback}")), "yes");
+    let log = lab.log();
+    assert!(!log.contains("set-sink-volume"), "{log}");
+    let muted = log.find(&format!("set-sink-mute {fallback} 1")).unwrap();
+    let routed = log.find(&format!("set-default-sink {fallback}")).unwrap();
+    assert!(muted < routed, "fallback was routed before it was muted: {log}");
+}
+
+#[test]
+fn unified_headless_spotify_polling_never_repeatedly_lowers_or_pins_source() {
+    let mut lab = Lab::new("spotify-observation");
+    fs::write(lab.path("soloist.volume"), "30").unwrap();
+    lab.start();
+    lab.wait_until_listening();
+    lab.wait_for("the separately reported Spotify source level", |lab| {
+        lab.published()["spotify"] == true && lab.published()["spotify_volume"] == 30
+    });
+    lab.wait_for("three source observations", |lab| {
+        fs::read_to_string(lab.path("soloist.log")).unwrap_or_default()
+            .lines().filter(|line| *line == "soloist ctl now").count() >= 3
+    });
+    fs::write(lab.path("soloist.volume"), "60").unwrap();
+    lab.wait_for("the changed source level", |lab| {
+        lab.published()["spotify_volume"] == 60
+    });
+    assert_eq!(lab.field(&format!("vol.{DEVICE}")), "31");
+    assert_eq!(lab.field("vol.ouros_eq"), "100");
+    assert!(!lab.log().contains("set-sink-volume"));
+    assert!(!lab.log().contains("set-sink-mute"));
+    let log = fs::read_to_string(lab.path("soloist.log")).unwrap();
+    assert!(!log.contains("ctl volume"), "observation wrote the source: {log}");
+}
+
+#[test]
+fn unified_one_shot_volume_resolves_a_stranded_virtual_default_to_the_device() {
+    let mut lab = Lab::new("one-shot-physical");
+    lab.prime();
+    lab.write_state(&format!(
+        "default=ouros_eq\nsinks={DEVICE} ouros_eq\nmodule=1\nvol.{DEVICE}=31\nmute.{DEVICE}=yes\nvol.ouros_eq=100\nmute.ouros_eq=no\n"
+    ));
+    assert!(lab.run(&["--volume", "42"]).status.success());
+    assert_eq!(lab.field(&format!("vol.{DEVICE}")), "42");
+    assert_eq!(lab.field(&format!("mute.{DEVICE}")), "yes");
+    assert_eq!(lab.field("vol.ouros_eq"), "100");
+    assert!(!lab.log().contains("set-sink-volume ouros_eq"));
+}
+
+#[test]
+fn unified_headless_source_status_remains_current_without_an_audio_engine() {
+    let mut lab = Lab::new("source-without-engine");
+    lab.write_state(&format!(
+        "default={DEVICE}\nsinks={DEVICE}\nmodule=0\nmute.{DEVICE}=yes\n"
+    ));
+    fs::write(lab.path("soloist.volume"), "23").unwrap();
+    lab.start();
+    lab.wait_until_listening();
+    lab.wait_for("source status without a readable output", |lab| {
+        lab.published()["engine"] == false && lab.published()["spotify_volume"] == 23
+    });
+    assert!(!lab.engaged());
+    assert!(!lab.log().contains("set-sink-volume"));
+    assert!(!lab.log().contains("set-sink-mute"));
 }

@@ -27,6 +27,8 @@ pub struct Theme {
     pub urgent: Color32,
     pub border: Color32,
     pub border_width: f32,
+    font_sizes: [f32; 5],
+    font_scale: f32,
 }
 
 fn state_home() -> PathBuf {
@@ -46,6 +48,31 @@ fn theme_directory() -> PathBuf {
     state_home().join("omarchy/current/theme")
 }
 
+
+fn user_shell_path() -> PathBuf {
+    let config = std::env::var_os("XDG_CONFIG_HOME").map(PathBuf::from).unwrap_or_else(|| {
+        std::env::var_os("HOME").map(PathBuf::from).unwrap_or_default().join(".config")
+    });
+    config.join("omarchy/shell.toml")
+}
+
+fn typography(values: &HashMap<String, String>) -> (f32, [f32; 5]) {
+    // Commons.Style's Date-menu tokens, including per-token pins.
+    let positive = |key: &str, fallback: f32| {
+        let value = number(values, key, fallback).trunc();
+        if value.is_finite() && value > 0.0 { value } else { fallback }
+    };
+    let base = number(values, "font.base-size", 12.0).trunc();
+    let base = if base.is_finite() { base.max(1.0) } else { 12.0 };
+    let sizes = [
+        ("font.caption", 0.833),
+        ("font.body-small", 0.917),
+        ("font.body", 1.0),
+        ("font.subtitle", 1.083),
+        ("font.title", 1.167),
+    ].map(|(key, ratio)| positive(key, (base * ratio).round().max(1.0)));
+    (base, sizes)
+}
 /// Flatten `section.key` values out of a small TOML file. The shell's files use
 /// nothing fancier than strings, numbers and comments, so a full parser would be
 /// more machinery than the job needs.
@@ -167,7 +194,14 @@ impl Theme {
     pub fn load() -> Self {
         let directory = theme_directory();
         let colors = flatten(&directory.join("colors.toml"));
-        let shell = flatten(&directory.join("shell.toml"));
+        let mut shell = flatten(&directory.join("shell.toml"));
+        shell.extend(flatten(&user_shell_path()));
+        let (font_base, font_sizes) = typography(&shell);
+        let reference = [0.833, 0.917, 1.0, 1.083, 1.167];
+        let pinned_scale = font_sizes.iter().zip(reference)
+            .map(|(size, ratio)| size / (font_base * ratio).round().max(1.0))
+            .fold(1.0_f32, f32::max);
+        let font_scale = font_base / 14.0 * pinned_scale;
 
         let foreground = parse_color(colors.get("foreground").map(String::as_str).unwrap_or(""))
             .unwrap_or(FALLBACK_FOREGROUND);
@@ -188,7 +222,20 @@ impl Theme {
             urgent,
             border: with_alpha(border, border_alpha),
             border_width,
+            font_sizes,
+            font_scale,
         }
+    }
+
+    /// The surface and input scale together from the station's 14px body.
+    pub fn font_scale(&self) -> f32 {
+        self.font_scale
+    }
+
+    /// Exact shell tokens in reference coordinates, not rounded twice.
+    pub fn font_size(&self, reference: f32) -> f32 {
+        let index = (reference as usize).saturating_sub(12).min(4);
+        self.font_sizes[index] / self.font_scale()
     }
 
     /// The card background: the theme's popup surface, lifted very slightly at
@@ -285,8 +332,24 @@ mod tests {
             urgent: FALLBACK_URGENT,
             border: with_alpha(FALLBACK_ACCENT, 1.0),
             border_width: 2.0,
+            font_sizes: [10.0, 11.0, 12.0, 13.0, 14.0],
+            font_scale: 12.0 / 14.0,
         };
         assert_eq!(theme.background, FALLBACK_BACKGROUND);
         assert_ne!(theme.card_top(), theme.card_bottom());
+    }
+
+    #[test]
+    fn shell_font_tokens_follow_base_and_user_pins() {
+        let mut values = HashMap::from([
+            ("font.base-size".into(), "14".into()),
+            ("font.caption".into(), "11".into()),
+        ]);
+        assert_eq!(typography(&values), (14.0, [11.0, 13.0, 14.0, 15.0, 16.0]));
+        values.insert("font.base-size".into(), "18".into());
+        values.insert("font.body".into(), "NaN".into());
+        assert_eq!(typography(&values), (18.0, [11.0, 17.0, 18.0, 19.0, 21.0]));
+        values.insert("font.base-size".into(), "0".into());
+        assert_eq!(typography(&values).0, 1.0);
     }
 }

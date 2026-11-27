@@ -159,6 +159,7 @@ struct Panel {
     configured: bool,
     size: (usize, usize),
     scale: i32,
+    font_scale: f32,
     buffers: Vec<ShmBuffer>,
 }
 
@@ -378,8 +379,8 @@ pub fn run(app: OurEq, control: Control, open: bool, anchor: Option<Anchor>) -> 
         }
 
         if open && sink.last_frame.elapsed() >= FRAME_INTERVAL {
-            frame(&mut sink);
             sink.last_frame = Instant::now();
+            frame(&mut sink);
             sink.frames_drawn += 1;
             let window = sink.fps_window.elapsed();
             if window >= Duration::from_secs(1) {
@@ -491,39 +492,44 @@ fn open_panel(sink: &mut Sink) {
     layer.set_exclusive_zone(0);
     layer.set_keyboard_interactivity(zwlr_layer_surface_v1::KeyboardInteractivity::OnDemand);
 
+    let font_scale = crate::theme::Theme::load().font_scale();
+    let width = (PANEL_WIDTH as f32 * font_scale).round() as usize;
     let available = logical.map(|(_, height)| height).unwrap_or(1000);
-    let height = PANEL_HEIGHT.min((available - GAP_BELOW_BAR - SCREEN_MARGIN).max(320) as usize);
+    let height = (PANEL_HEIGHT as f32 * font_scale).round() as usize;
     let top = match &anchor {
         Some(anchor) => anchor.y + anchor.height + GAP_BELOW_BAR,
         None => GAP_BELOW_BAR,
     }
     .max(GAP_BELOW_BAR);
     let mut left = match &anchor {
-        Some(anchor) => anchor.x + anchor.width - PANEL_WIDTH as i32,
-        None => logical.map(|(width, _)| width).unwrap_or(1400) - PANEL_WIDTH as i32,
+        Some(anchor) => anchor.x + anchor.width - width as i32,
+        None => logical.map(|(width, _)| width).unwrap_or(1400) - width as i32,
     };
     if let Some((width, _)) = logical {
-        left = left.min(width - PANEL_WIDTH as i32 - SCREEN_MARGIN);
+        left = left.min(width - (PANEL_WIDTH as f32 * font_scale).round() as i32 - SCREEN_MARGIN);
     }
     left = left.max(SCREEN_MARGIN);
 
     layer.set_margin(top, 0, 0, left);
-    layer.set_size(PANEL_WIDTH as u32, height as u32);
+    let height = height.min((available - top - SCREEN_MARGIN).max(1) as usize);
+    layer.set_size(width as u32, height as u32);
     let scale = output_scale(sink);
     surface.set_buffer_scale(scale);
-    sink.canvas.scale = scale as f32;
-    sink.canvas.resize(PANEL_WIDTH * scale as usize, height * scale as usize);
+    sink.canvas.scale = scale as f32 * font_scale;
+    sink.canvas.resize(width * scale as usize, height * scale as usize);
     surface.commit();
 
     sink.panel = Some(Panel {
         surface,
         layer,
         configured: false,
-        size: (PANEL_WIDTH, height),
+        size: (width, height),
         scale,
+        font_scale,
         buffers: Vec::new(),
     });
     sink.app.opened();
+    ui::install_fonts(&sink.context);
     sink.pointer_left_at = None;
     sink.keyboard_focus = false;
     sink.pointer_entered = false;
@@ -619,10 +625,13 @@ fn frame(sink: &mut Sink) {
     let (width, height) = panel.size;
     let scale = panel.scale.max(1);
 
-    sink.context.set_pixels_per_point(scale as f32);
+    let font_scale = panel.font_scale;
+    sink.context.set_pixels_per_point(scale as f32 * font_scale);
     let time = sink.started.elapsed().as_secs_f64();
     let raw = egui::RawInput {
-        screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(width as f32, height as f32))),
+        screen_rect: Some(Rect::from_min_size(
+            Pos2::ZERO, vec2(width as f32 / font_scale, height as f32 / font_scale),
+        )),
         time: Some(time),
         modifiers: sink.modifiers,
         events: std::mem::take(&mut sink.events),
@@ -649,7 +658,7 @@ fn frame(sink: &mut Sink) {
     let pixels_per_point = context.pixels_per_point();
     let primitives = context.tessellate(output.shapes, pixels_per_point);
     canvas.clear();
-    canvas.scale = scale as f32;
+    canvas.scale = scale as f32 * font_scale;
     let bands = std::thread::available_parallelism()
         .map(|threads| threads.get().saturating_sub(1).clamp(1, 6))
         .unwrap_or(1);
@@ -870,7 +879,8 @@ impl Dispatch<wl_pointer::WlPointer, ()> for Sink {
                 surface_y,
                 ..
             } => {
-                let position = pos2(surface_x as f32, surface_y as f32);
+                let font_scale = state.panel.as_ref().map(|panel| panel.font_scale).unwrap_or(1.0);
+                let position = pos2(surface_x as f32 / font_scale, surface_y as f32 / font_scale);
                 state.pointer_position = Some(position);
                 state.pointer_left_at = None;
                 state.pointer_entered = true;
@@ -910,7 +920,11 @@ impl Dispatch<wl_pointer::WlPointer, ()> for Sink {
                 if matches!(axis, WEnum::Value(wl_pointer::Axis::VerticalScroll)) {
                     state.events.push(Event::MouseWheel {
                         unit: egui::MouseWheelUnit::Point,
-                        delta: Vec2::new(0.0, (value * -18.0) as f32),
+                        delta: Vec2::new(
+                            0.0,
+                            (value * -18.0) as f32
+                                / state.panel.as_ref().map(|panel| panel.font_scale).unwrap_or(1.0),
+                        ),
                         modifiers: state.modifiers,
                     });
                 }

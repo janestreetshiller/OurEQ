@@ -94,6 +94,8 @@ case "${1:-}" in
       *sink_name=ouros_eq*)
         sed -i "s/^module=.*/module=1/" "$state"
         sed -i "s/^sinks=.*/sinks=$sinks ouros_eq/" "$state"
+        set_sink_key vol ouros_eq 100
+        set_sink_key mute ouros_eq no
         ;;
     esac
     printf '42\n'

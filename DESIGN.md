@@ -2,11 +2,9 @@
 
 ## One mixer, one volume
 
-The panel has exactly one volume: `VOL`. It is the output's level — the same
-sink the system volume keys and the shell's indicator move. The device itself is
-held at unity while the equalizer runs, and the mixer's level is written back to
-the device when the equalizer stops, so starting, working and quitting never
-change the loudness.
+The panel has exactly one master volume: the physical output's own level and
+mute. Omarchy resolves OurEQ's named downstream playback stream to that same
+device. The EQ sink stays at unity; no device level is saved back on exit.
 
 `TRIM` is not a second volume. It is the equalizer's output gain, the preamp a
 boosted shape needs, and `AUTO` prints the cut auto gain is applying. They are
@@ -25,9 +23,8 @@ must never jump. The rules, in order:
 3. Every change walks to its target in 2% steps. No single command moves the
    output by more than that.
 4. Relative steps are measured against the live level, never a cached state.
-5. The system keys move the pass-through; that change is moved onto the device
-   once and the pass-through returns to unity, so the keys can only take the
-   level down from where the fader left it.
+5. System keys and the shell's output slider resolve the named OurEQ playback
+   stream to the physical device. They do not adjust EQ input gain.
 6. A fader is grabbed, not jumped: a press away from the cap changes nothing
    until the pointer moves.
 7. The mute follows the device; quitting never unmutes into sound.
@@ -58,26 +55,27 @@ does not borrow the compositor's window rounding. One corner constant: zero.
 
 ## One type scale
 
-Every string in the panel is set from five sizes:
+The Date widget is the reference: fontconfig `monospace`, with the shell's
+theme and user `[font]` tokens. At the owner's current 14 px base:
 
-| Size | Role |
-| --- | --- |
-| 9 px | uppercase section labels, axis numbers, safety flags |
-| 10 px | menu metadata, status, help rows |
-| 11 px | values, menu rows, device line |
-| 12 px | the selected band's readout |
-| 14 px | the product name |
+| Token | Size | Role |
+| --- | --- | --- |
+| caption | 12 px | axes, section labels |
+| body-small | 13 px | metadata, status |
+| body | 14 px | values, menus |
+| subtitle | 15 px | band controls |
+| title | 16 px | product name |
 
-No ad-hoc size is allowed outside that list. Spacing sits on a 4 px rhythm;
-rows are 22, 24, 26 or 28 px.
+The 520×620 reference composition and pointer mapping scale with the font base.
+Per-token overrides retain the shell's exact rounded sizes. Spacing stays on a
+4 px rhythm; larger type receives larger controls, not clipped old rectangles.
 
 ## One place per value
 
 A value is printed once, where it belongs:
 
-- the selected band's frequency, gain and Q live on the readout line; a chip
-  over another node prints that node's values while the pointer is on it, and a
-  chip never prints the band the readout already carries;
+- the selected band's frequency, gain and Q live in its inspector, with the
+  same band identity used by the graph and strip;
 - the preset's name appears in the preset row only — the sub line carries the
   output and the Spotify source, not a second copy of the preset;
 - the limiter and clip flags live over the meter they describe;
@@ -93,11 +91,15 @@ float happens to have: integer percent for volume, one decimal for dB, one
 decimal for Q and for a peak's width in octaves, one decimal for kilohertz under
 10 kHz and whole kilohertz above. Zero is printed as `0 dB`, not `+0.0 dB`.
 
-## One status line, not tips
+## Quiet visual hierarchy
 
-Anything that explains a control — a node's frequency, gain, Q and width, the
-level under the pointer, a preset's device, a shortcut — belongs on the readout
-line above the band strip, or on the node chip while another node is under the
-pointer. It falls back to the selected band. No floating tips, no info cards, no
-boxes that open to explain a control. The panel stays quiet: graph, mixer, one
-line of type.
+The selected filter gets visual emphasis on the graph; the analyzer remains
+real measured audio. The inspector owns precision adjustments. Presets, master
+volume and EQ trim remain distinct rows; secondary settings stay in menus.
+No extra meters, animated decoration or competing copies of settings.
+
+## OurMixer
+
+OurMixer is the next product expansion: reverb, FX and broader auditory shaping
+around the same output and master gain. This direction stays in the design notes,
+not as roadmap copy or inactive controls in the working panel.

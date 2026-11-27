@@ -24,13 +24,12 @@ which happens after a click inside it.
 
 The picker for where the panel goes is the bar item itself: the widget sends its
 own screen rectangle with `--toggle --at x,y,w,h,screen`, and the application
-clamps the surface under it. The panel is 400×464 logical pixels, sized for a
-readable curve, the band strip, the mixer and one row of secondary controls,
-and redraws at 60 frames a second while it is open. The frame is rasterised in
-horizontal bands across the machine's cores, so a hi-dpi 800×928 buffer keeps
-its budget; `oure q --bench` prints the panel's frame cost and ceiling on the
-machine it runs on. Folded, it idles on the state-write tick instead of
-drawing
+clamps the surface under it. At the current Date-widget standard (14 px body),
+the panel is 520×620 logical pixels: curve, selected-band inspector, band strip,
+preset, master volume and EQ trim. Text and geometry follow the shell's font
+base size together. It redraws at 60 frames a second while open, rasterising
+horizontal bands across the machine's cores; `oureq --bench` prints its frame cost.
+Folded, it idles on the state-write tick instead of drawing.
 
 ## The mixer
 
@@ -45,10 +44,9 @@ not a second stage.
   own.
 - A device whose level cannot be read is not taken over at all.
 - Every fader move walks to its target in 2% steps, never in one jump.
-- The system volume keys move the equalizer sink; those changes are moved onto
-  the device once and the pass-through returns to unity. The keys can take the
-  level down from where the fader left it and can mute, but they cannot invent a
-  level above the device's own.
+- Omarchy's volume keys and output slider follow the named OurEQ playback
+  stream to the physical device. Their value, mute and the panel's master fader
+  therefore refer to the same output, not to the unity EQ sink.
 - The bar wheel sends a *relative* step which the application measures against
   the live device level, so a stale state file cannot turn one notch into a
   jump.
@@ -56,9 +54,8 @@ not a second stage.
   changes nothing, and only moving the pointer does. The wheel moves the volume
   in 5% steps and the output gain in 0.5 dB steps; `Alt` makes either fine.
   Double-clicking the gain row returns the output gain to unity.
-- `M` or the `MUTE` button mutes the device. The mute travels through the
-  equalizer sink so the panel and the system agree, and quitting leaves the
-  device muted rather than unmuting into sound.
+- `M` or the `MUTE` button mutes the physical device. The panel and Omarchy
+  read that same mute, and quitting never unmutes into sound.
 
 The `0 dB` row under the mixer is the equalizer's output gain (trim), not a
 second volume: it is the preamp a boosted shape needs, and `AUTO` shows the cut
@@ -131,16 +128,20 @@ node widens or narrows it inside that type's range.
 
 `Soloist` is a headless Spotify Connect player: it decodes Spotify (including
 the lossless tier) and hands the stream to PipeWire. OurEQ does not touch that
-decode. The equalizer runs on the float mix after it, nothing is re-encoded, and
-the mixer is the only level applied.
+decode. The equalizer runs on the float mix after it; nothing is re-encoded.
 
 - `⋯ → Link Spotify…` asks for the Soloist API key, writes it to
   `~/.config/soloist/env` with mode 600, installs the user service if it is
   missing, restarts it, and waits until Spotify accepts the login. It reports the
   device name Spotify will show.
-- Soloist's own volume is pinned to unity. If Spotify's app changes the device
-  volume, that change is moved into the mixer once and Soloist returns to 100 —
-  one attenuator, one number, in both directions.
+- Soloist's source gain remains native to Soloist. OurEQ observes it and does
+  not repeatedly multiply it into the master or force it back to 100%.
+- **Unified Soloist gain is not implemented.** The installed Soloist maps its
+  Connect volume bidirectionally to its own PipeWire stream. A true single-gain
+  integration needs an external-volume backend that targets the physical
+  master without attenuating that stream. The published binary exposes no such
+  option, and its public repository contains no implementation source.
+  Relabeling the source or resetting its slider would not solve that constraint.
 - `Unlink Spotify` clears the key and stops the service. Playback hands back to
   whatever Spotify last used.
 - The panel's `Spotify` line appears only while linked; the ⋯ menu shows the
@@ -213,12 +214,23 @@ accent, border and text, and the shell's own typeface is used. The theme is
 re-read every time the panel opens, so switching themes applies without a
 restart.
 
-Chrome is **squared**: cards, menus, buttons, switches, fader caps and the bar
-mark all have square corners by design. One type scale sets every string in the
-panel — 9 px labels and axis numbers, 10 px status and menu metadata, 11 px
-values and menu rows, 12 px band readout, 14 px product name — so nothing is
-sized by feel. Spacing sits on a 4 px rhythm and controls are laid out so no label sits
-under another; a value is printed once, in the one place that owns it.
+Chrome is **squared**: cards, menus, buttons, switches and fader caps. Typography
+uses the Date widget's fontconfig `monospace` family and the shell's type tokens,
+including theme values and `~/.config/omarchy/shell.toml` overrides. At a 14 px
+base, caption / small body / body / subtitle / title are 12 / 13 / 14 / 15 / 16 px.
+Panel geometry and pointer coordinates scale with that base; text is not squeezed
+into the former 9 px layout. Reopening reloads the theme and fonts.
+
+The selected band's identity follows its graph node, strip slot and inspector.
+Frequency, gain and Q belong to that inspector, with fine adjustment available
+without leaving the curve. Visual emphasis describes the selected filter, not
+an extra decorative display.
+
+## OurMixer
+
+OurMixer is the next expansion: reverb, FX and broader sound shaping, composed
+around this same master volume and output path. OurEQ remains the working EQ;
+reverb and FX remain the expansion direction, not features claimed in this release.
 
 ## Install
 

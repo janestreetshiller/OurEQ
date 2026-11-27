@@ -268,10 +268,8 @@ fn mixing_available() -> bool {
 
 /// One sink's level and mute, and the one place a level is ever moved.
 ///
-/// The engine uses one `Mixer` for the physical output; the panel uses another
-/// for the equalizer pass-through. Every read is a `pactl` query, every write
-/// walks in 2% steps, and no caller has to remember which sink it is talking
-/// to.
+/// The engine and panel address the physical output. The private equalizer
+/// sink is routing only; it must never become a second volume authority.
 #[derive(Clone, Debug)]
 pub struct Mixer {
     sink: String,
@@ -283,7 +281,12 @@ impl Mixer {
     }
 
     pub fn default_sink() -> Option<Self> {
-        default_sink().map(Self::named)
+        let sink = default_sink()?;
+        if sink != SINK {
+            return Some(Self::named(sink));
+        }
+        let target = load_session()?.target;
+        sinks().contains(&target).then(|| Self::named(target))
     }
 
     pub fn level(&self) -> Option<f32> {
@@ -332,16 +335,6 @@ impl Mixer {
             return None;
         }
         set_sink_mute(&self.sink, muted)
-    }
-
-    /// The pass-through is put back to unity directly: it starts from the
-    /// level the system keys left, and the device has already taken the new
-    /// level, so this is a single safe step, not a fade the pointer waits on.
-    pub fn set_unity(&self) {
-        if !mixing_available() {
-            return;
-        }
-        let _ = set_sink_volume(&self.sink, 1.0);
     }
 }
 
@@ -632,7 +625,7 @@ pub struct AudioEngine {
     capture: Option<Child>,
     playback: Option<Child>,
     settings: EqSettings,
-    /// The device's own level before it was set to unity, kept for recovery.
+    /// The device's own starting level, kept for the session record only.
     device_volume: Option<f32>,
     /// The output's own rate and channel count; the pipeline follows them.
     rate: u32,
@@ -657,7 +650,7 @@ fn spawn_pipeline(
     stop: Arc<AtomicBool>,
     settings: EqSettings,
 ) -> Result<Pipeline, String> {
-    let capture = Command::new("parec")
+    let mut capture = Command::new("parec")
         .args([
             &format!("--device={SINK}.monitor"),
             "--format=float32le",
@@ -673,6 +666,12 @@ fn spawn_pipeline(
     let playback = Command::new("pacat")
         .args([
             "--playback",
+            // Omarchy follows this prefix from the virtual default sink to
+            // the physical sink containing our playback stream.
+            "--property=node.name=ouros_eq.output",
+            "--property=application.id=md.ouros.oureq",
+            "--property=application.name=OurEQ",
+            "--property=node.dont-reconnect=true",
             &format!("--device={target}"),
             "--format=float32le",
             &format!("--rate={}", format.rate),
@@ -682,15 +681,26 @@ fn spawn_pipeline(
         ])
         .stdin(Stdio::piped())
         .stderr(Stdio::null())
-        .spawn()
-        .map_err(|error| format!("pacat: {error}"))?;
-
-    let mut capture = capture;
-    let mut playback = playback;
-    let capture_out = capture.stdout.take().ok_or("parec produced no stream")?;
-    let playback_in = playback.stdin.take().ok_or("pacat accepted no stream")?;
+        .spawn();
+    let mut playback = match playback {
+        Ok(playback) => playback,
+        Err(error) => {
+            let _ = capture.kill();
+            let _ = capture.wait();
+            return Err(format!("pacat: {error}"));
+        }
+    };
+    let (Some(capture_out), Some(playback_in)) =
+        (capture.stdout.take(), playback.stdin.take())
+    else {
+        let _ = capture.kill();
+        let _ = playback.kill();
+        let _ = capture.wait();
+        let _ = playback.wait();
+        return Err("The audio children did not provide their streams.".into());
+    };
     let thread_stop = Arc::clone(&stop);
-    std::thread::Builder::new()
+    let renderer = std::thread::Builder::new()
         .name("oureq-dsp".into())
         .spawn(move || {
             render(
@@ -703,8 +713,14 @@ fn spawn_pipeline(
                 settings,
                 format,
             );
-        })
-        .map_err(|error| format!("audio thread: {error}"))?;
+        });
+    if let Err(error) = renderer {
+        let _ = capture.kill();
+        let _ = playback.kill();
+        let _ = capture.wait();
+        let _ = playback.wait();
+        return Err(format!("audio thread: {error}"));
+    }
     Ok(Pipeline {
         capture,
         playback,
@@ -806,22 +822,13 @@ impl AudioEngine {
         let device_volume = sink_volume(&target).ok_or(
             "Could not read the output level, so OurEQ left the output alone.",
         )?;
-        let device_muted = sink_mute(&target).unwrap_or(false);
         let format = device_format(&target).unwrap_or(OutputFormat {
             rate: DEFAULT_RATE,
             channels: DEFAULT_CHANNELS,
         });
         install_sink(format)?;
-        if set_sink_volume(SINK, 1.0).is_none() {
-            abandon_start(&target, device_muted);
-            return Err("The equalizer sink did not come up, so the output was left alone.".into());
-        }
-        let _ = set_sink_mute(SINK, device_muted);
-        // The mixer owns the mute; the device is unmuted underneath it, so the
-        // panel's unmute is the one that matters.
-        let _ = set_sink_mute(&target, false);
         if let Err(error) = pactl(&["set-default-sink", SINK]) {
-            abandon_start(&target, device_muted);
+            abandon_start(&target);
             return Err(error);
         }
         // Everything that was already playing moves across, so the equalizer
@@ -876,18 +883,20 @@ impl AudioEngine {
         if target == self.target {
             return Ok(());
         }
-        if !sinks().iter().any(|name| name == target) {
+        if target == SINK || !sinks().iter().any(|name| name == target) {
             return Err("That output is not connected.".into());
         }
-        // The new device keeps its own level and mute. The equalizer sink stays
-        // at unity, and it takes the mute so the panel still owns it.
+        // A target owns its level and mute before, during and after routing.
+        // Switching devices never changes either control.
         let new_device_volume = sink_volume(target);
-        let new_device_muted = sink_mute(target).unwrap_or(false);
         let format = device_format(target).unwrap_or(OutputFormat {
             rate: DEFAULT_RATE,
             channels: DEFAULT_CHANNELS,
         });
+        pactl(&["set-default-sink", SINK])?;
         self.stop.store(true, Ordering::Relaxed);
+        VOLUME_EPOCH.fetch_add(1, Ordering::SeqCst);
+        VOLUME_RAMPING.store(false, Ordering::SeqCst);
         if let Some(mut capture) = self.capture.take() {
             let _ = capture.kill();
             let _ = capture.wait();
@@ -896,9 +905,6 @@ impl AudioEngine {
             let _ = playback.kill();
             let _ = playback.wait();
         }
-        let _ = set_sink_volume(SINK, 1.0);
-        let _ = set_sink_mute(SINK, new_device_muted);
-        let _ = set_sink_mute(target, false);
         let stop = Arc::new(AtomicBool::new(false));
         let pipeline = match spawn_pipeline(
             target,
@@ -911,9 +917,8 @@ impl AudioEngine {
         ) {
             Ok(pipeline) => pipeline,
             Err(error) => {
-                // The old device is already released: put it back at the mixer
-                // level and bring its stream up again, so a failed switch is
-                // not a silent machine.
+                // Bring the previous stream back without touching either
+                // device's level or mute.
                 let previous_format = OutputFormat {
                     rate: self.rate,
                     channels: self.channels,
@@ -938,10 +943,6 @@ impl AudioEngine {
                 return Err(error);
             }
         };
-        if let Err(error) = pactl(&["set-default-sink", SINK]) {
-            let _ = set_sink_mute(target, new_device_muted);
-            return Err(error);
-        }
         self.stop = stop;
         self.capture = Some(pipeline.capture);
         self.playback = Some(pipeline.playback);
@@ -1022,6 +1023,8 @@ impl AudioEngine {
             return;
         }
         self.restored = true;
+        VOLUME_EPOCH.fetch_add(1, Ordering::SeqCst);
+        VOLUME_RAMPING.store(false, Ordering::SeqCst);
         self.stop.store(true, Ordering::Relaxed);
         if let Some(capture) = self.capture.take() {
             let mut capture = capture;
@@ -1043,27 +1046,28 @@ impl Drop for AudioEngine {
     }
 }
 
-/// Put a device back exactly where it was found, when a start had to stop
-/// half-way. No volume is written: the device was never changed.
-fn abandon_start(target: &str, muted: bool) {
-    let _ = set_sink_mute(target, muted);
+/// Undo routing after a failed start. The device controls were never changed.
+fn abandon_start(target: &str) {
     let _ = pactl(&["set-default-sink", target]);
     unload_sink();
 }
 
 pub fn restore_output(target: &str) {
-    // The device already holds the level the owner set, so quitting writes no
-    // volume at all. Only the mute follows the mixer, so quitting while muted
-    // does not unmute into sound.
-    let muted = sink_mute(SINK).unwrap_or(false);
-    // Streams go back first, then the default, so the system is never pointed
-    // at a sink that is about to be unloaded.
-    if !target.is_empty() {
-        release_streams(target);
-        if muted {
-            let _ = set_sink_mute(target, true);
+    // Never write a level or clear a mute during teardown. If the output was
+    // unplugged, mute any fallback before streams can be handed to it.
+    let live = sinks();
+    let destination = live.iter().find(|name| name.as_str() == target)
+        .or_else(|| live.iter().find(|name| name.as_str() != SINK));
+    if let Some(destination) = destination {
+        let changing_device = destination != target;
+        let muted = sink_mute(SINK).unwrap_or(false);
+        if (changing_device || muted) && set_sink_mute(destination, true).is_none() {
+            // Keep the silent routing sink instead of risking an audible
+            // automatic fallback when the audio server refuses the mute.
+            return;
         }
-        let _ = pactl(&["set-default-sink", target]);
+        release_streams(destination);
+        let _ = pactl(&["set-default-sink", destination]);
     }
     unload_sink();
 }
@@ -1071,17 +1075,9 @@ pub fn restore_output(target: &str) {
 /// Put the system back if a previous run ended without restoring it.
 pub fn recover_output() {
     if default_sink().as_deref() == Some(SINK) {
-        let target = load_session()
-            .map(|session| session.target)
-            .filter(|name| name != SINK && sinks().contains(name))
-            .or_else(|| sinks().into_iter().find(|name| name != SINK));
-        if let Some(target) = &target {
-            release_streams(target);
-            if sink_mute(SINK).unwrap_or(false) {
-                let _ = set_sink_mute(target, true);
-            }
-            let _ = pactl(&["set-default-sink", target]);
-        }
+        let target = load_session().map(|session| session.target).unwrap_or_default();
+        restore_output(&target);
+        return;
     }
     if sinks().iter().any(|name| name == SINK) {
         unload_sink();
@@ -1091,16 +1087,14 @@ pub fn recover_output() {
 pub fn force_restore() -> String {
     let target = load_session()
         .map(|session| session.target)
-        .filter(|name| name != SINK && sinks().contains(name))
-        .or_else(|| sinks().into_iter().find(|name| name != SINK))
-        .or_else(default_sink);
-    match target {
-        Some(target) => {
-            release_streams(&target);
-            // Recovery never writes a level: the device kept its own.
-            let _ = pactl(&["set-default-sink", &target]);
-            unload_sink();
-            target
+        .or_else(|| default_sink().filter(|name| name != SINK))
+        .unwrap_or_default();
+    let destination = sinks().into_iter().find(|name| name == &target)
+        .or_else(|| sinks().into_iter().find(|name| name != SINK));
+    match destination {
+        Some(destination) => {
+            restore_output(&target);
+            destination
         }
         None => {
             unload_sink();

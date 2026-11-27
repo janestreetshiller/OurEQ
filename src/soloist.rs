@@ -1,10 +1,9 @@
 //! Spotify Soloist: the headless Connect player, seen from the panel.
 //!
-//! Soloist decodes Spotify (including its lossless tier) and hands the stream to
-//! PipeWire. OurEQ does not touch that decode: the equalizer runs on the float
-//! mix after it, and the mixer owns the one volume control. That one rule is
-//! what keeps the sound lossless end to end — nothing is re-encoded, and the
-//! only level applied is the mixer's.
+//! Soloist decodes Spotify and hands a native PipeWire stream to OurEQ. The
+//! physical output is OurEQ's master volume; Soloist's source volume remains a
+//! separate control because its binary backend applies and reports stream gain.
+//! Observing it must never multiply the master or reset the source to 100%.
 //!
 //! Linking writes the API key where the user service reads it, installs that
 //! service if it is missing, and waits until Spotify accepts the login. The
@@ -14,8 +13,7 @@
 use std::path::PathBuf;
 use std::process::Command;
 
-/// Soloist's own volume is pinned to unity, because the mixer already applies
-/// the level. Two attenuations in series would make the panel's number a lie.
+/// Numeric unity for the synthetic preview; never enforced on a live player.
 pub const UNITY_VOLUME: u8 = 100;
 
 #[derive(Clone, Debug, Default)]
@@ -82,7 +80,7 @@ fn binary() -> Option<PathBuf> {
 }
 
 fn run(arguments: &[&str]) -> Option<String> {
-    let output = Command::new("soloist").args(arguments).output().ok()?;
+    let output = Command::new(binary()?).args(arguments).output().ok()?;
     if !output.status.success() {
         return None;
     }
@@ -140,10 +138,6 @@ pub fn state() -> State {
     state
 }
 
-pub fn set_volume(percent: u8) -> bool {
-    run(&["ctl", "volume", &percent.min(100).to_string()]).is_some()
-}
-
 /// A key is a token the Spotify developer dashboard issues: letters, digits,
 /// `-` and `_`. Anything else is a paste accident and is refused before it is
 /// written into a service environment file.
@@ -164,7 +158,7 @@ After=network-online.target pipewire.service\n\
 \n\
 [Service]\n\
 EnvironmentFile=%h/.config/soloist/env\n\
-ExecStart=%h/.local/bin/soloist -n {device} -k ${{SOLOIST_API_KEY}} -i {UNITY_VOLUME} -w 127.0.0.1:0\n\
+ExecStart=%h/.local/bin/soloist -n {device} -k ${{SOLOIST_API_KEY}} -w 127.0.0.1:0\n\
 Restart=on-failure\n\
 RestartSec=5\n\
 \n\
@@ -230,7 +224,6 @@ pub fn link(key: &str) -> Result<String, String> {
     for _ in 0..48 {
         let state = state();
         if state.logged_in {
-            let _ = set_volume(UNITY_VOLUME);
             return Ok(device);
         }
         std::thread::sleep(std::time::Duration::from_millis(250));
@@ -279,10 +272,10 @@ mod tests {
     }
 
     #[test]
-    fn a_service_unit_pins_the_volume_to_unity() {
+    fn a_service_unit_leaves_source_volume_to_the_player() {
         let unit = service_unit("ouros-pro");
         assert!(unit.contains("-n ouros-pro"));
-        assert!(unit.contains("-i 100"), "soloist must not attenuate: {unit}");
+        assert!(!unit.contains(" -i "), "linking must not force a source level: {unit}");
         assert!(unit.contains("SOLOIST_API_KEY"));
         assert!(unit.contains("Restart=on-failure"));
         assert!(unit.contains("WantedBy=default.target"));

@@ -1,0 +1,21 @@
+#!/usr/bin/env bash
+# No real player or credentials: status is opt-in, commands are always logged.
+set -u
+printf 'soloist %s\n' "$*" >>"$LAB/soloist.log"
+case "$*" in
+  'ctl status')
+    if [ -f "$LAB/soloist.volume" ]; then
+      printf 'soloist: running\n  logged in: yes\n  active device: yes\n'
+    else
+      exit 1
+    fi
+    ;;
+  'ctl now')
+    printf 'Regression track\n  playing | 0:00 / 3:00 | vol %s%%\n' "$(cat "$LAB/soloist.volume")"
+    ;;
+  'ctl volume '*)
+    # Exercise a failed acknowledgement without touching a live daemon.
+    exit 1
+    ;;
+  *) exit 1 ;;
+esac
