@@ -12,14 +12,29 @@ case "$verb" in
   *) printf 'Usage: oureq-media <play|pause|play-pause|next|previous>\n' >&2; exit 2 ;;
 esac
 
-# A toggle is read-then-act on Soloist. Serialize all key/panel actions so
-# rapid presses cannot read the same pre-toggle state.
+# One owner orders active Soloist commands and applies the same output cut as
+# the Audio card. A command whose delivery is uncertain must not be repeated.
+fallback_soloist=true
+if command -v oureq >/dev/null; then
+  if oureq --media "$verb"; then
+    exit 0
+  else
+    case $? in
+      3) ;;                           # controller absent: keep old handoff
+      4) fallback_soloist=false ;;     # inactive: address Spotify Desktop
+      *) exit 1 ;;
+    esac
+  fi
+fi
+
+# Serialize slow fallback queries and commands only when a controller is not
+# handling the active Spotify receiver.
 if [[ -n ${XDG_RUNTIME_DIR:-} ]]; then
   exec 9>"$XDG_RUNTIME_DIR/oureq-media.lock"
   flock -w 3 9
 fi
 
-if command -v soloist >/dev/null; then
+if $fallback_soloist && command -v soloist >/dev/null; then
   state=$(timeout 3 soloist ctl now --json 2>/dev/null || true)
   if jq -e '.is_active == true' >/dev/null 2>&1 <<<"$state"; then
     case "$verb" in

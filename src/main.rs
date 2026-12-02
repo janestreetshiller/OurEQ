@@ -76,6 +76,31 @@ fn main() {
         return;
     }
 
+    if let Some(index) = arguments.iter().position(|arg| arg == "--media") {
+        let Some(verb) = arguments.get(index + 1).filter(|verb| soloist::Media::parse(verb).is_some())
+            .filter(|_| arguments.len() == index + 2)
+        else {
+            fail("--media needs play, pause, play-pause, next or previous", 2);
+        };
+        let mut stream = match UnixStream::connect(audio::control_socket_path()) {
+            Ok(stream) => stream,
+            Err(error) if matches!(error.kind(), io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused) =>
+                std::process::exit(3),
+            Err(error) => fail(&error.to_string(), 1),
+        };
+        let mut reply = String::new();
+        stream.set_read_timeout(Some(Duration::from_secs(1)))
+            .and_then(|()| stream.write_all(format!("media {verb}").as_bytes()))
+            .and_then(|()| stream.shutdown(std::net::Shutdown::Write))
+            .and_then(|()| stream.read_to_string(&mut reply))
+            .unwrap_or_else(|error| fail(&error.to_string(), 1));
+        match reply.as_str() {
+            "ok" => return,
+            "inactive" => std::process::exit(4),
+            error => fail(error.strip_prefix("error ").unwrap_or("No media acknowledgement from OurEQ."), 1),
+        }
+    }
+
     if flag("--mute-toggle") {
         checked_command("mute-toggle", || {
             audio::Mixer::default_sink().ok_or("No physical output is available.")?

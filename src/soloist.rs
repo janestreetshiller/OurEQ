@@ -16,7 +16,7 @@ use std::net::{IpAddr, SocketAddr, TcpStream};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 use tungstenite::{Message, WebSocket};
@@ -155,6 +155,29 @@ pub enum Transport {
     Next,
 }
 
+pub(crate) enum Media {
+    Toggle,
+    Command(Transport),
+}
+
+impl Media {
+    pub(crate) fn parse(verb: &str) -> Option<Self> {
+        Some(match verb {
+            "play-pause" => Self::Toggle,
+            "play" => Self::Command(Transport::Play),
+            "pause" => Self::Command(Transport::Pause),
+            "next" => Self::Command(Transport::Next),
+            "previous" => Self::Command(Transport::Previous),
+            _ => return None,
+        })
+    }
+}
+
+enum Request {
+    Editor(Transport),
+    Media(Media),
+}
+
 #[derive(Clone, Debug)]
 pub struct Update {
     pub state: State,
@@ -165,14 +188,14 @@ pub struct Update {
 struct Shared {
     latest: Mutex<Option<Arc<Update>>>,
     refresh: AtomicBool,
-    inflight: AtomicBool,
+    inflight: AtomicUsize,
     stop: AtomicBool,
 }
 
 /// One owned worker does all endpoint discovery, socket I/O and reconnection.
 /// Construction is deliberately explicit so previews need not start a worker.
 pub struct Client {
-    commands: mpsc::SyncSender<Transport>,
+    commands: mpsc::SyncSender<Request>,
     shared: Arc<Shared>,
     wake: Option<Arc<Wake>>,
     thread: Mutex<Option<std::thread::JoinHandle<()>>>,
@@ -188,7 +211,7 @@ impl Client {
         let shared = Arc::new(Shared {
             latest: Mutex::new(None),
             refresh: AtomicBool::new(false),
-            inflight: AtomicBool::new(false),
+            inflight: AtomicUsize::new(0),
             stop: AtomicBool::new(false),
         });
         let mut wake = None;
@@ -214,11 +237,27 @@ impl Client {
     }
 
     pub fn send(&self, action: Transport) -> Result<(), String> {
-        if self.shared.inflight.compare_exchange(false, true, Ordering::AcqRel, Ordering::Relaxed).is_err() {
+        if self.shared.inflight.compare_exchange(0, 1, Ordering::AcqRel, Ordering::Relaxed).is_err() {
             return Err("Spotify is still completing the previous command.".into());
         }
-        self.commands.try_send(action).map_err(|error| {
-            self.shared.inflight.store(false, Ordering::Release);
+        self.enqueue(Request::Editor(action))
+    }
+
+    /// False is only returned before any command is accepted, permitting the
+    /// media wrapper to address Spotify Desktop instead. Never activate a
+    /// remote Connect session from a global media key.
+    pub(crate) fn send_media(&self, media: Media) -> Result<bool, String> {
+        let state = self.shared.latest.lock().unwrap();
+        if !state.as_ref().is_some_and(|update| update.state.linked() && update.state.active) {
+            return Ok(false);
+        }
+        self.shared.inflight.fetch_add(1, Ordering::AcqRel);
+        self.enqueue(Request::Media(media)).map(|()| true)
+    }
+
+    fn enqueue(&self, request: Request) -> Result<(), String> {
+        self.commands.try_send(request).map_err(|error| {
+            finish(&self.shared);
             match error {
                 mpsc::TrySendError::Full(_) => "Spotify command queue is full.".to_owned(),
                 mpsc::TrySendError::Disconnected(_) => "Spotify worker is not available.".to_owned(),
@@ -246,7 +285,7 @@ impl Client {
     }
 
     pub fn pending(&self) -> bool {
-        self.shared.inflight.load(Ordering::Acquire)
+        self.shared.inflight.load(Ordering::Acquire) != 0
     }
 
     fn wake(&self) {
@@ -449,15 +488,19 @@ struct Pending {
 fn publish(shared: &Shared, state: &State, pending: &Option<Pending>, error: &Option<String>) {
     *shared.latest.lock().unwrap() = Some(Arc::new(Update {
         state: state.clone(),
-        pending: pending.is_some() || shared.inflight.load(Ordering::Acquire),
+        pending: pending.is_some() || shared.inflight.load(Ordering::Acquire) != 0,
         error: error.clone(),
     }));
+}
+
+fn finish(shared: &Shared) {
+    shared.inflight.fetch_sub(1, Ordering::AcqRel);
 }
 
 fn disconnected(state: &mut State, pending: &mut Option<Pending>, shared: &Shared) {
     *state = State { installed: state.installed, ..State::default() };
     if pending.take().is_some() {
-        shared.inflight.store(false, Ordering::Release);
+        finish(shared);
     }
 }
 
@@ -465,7 +508,7 @@ pub(crate) fn receiver_pid(directory: &Path) -> Option<u32> {
     std::fs::read_to_string(directory.join("soloist.pid")).ok()?.trim().parse().ok()
 }
 
-fn worker(directory: Option<PathBuf>, receiver: mpsc::Receiver<Transport>, shared: Arc<Shared>, wake: &Wake) {
+fn worker(directory: Option<PathBuf>, receiver: mpsc::Receiver<Request>, shared: Arc<Shared>, wake: &Wake) {
     let directory = directory.unwrap_or_else(data_directory);
     let mut state = State::default();
     let mut socket = None;
@@ -528,19 +571,24 @@ fn worker(directory: Option<PathBuf>, receiver: mpsc::Receiver<Transport>, share
                 socket_error = Some(reason);
             }
         }
-        // The input queue is bounded; process at most one queue's worth before
-        // reading events, even if a caller keeps submitting commands.
+        // Resolve toggles against the receiver's latest confirmed state, not
+        // a shell snapshot taken while an earlier media key is still pending.
         for _ in 0..8 {
-            let Ok(action) = receiver.try_recv() else { break };
-            if pending.is_some() {
-                error = Some("Spotify is still completing the previous command.".into());
-            } else if !state.logged_in {
+            if pending.is_some() || socket_error.is_some() { break; }
+            let Ok(request) = receiver.try_recv() else { break };
+            let local_only = matches!(&request, Request::Media(_));
+            let action = match request {
+                Request::Editor(action) | Request::Media(Media::Command(action)) => action,
+                Request::Media(Media::Toggle) if state.playing => Transport::Pause,
+                Request::Media(Media::Toggle) => Transport::Play,
+            };
+            if !state.logged_in {
                 error = Some(if state.running {
                     "Spotify is not logged in.".into()
                 } else {
                     connection_error.clone().unwrap_or_else(|| "Spotify local API is not connected.".into())
                 });
-            } else if !state.active && !matches!(action, Transport::Play) {
+            } else if !state.active && (local_only || action != Transport::Play) {
                 error = Some("Spotify is playing on another device.".into());
             } else if let Some(socket) = socket.as_mut() {
                 let activating = matches!(action, Transport::Play) && !state.active;
@@ -572,7 +620,7 @@ fn worker(directory: Option<PathBuf>, receiver: mpsc::Receiver<Transport>, share
                 }
             }
             if pending.is_none() {
-                shared.inflight.store(false, Ordering::Release);
+                finish(&shared);
             }
             publish(&shared, &state, &pending, &error);
         }
@@ -588,9 +636,10 @@ fn worker(directory: Option<PathBuf>, receiver: mpsc::Receiver<Transport>, share
         }
         if pending.as_ref().is_some_and(|pending| pending.started.elapsed() >= COMMAND_TIMEOUT) {
             pending = None;
-            shared.inflight.store(false, Ordering::Release);
+            finish(&shared);
             error = Some("Spotify did not confirm the requested playback change.".into());
             publish(&shared, &state, &pending, &error);
+            continue;
         }
         let Some(connected) = socket.as_mut() else {
             wake.wait(None, Some(retry_at));
@@ -602,8 +651,7 @@ fn worker(directory: Option<PathBuf>, receiver: mpsc::Receiver<Transport>, share
                     Ok(event) => {
                         let kind = event["type"].as_str().unwrap_or("");
                         if kind == "error" {
-                            pending = None;
-                            shared.inflight.store(false, Ordering::Release);
+                            if pending.take().is_some() { finish(&shared); }
                             error = Some(event["message"].as_str()
                                 .unwrap_or("Spotify rejected the command.").to_string());
                             publish(&shared, &state, &pending, &error);
@@ -639,7 +687,7 @@ fn worker(directory: Option<PathBuf>, receiver: mpsc::Receiver<Transport>, share
                             if let Some(operation) = pending.as_mut() {
                                 if kind == "auth_state" && !state.logged_in {
                                     pending = None;
-                                    shared.inflight.store(false, Ordering::Release);
+                                    finish(&shared);
                                     error = Some("Spotify logged out before completing the command.".into());
                                 } else if operation.activating {
                                     // An acceptance acknowledgement is not activation.
@@ -669,7 +717,7 @@ fn worker(directory: Option<PathBuf>, receiver: mpsc::Receiver<Transport>, share
                                     };
                                     if confirmed {
                                         pending = None;
-                                        shared.inflight.store(false, Ordering::Release);
+                                        finish(&shared);
                                         error = None;
                                         changed = true;
                                     }
@@ -1185,6 +1233,30 @@ mod tests {
         assert!(!update.pending);
         drop(client);
         std::fs::remove_dir_all(&peer.directory).unwrap();
+    }
+
+    #[test]
+    fn global_toggles_wait_for_confirmation_and_do_not_take_over_a_remote_session() {
+        let peer = Peer::new(None);
+        let client = Client::start(Some(peer.directory.clone()));
+        peer.login(false);
+        observed(&client, |update| update.state.volume == Some(37));
+        assert!(!client.send_media(Media::Toggle).unwrap());
+        peer.snapshot(true, "playing", "spotify:track:4uLU6hMCjMI75M1A2tKUQC", "One", 37);
+        observed(&client, |update| update.state.active && update.state.playing);
+        assert!(client.send_media(Media::Toggle).unwrap());
+        assert!(client.send_media(Media::Toggle).unwrap());
+        peer.command("pause");
+        peer.emit(serde_json::json!({"type":"command_result", "command":"pause"}));
+        peer.command("get_state");
+        peer.emit(serde_json::json!({"type":"playback_changed", "status":"paused"}));
+        peer.command("play");
+        peer.emit(serde_json::json!({"type":"command_result", "command":"play"}));
+        peer.command("get_state");
+        peer.emit(serde_json::json!({"type":"playback_changed", "status":"playing"}));
+        observed(&client, |update| update.state.playing && !update.pending);
+        client.shutdown();
+        drop(peer);
     }
 
     #[test]

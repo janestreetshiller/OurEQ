@@ -157,9 +157,9 @@ decode. The equalizer runs on the float mix after it; nothing is re-encoded.
   `~/.config/soloist/env` with mode 600, installs the user service if it is
   missing, restarts it, and waits until Spotify accepts the login. It reports the
   device name Spotify will show.
-- Omarchy's play/pause, next and previous keys control the active Soloist
-  session that OurTunes uses, or the Spotify desktop player if Soloist is not
-  active. They do not target unrelated browser or media players.
+- Omarchy's media keys use the same playback and local Pause cut as the
+  Audio card for an active Soloist session. Otherwise they target Spotify
+  Desktop, not another app, and never take over a remote Connect session.
 - **Open in Ouros** opens OurTunes in the installed Ouros workspace, not a
   second Spotify client. **Get Ouros** opens the official download page when
   Ouros isn't installed.

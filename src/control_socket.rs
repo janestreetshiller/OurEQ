@@ -3,7 +3,7 @@
 use crate::audio;
 use crate::controller::{Action, Controller, KeyPress, Reply, ResultReply, VolumeKey};
 use crate::shell::{Anchor, Command, Control};
-use crate::soloist::Transport;
+use crate::soloist::{Media, Transport};
 use std::io::{self, BufRead, BufReader, Cursor, Write};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::PathBuf;
@@ -264,6 +264,15 @@ fn legacy(stream: &mut UnixStream, message: &str, visual: &Control, controller: 
             visual.send(Command::Hide);
         }
         "status" => stream.write_all(audio::read_state().as_bytes())?,
+        "media" => {
+            let result = Media::parse(args).ok_or_else(|| INVALID.to_owned())
+                .and_then(|command| controller.spotify.send_media(command));
+            match result {
+                Ok(true) => stream.write_all(b"ok")?,
+                Ok(false) => stream.write_all(b"inactive")?,
+                Err(error) => write!(stream, "error {error}")?,
+            }
+        }
         "volume" => {
             if let Some(action) = parse(verb, args)
                 && let Err(error) = controller.send(action, None)
