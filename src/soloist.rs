@@ -11,7 +11,9 @@
 //! daemon interrupts playback.
 
 use serde_json::Value;
+use std::io;
 use std::net::{IpAddr, SocketAddr, TcpStream};
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -31,6 +33,97 @@ pub struct State {
     pub playing: bool,
     pub volume: Option<u8>,
     pub track: Option<String>,
+    pub song: Option<Song>,
+    pub actions: PlaybackActions,
+}
+
+#[derive(Clone, Debug, serde::Serialize)]
+pub struct Song {
+    pub title: String,
+    pub artist: String,
+    pub artwork: Option<String>,
+    pub uri: Option<String>,
+}
+
+impl Song {
+    pub fn artist(&self) -> &str {
+        &self.artist
+    }
+
+    pub fn uri(&self) -> Option<&str> {
+        self.uri.as_deref()
+    }
+
+    pub fn artwork(&self) -> Option<&str> {
+        self.artwork.as_deref()
+    }
+}
+
+/// Account commands use the same Ouros Music Tools backend/profile as the web
+/// app. Soloist remains the playback engine; no desktop Spotify client is used.
+#[derive(Clone, Debug)]
+pub struct AccountError {
+    pub message: String,
+    pub connect_needed: bool,
+    pub mutation_may_have_applied: bool,
+}
+
+fn valid_track_uri(uri: &str) -> bool {
+    uri.strip_prefix("spotify:track:")
+        .is_some_and(|id| id.len() == 22 && id.bytes().all(|byte| byte.is_ascii_alphanumeric()))
+}
+
+/// Call from a worker, never the UI thread. A successful mutation reply already
+/// includes the backend's exact-URI readback; never replace a failed mutation
+/// with a later, unrelated successful probe.
+pub fn account_action(action: &str, uri: &str) -> Result<bool, AccountError> {
+    if !matches!(action, "saved-status" | "like" | "unlike") || !valid_track_uri(uri) {
+        return Err(AccountError {
+            message: "A Spotify track identity and account action are required.".into(),
+            connect_needed: false,
+            mutation_may_have_applied: false,
+        });
+    }
+    let output = Command::new("oureq-spotify").args([action, uri]).output()
+        .map_err(|error| AccountError {
+            message: format!("Could not start OurEQ’s Spotify account helper: {error}"),
+            connect_needed: false,
+            mutation_may_have_applied: false,
+        })?;
+    account_reply(action, uri, output.status.success(), &output.stdout)
+}
+
+fn account_reply(action: &str, uri: &str, success: bool, bytes: &[u8]) -> Result<bool, AccountError> {
+    let value = serde_json::from_slice::<Value>(bytes).unwrap_or(Value::Null);
+    let mutation = action != "saved-status";
+    if success && value["ok"] == true && value["uri"].as_str() == Some(uri)
+        && let Some(saved) = value["saved"].as_bool()
+        && (!mutation || saved == (action == "like"))
+    {
+        return Ok(saved);
+    }
+    let rejected = value["ok"] == false;
+    let detail = if rejected {
+        value["error"].as_str().or_else(|| value.pointer("/error/message").and_then(Value::as_str))
+    } else {
+        None
+    };
+    Err(AccountError {
+        message: detail.map(str::trim).filter(|message| !message.is_empty())
+            .unwrap_or(if mutation { "Spotify did not confirm the requested change." }
+                else { "Could not check Spotify Liked Songs." }).to_owned(),
+        connect_needed: rejected && value["connectNeeded"] == true,
+        mutation_may_have_applied: mutation
+            && (!rejected || value["mutationMayHaveApplied"] != false),
+    })
+}
+
+#[derive(Clone, Copy, Debug, Default, serde::Serialize)]
+pub struct PlaybackActions {
+    play: bool,
+    pause: bool,
+    next: bool,
+    previous: bool,
 }
 
 impl State {
@@ -70,9 +163,7 @@ pub struct Update {
 }
 
 struct Shared {
-    // Coalesce snapshots while a hidden panel is not polling, rather than
-    // accumulating an unbounded event history or dropping the newest state.
-    latest: Mutex<Option<Update>>,
+    latest: Mutex<Option<Arc<Update>>>,
     refresh: AtomicBool,
     inflight: AtomicBool,
     stop: AtomicBool,
@@ -83,6 +174,8 @@ struct Shared {
 pub struct Client {
     commands: mpsc::SyncSender<Transport>,
     shared: Arc<Shared>,
+    wake: Option<Arc<Wake>>,
+    thread: Mutex<Option<std::thread::JoinHandle<()>>>,
 }
 
 impl Client {
@@ -98,18 +191,26 @@ impl Client {
             inflight: AtomicBool::new(false),
             stop: AtomicBool::new(false),
         });
-        let worker_shared = Arc::clone(&shared);
-        if let Err(error) = std::thread::Builder::new()
-            .name("soloist".into())
-            .spawn(move || worker(directory, receiver, worker_shared))
-        {
-            *shared.latest.lock().unwrap() = Some(Update {
-                state: State::default(),
-                pending: false,
-                error: Some(format!("Could not start the Spotify worker: {error}")),
-            });
-        }
-        Self { commands, shared }
+        let mut wake = None;
+        let startup = Wake::new().and_then(|event| {
+            let event = Arc::new(event);
+            wake = Some(Arc::clone(&event));
+            let worker_shared = Arc::clone(&shared);
+            std::thread::Builder::new().name("soloist".into())
+                .spawn(move || worker(directory, receiver, worker_shared, &event))
+        });
+        let thread = match startup {
+            Ok(thread) => Some(thread),
+            Err(error) => {
+                *shared.latest.lock().unwrap() = Some(Arc::new(Update {
+                    state: State::default(),
+                    pending: false,
+                    error: Some(format!("Could not start the Spotify worker: {error}")),
+                }));
+                None
+            }
+        };
+        Self { commands, shared, wake, thread: Mutex::new(thread) }
     }
 
     pub fn send(&self, action: Transport) -> Result<(), String> {
@@ -119,34 +220,93 @@ impl Client {
         self.commands.try_send(action).map_err(|error| {
             self.shared.inflight.store(false, Ordering::Release);
             match error {
-                mpsc::TrySendError::Full(_) => "Spotify command queue is full.".into(),
-                mpsc::TrySendError::Disconnected(_) => "Spotify worker is not available.".into(),
+                mpsc::TrySendError::Full(_) => "Spotify command queue is full.".to_owned(),
+                mpsc::TrySendError::Disconnected(_) => "Spotify worker is not available.".to_owned(),
             }
-        })
+        })?;
+        self.wake();
+        Ok(())
     }
 
     pub fn refresh(&self) {
         self.shared.refresh.store(true, Ordering::Relaxed);
+        self.wake();
     }
 
-    pub fn poll(&self) -> Option<Update> {
-        self.shared.latest.try_lock().ok()?.take()
+    pub(crate) fn shutdown(&self) {
+        self.shared.stop.store(true, Ordering::Release);
+        self.wake();
+        if let Some(thread) = self.thread.lock().unwrap().take() {
+            let _ = thread.join();
+        }
+    }
+
+    pub fn latest(&self) -> Option<Arc<Update>> {
+        self.shared.latest.try_lock().ok()?.clone()
+    }
+
+    pub fn pending(&self) -> bool {
+        self.shared.inflight.load(Ordering::Acquire)
+    }
+
+    fn wake(&self) {
+        if let Some(wake) = &self.wake {
+            wake.notify();
+        }
     }
 }
 
 impl Drop for Client {
     fn drop(&mut self) {
-        // Never join on the UI thread. Socket operations have fixed deadlines;
-        // this sole worker releases its socket at the next deadline.
+        // Wake the sole socket owner without joining from the UI thread.
         self.shared.stop.store(true, Ordering::Relaxed);
+        self.wake();
     }
 }
 
 const IO_TIMEOUT: Duration = Duration::from_millis(100);
 const RECONNECT_DELAY: Duration = Duration::from_secs(1);
+
+/// Wake the socket worker for user input without a timed read or idle spin.
+struct Wake(OwnedFd);
+
+impl Wake {
+    fn new() -> io::Result<Self> {
+        // SAFETY: a successful eventfd returns a fresh descriptor.
+        let fd = unsafe { libc::eventfd(0, libc::EFD_CLOEXEC | libc::EFD_NONBLOCK) };
+        if fd < 0 { return Err(io::Error::last_os_error()); }
+        Ok(Self(unsafe { OwnedFd::from_raw_fd(fd) }))
+    }
+
+    fn notify(&self) {
+        let one = 1_u64.to_ne_bytes();
+        // SAFETY: the descriptor is owned and one is an initialized 8-byte buffer.
+        // A full eventfd already has a pending wake.
+        unsafe { libc::write(self.0.as_raw_fd(), one.as_ptr().cast(), one.len()); }
+    }
+
+    fn wait(&self, socket: Option<RawFd>, deadline: Option<Instant>) {
+        let mut fds = [
+            libc::pollfd { fd: self.0.as_raw_fd(), events: libc::POLLIN, revents: 0 },
+            libc::pollfd { fd: socket.unwrap_or(-1), events: libc::POLLIN, revents: 0 },
+        ];
+        let timeout = deadline.map_or(-1, |time| {
+            let delay = time.saturating_duration_since(Instant::now());
+            delay.as_micros().div_ceil(1000).min(i32::MAX as u128) as i32
+        });
+        // SAFETY: poll receives the active length of the writable fds array.
+        if unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as _, timeout) } > 0
+            && fds[0].revents & libc::POLLIN != 0
+        {
+            let mut count = [0_u8; 8];
+            // SAFETY: the wake descriptor reads an 8-byte counter into count.
+            unsafe { libc::read(self.0.as_raw_fd(), count.as_mut_ptr().cast(), count.len()); }
+        }
+    }
+}
 const COMMAND_TIMEOUT: Duration = Duration::from_secs(5);
 
-fn data_directory() -> PathBuf {
+pub(crate) fn data_directory() -> PathBuf {
     std::env::var_os("XDG_DATA_HOME")
         .map(PathBuf::from)
         .unwrap_or_else(|| home().join(".local/share"))
@@ -180,12 +340,15 @@ fn connect(directory: &Path) -> Result<WebSocket<TcpStream>, String> {
         .map_err(|error| format!("Spotify local API: {error}"))?;
     stream.set_read_timeout(Some(IO_TIMEOUT)).map_err(|error| error.to_string())?;
     stream.set_write_timeout(Some(IO_TIMEOUT)).map_err(|error| error.to_string())?;
+    stream.set_nodelay(true).map_err(|error| error.to_string())?;
     let config = tungstenite::protocol::WebSocketConfig::default()
         .max_message_size(Some(64 * 1024))
         .max_frame_size(Some(64 * 1024));
-    tungstenite::client::client_with_config(format!("ws://{address}/"), stream, Some(config))
+    let mut socket = tungstenite::client::client_with_config(format!("ws://{address}/"), stream, Some(config))
         .map(|(socket, _)| socket)
-        .map_err(|error| format!("Spotify local API handshake: {error}"))
+        .map_err(|error| format!("Spotify local API handshake: {error}"))?;
+    socket.get_mut().set_nonblocking(true).map_err(|error| error.to_string())?;
+    Ok(socket)
 }
 
 fn command(socket: &mut WebSocket<TcpStream>, name: &str) -> Result<(), String> {
@@ -194,24 +357,43 @@ fn command(socket: &mut WebSocket<TcpStream>, name: &str) -> Result<(), String> 
     )).map_err(|error| format!("Spotify command {name}: {error}"))
 }
 
-fn track(item: &Value) -> Option<String> {
+fn song(item: &Value) -> Option<Song> {
     let title = item.pointer("/decorations/identity/name")?.as_str()?.trim();
     if title.is_empty() {
         return None;
     }
-    let mut text = title.to_string();
-    if let Some(creators) = item.pointer("/decorations/creators").and_then(Value::as_array) {
-        let mut first = true;
-        for name in creators.iter().filter_map(|creator| {
-            creator.pointer("/entity/decorations/identity/name").and_then(Value::as_str)
-                .map(str::trim).filter(|name| !name.is_empty())
-        }) {
-            text.push_str(if first { " — " } else { ", " });
-            text.push_str(name);
-            first = false;
-        }
+    let artist = item.pointer("/decorations/creators")
+        .and_then(Value::as_array)
+        .map(|creators| {
+            creators.iter().filter_map(|creator| {
+                creator.pointer("/entity/decorations/identity/name").and_then(Value::as_str)
+                    .map(str::trim).filter(|name| !name.is_empty())
+            }).collect::<Vec<_>>().join(", ")
+        }).unwrap_or_default();
+    let artwork = item.pointer("/decorations/visual_identity/cover")
+        .and_then(Value::as_array)
+        .and_then(|covers| covers.iter().filter_map(|cover| cover["url"].as_str())
+            .find(|url| url.len() <= 4096 && url.starts_with("https://")))
+        .map(str::to_owned);
+    let uri = item["uri"].as_str().filter(|uri| valid_track_uri(uri)).map(str::to_owned);
+    Some(Song { title: title.to_owned(), artist, artwork, uri })
+}
+
+fn set_song(state: &mut State, item: &Value) {
+    state.song = song(item);
+    state.track = state.song.as_ref().map(|song| {
+        if song.artist.is_empty() { song.title.clone() }
+        else { format!("{} — {}", song.title, song.artist) }
+    });
+}
+
+fn read_actions(value: &Value) -> PlaybackActions {
+    PlaybackActions {
+        play: value.get("play").is_some(),
+        pause: value.get("pause").is_some(),
+        next: value.get("skip_next").is_some(),
+        previous: value.get("skip_prev").is_some(),
     }
-    Some(text)
 }
 
 /// Shared by the persistent client and the explicit CLI login helper.
@@ -223,20 +405,24 @@ fn apply_event(state: &mut State, event: &Value) -> bool {
             state.active = event["is_active"].as_bool().unwrap_or(false);
             if !state.logged_in {
                 state.playing = false;
-                state.track = None;
+                set_song(state, &Value::Null);
+                state.actions = PlaybackActions::default();
                 state.volume = None;
             }
         }
         "playback_state" | "playback_changed" => {
             state.playing = matches!(event["status"].as_str(), Some("playing" | "buffering"));
+            if let Some(actions) = event.get("available_actions") {
+                state.actions = read_actions(actions);
+            }
             if kind == "playback_state" {
-                state.track = track(&event["item"]);
+                set_song(state, &event["item"]);
                 state.volume = event["volume"].as_u64()
                     .filter(|volume| *volume <= 100).map(|volume| volume as u8);
                 state.active = event["is_active"].as_bool().unwrap_or(false);
             }
         }
-        "track_changed" => state.track = track(&event["item"]),
+        "track_changed" => set_song(state, &event["item"]),
         "volume_changed" => {
             state.volume = event["volume"].as_u64()
                 .filter(|volume| *volume <= 100).map(|volume| volume as u8);
@@ -260,16 +446,12 @@ struct Pending {
     item_uri: Option<String>,
 }
 
-fn publish(shared: &Shared, state: &State, pending: &Option<Pending>, error: &mut Option<String>) {
-    let mut latest = shared.latest.lock().unwrap();
-    // Do not lose an unconsumed command failure when subsequent live events
-    // replace its snapshot. Once polled, it is delivered only once.
-    let error = error.take().or_else(|| latest.as_mut().and_then(|update| update.error.take()));
-    *latest = Some(Update {
+fn publish(shared: &Shared, state: &State, pending: &Option<Pending>, error: &Option<String>) {
+    *shared.latest.lock().unwrap() = Some(Arc::new(Update {
         state: state.clone(),
         pending: pending.is_some() || shared.inflight.load(Ordering::Acquire),
-        error,
-    });
+        error: error.clone(),
+    }));
 }
 
 fn disconnected(state: &mut State, pending: &mut Option<Pending>, shared: &Shared) {
@@ -279,7 +461,11 @@ fn disconnected(state: &mut State, pending: &mut Option<Pending>, shared: &Share
     }
 }
 
-fn worker(directory: Option<PathBuf>, receiver: mpsc::Receiver<Transport>, shared: Arc<Shared>) {
+pub(crate) fn receiver_pid(directory: &Path) -> Option<u32> {
+    std::fs::read_to_string(directory.join("soloist.pid")).ok()?.trim().parse().ok()
+}
+
+fn worker(directory: Option<PathBuf>, receiver: mpsc::Receiver<Transport>, shared: Arc<Shared>, wake: &Wake) {
     let directory = directory.unwrap_or_else(data_directory);
     let mut state = State::default();
     let mut socket = None;
@@ -288,7 +474,31 @@ fn worker(directory: Option<PathBuf>, receiver: mpsc::Receiver<Transport>, share
     let mut connection_error = None;
     let mut item_uri = None;
     let mut retry_at = Instant::now();
-    while !shared.stop.load(Ordering::Relaxed) {
+    let mut gate: Option<crate::spotify_gate::Gate> = None;
+    let mut monitor = None;
+    let mut monitored_pid = None;
+    let mut next_monitor = Instant::now();
+    while !shared.stop.load(Ordering::Acquire) {
+        let now = Instant::now();
+        if state.active && now >= next_monitor {
+            next_monitor = now + RECONNECT_DELAY;
+            let pid = receiver_pid(&directory);
+            if pid != monitored_pid || monitor.as_ref().is_some_and(crate::spotify_gate::Monitor::closed)
+                || pid.is_some() && monitor.is_none()
+            {
+                monitor = pid.and_then(crate::spotify_gate::Monitor::start);
+                monitored_pid = pid;
+            }
+        }
+        let gate_deadline = gate.as_ref().and_then(|gate| {
+            gate.deadline(now, state.active, state.playing,
+                pending.as_ref().map(|operation| operation.action))
+        });
+        if gate_deadline.is_some_and(|deadline| deadline <= now)
+            && gate.as_mut().is_some_and(|gate| gate.release(now, monitor.as_ref()))
+        {
+            gate = None;
+        }
         let refresh = shared.refresh.swap(false, Ordering::Relaxed);
         if socket.is_none() && (refresh || Instant::now() >= retry_at) {
             state.installed = installed();
@@ -306,7 +516,7 @@ fn worker(directory: Option<PathBuf>, receiver: mpsc::Receiver<Transport>, share
                 }
             }
             retry_at = Instant::now() + RECONNECT_DELAY;
-            publish(&shared, &state, &pending, &mut error);
+            publish(&shared, &state, &pending, &error);
         }
 
         let mut socket_error = None;
@@ -349,6 +559,11 @@ fn worker(directory: Option<PathBuf>, receiver: mpsc::Receiver<Transport>, share
                             accepted: false,
                         });
                         error = None;
+                        if action == Transport::Pause && gate.is_none() {
+                            // Send on the persistent connection before doing
+                            // local graph I/O; both operations start on press.
+                            gate = crate::spotify_gate::Gate::pause(&directory, monitor.as_ref());
+                        }
                     }
                     Err(reason) => {
                         error = Some(reason.clone());
@@ -359,7 +574,7 @@ fn worker(directory: Option<PathBuf>, receiver: mpsc::Receiver<Transport>, share
             if pending.is_none() {
                 shared.inflight.store(false, Ordering::Release);
             }
-            publish(&shared, &state, &pending, &mut error);
+            publish(&shared, &state, &pending, &error);
         }
         if let Some(reason) = socket_error {
             socket = None;
@@ -369,16 +584,16 @@ fn worker(directory: Option<PathBuf>, receiver: mpsc::Receiver<Transport>, share
             connection_error = Some(reason.clone());
             error = was_pending.then_some(reason);
             retry_at = Instant::now() + RECONNECT_DELAY;
-            publish(&shared, &state, &pending, &mut error);
+            publish(&shared, &state, &pending, &error);
         }
         if pending.as_ref().is_some_and(|pending| pending.started.elapsed() >= COMMAND_TIMEOUT) {
             pending = None;
             shared.inflight.store(false, Ordering::Release);
             error = Some("Spotify did not confirm the requested playback change.".into());
-            publish(&shared, &state, &pending, &mut error);
+            publish(&shared, &state, &pending, &error);
         }
         let Some(connected) = socket.as_mut() else {
-            std::thread::sleep(IO_TIMEOUT);
+            wake.wait(None, Some(retry_at));
             continue;
         };
         let result = match connected.read() {
@@ -391,10 +606,14 @@ fn worker(directory: Option<PathBuf>, receiver: mpsc::Receiver<Transport>, share
                             shared.inflight.store(false, Ordering::Release);
                             error = Some(event["message"].as_str()
                                 .unwrap_or("Spotify rejected the command.").to_string());
-                            publish(&shared, &state, &pending, &mut error);
+                            publish(&shared, &state, &pending, &error);
                             Ok(())
                         } else {
-                            let changed = apply_event(&mut state, &event);
+                            let was_paused = state.active && state.logged_in && !state.playing;
+                            let mut changed = apply_event(&mut state, &event);
+                            if was_paused && state.active && state.playing {
+                                crate::spotify_gate::resumed();
+                            }
                             if matches!(kind, "playback_state" | "track_changed") {
                                 item_uri = event.pointer("/item/uri").and_then(Value::as_str)
                                     .map(str::to_string);
@@ -452,11 +671,12 @@ fn worker(directory: Option<PathBuf>, receiver: mpsc::Receiver<Transport>, share
                                         pending = None;
                                         shared.inflight.store(false, Ordering::Release);
                                         error = None;
+                                        changed = true;
                                     }
                                 }
                             }
-                            if changed || kind == "position_sync" {
-                                publish(&shared, &state, &pending, &mut error);
+                            if changed {
+                                publish(&shared, &state, &pending, &error);
                             }
                             result
                         }
@@ -468,7 +688,16 @@ fn worker(directory: Option<PathBuf>, receiver: mpsc::Receiver<Transport>, share
             Ok(Message::Ping(_)) => connected.flush().map_err(|error| error.to_string()),
             Ok(_) => Ok(()),
             Err(tungstenite::Error::Io(reason))
-                if matches!(reason.kind(), std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock) => Ok(()),
+                if matches!(reason.kind(), std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock) =>
+            {
+                wake.wait(Some(connected.get_ref().as_raw_fd()),
+                    pending.as_ref().map(|op| op.started + COMMAND_TIMEOUT)
+                        .into_iter().chain(gate.as_ref().and_then(|gate| {
+                            gate.deadline(Instant::now(), state.active, state.playing,
+                                pending.as_ref().map(|operation| operation.action))
+                        })).chain(state.active.then_some(next_monitor)).min());
+                Ok(())
+            }
             Err(reason) => Err(format!("Spotify local API disconnected: {reason}")),
         };
         if let Err(reason) = result {
@@ -479,7 +708,7 @@ fn worker(directory: Option<PathBuf>, receiver: mpsc::Receiver<Transport>, share
             connection_error = Some(reason.clone());
             error = was_pending.then_some(reason);
             retry_at = Instant::now() + RECONNECT_DELAY;
-            publish(&shared, &state, &pending, &mut error);
+            publish(&shared, &state, &pending, &error);
         }
     }
 }
@@ -672,6 +901,31 @@ mod tests {
     use super::*;
 
     #[test]
+    fn account_replies_require_success_exact_identity_and_confirmed_state() {
+        let uri = "spotify:track:4uLU6hMCjMI75M1A2tKUQC";
+        let reply = serde_json::json!({"ok":true,"uri":uri,"saved":true}).to_string();
+        assert_eq!(account_reply("like", uri, true, reply.as_bytes()).unwrap(), true);
+        assert_eq!(account_reply("saved-status", uri, true, reply.as_bytes()).unwrap(), true);
+        assert!(account_reply("unlike", uri, true, reply.as_bytes()).unwrap_err().mutation_may_have_applied);
+        assert!(account_reply("like", uri, false, reply.as_bytes()).is_err());
+        assert!(account_reply("like", "spotify:track:0VjIjW4GlUZAMYd2vXMi3b", true, reply.as_bytes()).is_err());
+        assert!(account_reply("saved-status", uri, true, br#"{"saved":true}"#).is_err());
+        assert!(account_reply("like", uri, true, b"not JSON").unwrap_err().mutation_may_have_applied);
+        let error = account_reply("like", uri, true,
+            br#"{"ok":false,"error":"Connect Spotify in Music settings first.","connectNeeded":true,"mutationMayHaveApplied":false}"#)
+            .unwrap_err();
+        assert!(error.connect_needed);
+        assert!(!error.mutation_may_have_applied);
+        assert_eq!(error.message, "Connect Spotify in Music settings first.");
+        let error = account_reply("unlike", uri, false,
+            br#"{"ok":false,"error":{"message":"Readback failed"},"mutationMayHaveApplied":true}"#)
+            .unwrap_err();
+        assert!(!error.connect_needed);
+        assert!(error.mutation_may_have_applied);
+        assert_eq!(error.message, "Readback failed");
+    }
+
+    #[test]
     fn a_key_is_checked_before_it_reaches_the_service_file() {
         assert!(sanitize_key("31ujheihqmai6uy66qtjeimpi5ha").is_some());
         assert!(sanitize_key("  abcdefghijklmnop  ").is_some());
@@ -694,14 +948,44 @@ mod tests {
         let mut state = State::default();
         apply_event(&mut state, &serde_json::json!({
             "type": "playback_state", "status": "buffering", "is_active": true, "volume": 94,
-            "item": {"decorations": {
+            "available_actions": {"pause": {}, "skip_next": {}},
+            "item": {"uri": "spotify:track:4uLU6hMCjMI75M1A2tKUQC", "decorations": {
                 "identity": {"name": "Get It Together"},
-                "creators": [{"entity": {"decorations": {"identity": {"name": "Artist"}}}}]
+                "creators": [{"entity": {"decorations": {"identity": {"name": "Artist"}}}}],
+                "visual_identity": {"cover": [
+                    {"url":"file:///not-spotify-art"},
+                    {"url":"https://i.scdn.co/image/example"}
+                ]}
             }}
         }));
         assert_eq!(state.track.as_deref(), Some("Get It Together — Artist"));
         assert_eq!(state.volume, Some(94));
         assert!(state.playing);
+        let song = state.song.as_ref().unwrap();
+        assert_eq!((&*song.title, &*song.artist), ("Get It Together", "Artist"));
+        assert_eq!(song.artwork.as_deref(), Some("https://i.scdn.co/image/example"));
+        assert_eq!(serde_json::to_value(song).unwrap()["uri"], "spotify:track:4uLU6hMCjMI75M1A2tKUQC");
+        assert!(state.actions.pause && state.actions.next);
+        assert!(!state.actions.previous);
+        apply_event(&mut state, &serde_json::json!({"type":"auth_state","logged_in":false}));
+        assert!(state.song.is_none() && state.track.is_none() && !state.actions.pause);
+    }
+
+    #[test]
+    fn unsupported_items_keep_their_metadata_without_an_account_uri() {
+        for uri in [
+            "spotify:episode:4uLU6hMCjMI75M1A2tKUQC",
+            "spotify:track:4uLU6hMCjMI75M1A2tKUQ",
+            "spotify:track:4uLU6hMCjMI75M1A2tKUQ-",
+            "spotify:track:4uLU6hMCjMI75M1A2tKUQC\n",
+        ] {
+            let item = serde_json::json!({
+                "uri": uri, "decorations": {"identity": {"name": "Still playable"}}
+            });
+            let song = song(&item).unwrap();
+            assert_eq!(song.title, "Still playable");
+            assert!(song.uri.is_none(), "{uri:?} is not a canonical Spotify track");
+        }
     }
 
     #[test]
@@ -818,7 +1102,7 @@ mod tests {
             self.emit(serde_json::json!({
                 "type": "auth_state", "logged_in": true, "is_active": active
             }));
-            self.snapshot(active, "paused", "spotify:track:one", "One", 37);
+            self.snapshot(active, "paused", "spotify:track:4uLU6hMCjMI75M1A2tKUQC", "One", 37);
         }
     }
 
@@ -833,8 +1117,8 @@ mod tests {
         let deadline = Instant::now() + Duration::from_secs(2);
         let mut last = None;
         while Instant::now() < deadline {
-            if let Some(update) = client.poll() {
-                if predicate(&update) { return update; }
+            if let Some(update) = client.latest() {
+                if predicate(&update) { return (*update).clone(); }
                 last = Some(update);
             }
             std::thread::sleep(Duration::from_millis(5));
@@ -849,15 +1133,22 @@ mod tests {
         peer.login(true);
         let update = observed(&client, |update| update.state.volume == Some(37));
         assert_eq!(update.state.track.as_deref(), Some("One — Artist"));
+        assert_eq!(update.state.song.unwrap().uri.as_deref(), Some("spotify:track:4uLU6hMCjMI75M1A2tKUQC"));
         assert!(update.state.logged_in && update.state.active && !update.state.playing);
         peer.emit(serde_json::json!({"type":"playback_changed", "status":"buffering"}));
         observed(&client, |update| update.state.playing);
         peer.emit(serde_json::json!({"type":"volume_changed", "volume":0}));
         observed(&client, |update| update.state.volume == Some(0));
         peer.emit(serde_json::json!({"type":"track_changed", "item":{
-            "uri":"spotify:track:two", "decorations":{"identity":{"name":"Two"}}
+            "uri":"spotify:track:0VjIjW4GlUZAMYd2vXMi3b", "decorations":{"identity":{"name":"Two"}}
         }}));
-        observed(&client, |update| update.state.track.as_deref() == Some("Two"));
+        let update = observed(&client, |update| update.state.track.as_deref() == Some("Two"));
+        assert_eq!(update.state.song.unwrap().uri.as_deref(), Some("spotify:track:0VjIjW4GlUZAMYd2vXMi3b"));
+        peer.emit(serde_json::json!({"type":"track_changed", "item":{
+            "uri":"spotify:episode:0VjIjW4GlUZAMYd2vXMi3b", "decorations":{"identity":{"name":"Episode"}}
+        }}));
+        let update = observed(&client, |update| update.state.track.as_deref() == Some("Episode"));
+        assert!(update.state.song.unwrap().uri.is_none());
         peer.emit(serde_json::json!({"type":"device_changed", "is_active":false}));
         let update = observed(&client, |update| !update.state.active);
         assert!(!update.state.playing);

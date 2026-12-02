@@ -559,6 +559,13 @@ impl EqProcessor {
         self.settings = settings;
     }
 
+    pub(crate) fn reset_signal(&mut self) {
+        self.states.fill([BiquadState::default(); BAND_COUNT]);
+        self.peak = 0.0;
+        self.reduction_db = 0.0;
+        self.limiter_gain = 1.0;
+    }
+
     pub fn take_report(&mut self) -> Report {
         Report {
             peak: std::mem::take(&mut self.peak),
@@ -698,6 +705,32 @@ mod tests {
         settings.bypass = true;
         let db = 20.0 * rendered_peak(settings, 1_000.0).log10();
         assert!(db.abs() < 0.2, "bypassed output {db} dB");
+    }
+
+    #[test]
+    fn bypass_edits_keep_the_curve_warm_and_return_to_the_same_signal() {
+        let mut settings = measured(EqSettings::flat());
+        settings.bands[0] = Band::new(BandKind::Peaking, 63.0, 12.0, 8.0);
+        let mut processor = EqProcessor::new(settings, 2, RATE);
+        let mut reference = EqProcessor::new(settings, 2, RATE);
+        let warm = sine(63.0, 4_800, 0.05);
+        processor.process_interleaved(&mut warm.clone());
+        reference.process_interleaved(&mut warm.clone());
+        settings.bypass = true;
+        processor.set_settings(settings);
+        let dry = sine(63.0, 4_800, 0.05);
+        let mut bypassed = dry.clone();
+        processor.process_interleaved(&mut bypassed);
+        reference.process_interleaved(&mut dry.clone());
+        assert_eq!(&bypassed[2_000..], &dry[2_000..]);
+        settings.bypass = false;
+        processor.set_settings(settings);
+        let mut resumed = sine(63.0, 4_800, 0.05);
+        let mut expected = resumed.clone();
+        processor.process_interleaved(&mut resumed);
+        reference.process_interleaved(&mut expected);
+        assert_eq!(&resumed[2_000..], &expected[2_000..]);
+        assert_eq!(processor.settings().bands, settings.bands);
     }
 
     #[test]

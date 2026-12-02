@@ -1,0 +1,15 @@
+[Unit]
+Description=OurEQ audio engine and equalizer editor
+After=pipewire-pulse.socket wireplumber.service
+Wants=pipewire-pulse.socket wireplumber.service
+PartOf=graphical-session.target
+ConditionEnvironment=WAYLAND_DISPLAY
+
+[Service]
+ExecStart=/usr/bin/env oureq --hidden --integrated
+Restart=on-failure
+RestartSec=2s
+KillMode=mixed
+
+[Install]
+WantedBy=wayland-session@hyprland.desktop.target

@@ -407,6 +407,76 @@ fn an_unreadable_device_level_stops_the_takeover() {
 }
 
 #[test]
+fn agent_eq_commands_share_settings_and_reject_invalid_edits_atomically() {
+    let mut lab = Lab::new("agent-eq-controls");
+    lab.start();
+    lab.wait_until_listening();
+    lab.wait_for("published equalizer settings", |lab| lab.published()["settings"].is_object());
+    let status = || {
+        let result = lab.run(&["--status"]);
+        assert!(result.status.success());
+        serde_json::from_slice::<serde_json::Value>(&result.stdout).unwrap()["settings"].clone()
+    };
+    let initial = status();
+    for args in [
+        vec!["--band", "2", "1234", "-3.5", "2.5"],
+        vec!["--trim", "-2.5"],
+        vec!["--limiter", "off"],
+        vec!["--eq", "off"],
+    ] {
+        let result = lab.run(&args);
+        assert!(result.status.success(), "{args:?}: {result:?}");
+    }
+    let edited = status();
+    assert_eq!(edited["bands"][1], serde_json::json!({
+        "kind": initial["bands"][1]["kind"], "freq": 1234.0, "gain_db": -3.5, "q": 2.5
+    }));
+    assert_eq!(edited["bands"][0], initial["bands"][0]);
+    assert_eq!(edited["trim_db"], -2.5);
+    assert_eq!(edited["limiter"], false);
+    assert_eq!(edited["bypass"], true);
+    for args in [
+        vec!["--band", "0", "1000", "0", "1"],
+        vec!["--band", "7", "1000", "0", "1"],
+        vec!["--band", "2", "19", "0", "1"],
+        vec!["--band", "2", "20001", "0", "1"],
+        vec!["--band", "2", "1000", "19", "1"],
+        vec!["--band", "2", "1000", "0", "NaN"],
+        vec!["--band", "1", "1000", "0", "2"],
+        vec!["--band", "2", "inf", "0", "1"],
+        vec!["--band", "2", "1000", "0"],
+        vec!["--trim", "18.1"],
+        vec!["--trim", "NaN"],
+        vec!["--limiter", "maybe"],
+        vec!["--eq", "maybe"],
+    ] {
+        assert!(!lab.run(&args).status.success(), "{args:?} was accepted");
+        assert_eq!(status(), edited, "{args:?} changed settings");
+    }
+    for args in [
+        vec!["--band", "2", "20", "-18", "0.2"],
+        vec!["--band", "3", "20000", "18", "18"],
+        vec!["--trim", "-18"],
+        vec!["--trim", "18"],
+        vec!["--limiter", "on"],
+        vec!["--eq", "on"],
+    ] {
+        assert!(lab.run(&args).status.success(), "{args:?}");
+    }
+    let bounds = status();
+    assert_eq!(bounds["bands"][1]["freq"], 20.0);
+    assert_eq!(bounds["bands"][1]["gain_db"], -18.0);
+    assert_eq!(bounds["bands"][2]["freq"], 20000.0);
+    assert_eq!(bounds["bands"][2]["q"], 18.0);
+    assert_eq!(bounds["trim_db"], 18.0);
+    assert_eq!(bounds["limiter"], true);
+    assert_eq!(bounds["bypass"], false);
+    assert_eq!(lab.field(&format!("vol.{DEVICE}")), "31");
+    assert!(!lab.log().contains(&format!("set-sink-volume {DEVICE}")));
+    lab.quit();
+}
+
+#[test]
 fn a_volume_step_never_uses_a_stale_level() {
     let mut lab = Lab::new("step");
     lab.start();
@@ -531,6 +601,13 @@ fn unified_output_identity_is_visible_to_omarchy() {
     let log = fs::read_to_string(lab.path("pacat.log")).unwrap();
     assert!(log.contains(&format!("--device={DEVICE}")));
     assert!(log.contains("--property=node.dont-reconnect=true"));
+    for tool in ["parec", "pacat"] {
+        let arguments = fs::read_to_string(lab.path(&format!("{tool}.log"))).unwrap();
+        for pin in ["node.dont-move=true", "node.dont-fallback=true", "state.restore-target=false", "state.restore-props=false"] {
+            assert!(arguments.contains(&format!("--property={pin}")), "{arguments}");
+        }
+        assert!(arguments.contains("--volume=65536"));
+    }
     assert!(!lab.log().contains("set-sink-volume"));
     assert!(!lab.log().contains("set-sink-mute"));
 }
@@ -652,4 +729,443 @@ fn unified_headless_source_status_remains_current_without_an_audio_engine() {
     assert!(!lab.engaged());
     assert!(!lab.log().contains("set-sink-volume"));
     assert!(!lab.log().contains("set-sink-mute"));
+}
+
+#[test]
+fn a_source_preference_follows_the_app_and_the_selected_output() {
+    let mut lab = Lab::new("source-route");
+    let second = "alsa_output.usb_second";
+    let raw = "alsa_output.platform-sound.RawSpeakers";
+    lab.write_state(&format!(
+        "default={DEVICE}\nsinks={DEVICE} {second} {raw}\nmodule=0\n\
+         vol.{DEVICE}=31\nmute.{DEVICE}=yes\nvol.{second}=67\nmute.{second}=no\n\
+         stream.44={DEVICE}|107|Music App|com.example.Music|||music\n\
+         stream.45={DEVICE}|108|Video||video||\n\
+         stream.46={raw}|109|Asahi||helper|effect_output.j314-convolver|\n"
+    ));
+    lab.start();
+    lab.wait_until_listening();
+    lab.wait_for("both application streams wet", |lab| {
+        lab.field("stream.44").starts_with("ouros_eq|")
+            && lab.field("stream.45").starts_with("ouros_eq|")
+            && lab.published()["sources"].as_array().is_some_and(|sources| sources.len() == 2)
+    });
+    let published = lab.published();
+    assert_eq!(published["output"], DEVICE);
+    assert_eq!(published["sources"][0], serde_json::json!({
+        "id": 107, "name": "Music App", "excluded": false
+    }));
+    assert_eq!(lab.field("stream.46").split('|').next(), Some(raw));
+    assert!(!lab.run(&["--source-eq", "109", "off"]).status.success());
+    assert!(!lab.run(&["--set-output", raw]).status.success());
+    assert!(lab.run(&["--source-eq", "107", "off"]).status.success());
+    assert!(lab.field("stream.44").starts_with(&format!("{DEVICE}|")));
+    assert_eq!(lab.published()["sources"][0]["excluded"], true);
+
+    assert!(lab.run(&["--set-output", second]).status.success());
+    assert!(lab.field("stream.44").starts_with(&format!("{second}|")));
+    assert!(lab.field("stream.45").starts_with("ouros_eq|"));
+    assert_eq!(lab.published()["output"], second);
+    assert_eq!(lab.field(&format!("vol.{DEVICE}")), "31");
+    assert_eq!(lab.field(&format!("mute.{DEVICE}")), "yes");
+    assert_eq!(lab.field(&format!("vol.{second}")), "67");
+    assert_eq!(lab.field(&format!("mute.{second}")), "no");
+
+    let file = fs::OpenOptions::new().append(true).open(lab.path("state")).unwrap();
+    use std::io::Write;
+    (&file).write_all(b"stream.55=ouros_eq|300|New label|com.example.Music|||music\n").unwrap();
+    lab.wait_for("a new stream to inherit the dry route", |lab| {
+        lab.field("stream.55").starts_with(&format!("{second}|"))
+            && lab.published()["sources"][2]["excluded"] == true
+    });
+    lab.quit();
+    let mut child = lab.child.take().unwrap();
+    assert!(child.wait().unwrap().success());
+    lab.start();
+    lab.wait_until_listening();
+    lab.wait_for("the source preference to survive process restart", |lab| {
+        lab.published()["output"] == second && lab.published()["sources"][2]["excluded"] == true
+    });
+    assert!(!lab.log().contains("move-sink-input 46"));
+    assert!(lab.run(&["--source-eq", "300", "on"]).status.success());
+    assert!(lab.field("stream.44").starts_with("ouros_eq|"));
+    assert!(lab.field("stream.55").starts_with("ouros_eq|"));
+}
+
+#[test]
+fn switching_outputs_keeps_each_devices_curve_and_master() {
+    let mut lab = Lab::new("output-curves");
+    let second = "alsa_output.usb_volt_1";
+    lab.write_state(&format!(
+        "default={DEVICE}\nsinks={DEVICE} {second}\nmodule=0\n\
+         vol.{DEVICE}=31\nmute.{DEVICE}=no\nvol.{second}=67\nmute.{second}=yes\n"
+    ));
+    lab.start();
+    lab.wait_until_listening();
+    for (target, trim) in [(DEVICE, "6"), (second, "-4")] {
+        assert!(lab.run(&["--set-output", target]).status.success());
+        assert_eq!(lab.published()["output"], target);
+        assert_eq!(lab.published()["settings"]["trim_db"], 0.0);
+        assert!(lab.run(&["--trim", trim]).status.success());
+    }
+    for (target, trim) in [(DEVICE, 6.0), (second, -4.0)] {
+        assert!(lab.run(&["--set-output", target]).status.success());
+        assert_eq!(lab.published()["output"], target);
+        assert_eq!(lab.published()["settings"]["trim_db"], trim);
+    }
+    assert!(!lab.run(&["--set-output", "disconnected"]).status.success());
+    assert_eq!(lab.published()["output"], second);
+    assert_eq!(lab.field(&format!("vol.{DEVICE}")), "31");
+    assert_eq!(lab.field(&format!("mute.{DEVICE}")), "no");
+    assert_eq!(lab.field(&format!("vol.{second}")), "67");
+    assert_eq!(lab.field(&format!("mute.{second}")), "yes");
+}
+
+#[test]
+fn capture_on_a_hardware_monitor_never_takes_over_playback() {
+    let mut lab = Lab::new("unsafe-capture");
+    lab.write_state(&format!(
+        "default={DEVICE}\nsinks={DEVICE}\nmodule=0\nvol.{DEVICE}=31\nmute.{DEVICE}=no\n\
+         capture.link={DEVICE}\nstream.44={DEVICE}|107|Music App|com.example.Music|||music\n"
+    ));
+    lab.start();
+    lab.wait_until_listening();
+    assert_eq!(lab.field("default"), DEVICE);
+    assert!(lab.field("stream.44").starts_with(&format!("{DEVICE}|")));
+    assert!(lab.app_log().contains("refused an unexpected audio link"));
+    assert!(!lab.log().contains("set-default-sink ouros_eq"));
+}
+
+#[test]
+fn the_owner_recovers_after_server_churn_without_setting_the_same_master_gain() {
+    let mut lab = Lab::new("server-restart");
+    lab.write_state("default=auto_null\nsinks=auto_null\nmodule=0\nvol.auto_null=100\n");
+    lab.start();
+    lab.wait_until_listening();
+    assert_eq!(lab.published()["engine"], false);
+    lab.write_state(&format!(
+        "default={DEVICE}\nsinks={DEVICE}\nmodule=0\nvol.{DEVICE}=31\nmute.{DEVICE}=yes\n"
+    ));
+    lab.wait_for("audio to arrive after the owner", Lab::engaged);
+    let playback = fs::read_to_string(lab.path("playback.endpoint")).unwrap();
+    lab.write_state(&format!(
+        "default={DEVICE}\nsinks={DEVICE}\nmodule=0\nindex.{DEVICE}=17\n\
+         vol.{DEVICE}=31\nmute.{DEVICE}=yes\nstream.44={DEVICE}|107|Music App|||music|music\n"
+    ));
+    lab.wait_for("fresh playback to take over", |lab| {
+        lab.engaged() && lab.field("stream.44").starts_with("ouros_eq|")
+            && fs::read_to_string(lab.path("playback.endpoint")).is_ok_and(|next| next != playback)
+    });
+    let log = lab.log();
+    assert!(!log.contains("set-sink-volume"), "{log}");
+    assert!(!log.contains("set-sink-mute"), "{log}");
+    assert_eq!(lab.field(&format!("vol.{DEVICE}")), "31");
+    assert_eq!(lab.field(&format!("mute.{DEVICE}")), "yes");
+    assert!(lab.run(&["--mute-toggle"]).status.success());
+    assert_eq!(lab.field(&format!("mute.{DEVICE}")), "no");
+    assert_eq!(lab.published()["muted"], false);
+}
+
+#[test]
+fn rapid_master_requests_keep_the_last_target_and_never_jump_more_than_two_percent() {
+    let mut lab = Lab::new("rapid-volume");
+    lab.start();
+    lab.wait_until_listening();
+    for percent in ["90", "5", "82", "48"] {
+        assert!(lab.run(&["--volume", percent]).status.success());
+    }
+    let step = lab.run(&["--volume-step", "1"]);
+    assert!(step.status.success(), "{step:?}");
+    assert_eq!(std::str::from_utf8(&step.stdout).unwrap().trim(), "49%");
+    lab.wait_for("the latest target", |lab| lab.field(&format!("vol.{DEVICE}")) == "49");
+    let mut previous = 31u32;
+    for value in lab.log().lines().filter_map(|line| {
+        line.strip_prefix(&format!("pactl set-sink-volume {DEVICE} "))
+            .and_then(|value| value.trim_end_matches('%').parse::<u32>().ok())
+    }) {
+        assert!(value.abs_diff(previous) <= 2, "{previous}% jumped to {value}%");
+        previous = value;
+    }
+}
+
+#[test]
+fn persistent_controls_do_not_block_other_clients_or_need_a_panel() {
+    use std::io::{BufRead, BufReader, Write};
+    use std::os::unix::net::UnixStream;
+
+    let mut lab = Lab::new("stream-controls");
+    lab.start();
+    lab.wait_until_listening();
+    let socket = lab.path("runtime/oureq.sock");
+    let mut stalled = UnixStream::connect(&socket).unwrap();
+    stalled.write_all(b"stre").unwrap();
+
+    let connect = || {
+        let mut stream = UnixStream::connect(&socket).unwrap();
+        stream.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        stream.write_all(b"stream\n").unwrap();
+        let mut client = BufReader::new(stream);
+        let mut initial = String::new();
+        client.read_line(&mut initial).unwrap();
+        assert_eq!(initial, "panel-open 0\n");
+        client
+    };
+    let mut panel = connect();
+    let mut bar = connect();
+    panel.get_mut().write_all(b"1 volume 70\n2 volume 44\n3 volume-step 1\n").unwrap();
+    let mut reply = String::new();
+    panel.read_line(&mut reply).unwrap();
+    assert_eq!(reply, "3 ok 45 0\n");
+
+    let legacy = lab.run(&["--volume-step", "1"]);
+    assert!(legacy.status.success(), "{legacy:?}");
+    assert_eq!(legacy.stdout, b"46%\n");
+    bar.get_mut().write_all(b"1 mute-toggle\n2 set-output missing\n").unwrap();
+    reply.clear();
+    bar.read_line(&mut reply).unwrap();
+    assert_eq!(reply, "1 ok 46 1\n");
+    reply.clear();
+    bar.read_line(&mut reply).unwrap();
+    assert!(reply.starts_with("2 error "), "{reply:?}");
+
+    panel.get_mut().write_all(b"4 bypass on\n5 bypass on\n").unwrap();
+    for id in 4..=5 {
+        reply.clear();
+        panel.read_line(&mut reply).unwrap();
+        assert_eq!(reply, format!("{id} ok\n"));
+    }
+    assert_eq!(lab.published()["bypass"], true, "setting bypass twice must not toggle it back");
+    panel.get_mut().write_all(b"6 bypass off\n").unwrap();
+    reply.clear();
+    panel.read_line(&mut reply).unwrap();
+    assert_eq!(reply, "6 ok\n");
+    assert_eq!(lab.published()["bypass"], false);
+
+    lab.wait_for("the final level and mute without a visual loop", |lab| {
+        lab.field(&format!("vol.{DEVICE}")) == "46"
+            && lab.field(&format!("mute.{DEVICE}")) == "yes"
+            && lab.published()["open"] == false
+            && lab.published()["muted"] == true
+    });
+    lab.quit();
+    lab.wait_for("the physical route hand-back", Lab::released);
+}
+
+#[test]
+fn hardware_keys_shift_taps_accumulate_clamp_and_ramp_without_unmuting() {
+    use std::io::Write;
+    let mut lab = Lab::new("hardware-shift");
+    lab.write_state(&format!(
+        "default={DEVICE}\nsinks={DEVICE}\nmodule=0\nvol.{DEVICE}=31\nmute.{DEVICE}=yes\n"
+    ));
+    lab.start();
+    lab.wait_until_listening();
+    let mut bridge = lab.command().arg("--key-input").stdin(Stdio::piped()).spawn().unwrap();
+    let mut keys = bridge.stdin.take().unwrap();
+    // Queue taps before the five-percent walks finish: each adds to the target.
+    keys.write_all(b"press up 5\nrelease up\n".repeat(5).as_slice()).unwrap();
+    keys.write_all(b"press down\nrelease down\n").unwrap();
+    lab.wait_for("five shifted taps minus one ordinary tap", |lab| {
+        lab.field(&format!("vol.{DEVICE}")) == "55"
+    });
+    // The release has no modifier: releasing Shift first must not leave a hold.
+    keys.write_all(b"press down 5\nrelease down\n").unwrap();
+    lab.wait_for("a shifted down tap", |lab| lab.field(&format!("vol.{DEVICE}")) == "50");
+    std::thread::sleep(Duration::from_millis(350));
+    assert_eq!(lab.field(&format!("vol.{DEVICE}")), "50");
+    keys.write_all(b"press up 5\nrelease up\n".repeat(12).as_slice()).unwrap();
+    lab.wait_for("the upper bound", |lab| lab.field(&format!("vol.{DEVICE}")) == "100");
+    keys.write_all(b"press down 5\nrelease down\n".repeat(22).as_slice()).unwrap();
+    lab.wait_for("the lower bound", |lab| lab.field(&format!("vol.{DEVICE}")) == "0");
+    // Auto-repeat presses (even with a changed modifier) cannot add extra taps.
+    keys.write_all(b"press up 5\npress up\npress up 5\nrelease up\n").unwrap();
+    lab.wait_for("one physical press despite repeat edges", |lab| {
+        lab.field(&format!("vol.{DEVICE}")) == "5"
+    });
+    std::thread::sleep(Duration::from_millis(350));
+    assert_eq!(lab.field(&format!("vol.{DEVICE}")), "5");
+    keys.write_all(b"press up 5\n").unwrap();
+    lab.wait_for("a shifted hold repeating", |lab| {
+        lab.field(&format!("vol.{DEVICE}")).parse::<u8>().is_ok_and(|value| value >= 15)
+    });
+    keys.write_all(b"release up\n").unwrap();
+    std::thread::sleep(Duration::from_millis(150));
+    let released = lab.field(&format!("vol.{DEVICE}"));
+    std::thread::sleep(Duration::from_millis(200));
+    assert_eq!(lab.field(&format!("vol.{DEVICE}")), released);
+    assert_eq!(lab.field(&format!("mute.{DEVICE}")), "yes");
+    assert_eq!(lab.field("vol.ouros_eq"), "100");
+    let mut previous = 31u32;
+    for value in lab.log().lines().filter_map(|line| {
+        line.strip_prefix(&format!("pactl set-sink-volume {DEVICE} "))
+            .and_then(|value| value.trim_end_matches('%').parse::<u32>().ok())
+    }) {
+        assert!(value <= 100);
+        assert!(value.abs_diff(previous) <= 2, "{previous}% jumped to {value}%");
+        previous = value;
+    }
+    drop(keys);
+    assert!(bridge.wait().unwrap().success());
+    lab.quit();
+}
+
+#[test]
+fn hardware_keys_tap_once_and_withdraw_the_right_hold() {
+    use std::io::{self, BufRead, BufReader, Write};
+    use std::os::unix::net::UnixStream;
+
+    let mut lab = Lab::new("hardware-keys");
+    lab.start();
+    lab.wait_until_listening();
+    let mut stream = UnixStream::connect(lab.path("runtime/oureq.sock")).unwrap();
+    stream.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+    stream.write_all(b"stream\n1 watch off\n").unwrap();
+    let mut panel = BufReader::new(stream);
+    let mut frame = String::new();
+    panel.read_line(&mut frame).unwrap();
+    assert_eq!(frame, "panel-open 0\n");
+    frame.clear();
+    panel.read_line(&mut frame).unwrap();
+    assert_eq!(frame, "1 ok\n");
+
+    let mut bridge = lab.command().arg("--key-input").stdin(Stdio::piped()).spawn().unwrap();
+    let mut keys = bridge.stdin.take().unwrap();
+    keys.write_all(b"press up\nrelease up\n").unwrap();
+    frame.clear();
+    panel.read_line(&mut frame).unwrap();
+    assert_eq!(frame, "key-volume 32 0\n");
+    let level = || lab.field(&format!("vol.{DEVICE}")).parse::<u8>().unwrap();
+    assert_eq!(level(), 32);
+
+    panel.get_ref().set_read_timeout(Some(Duration::from_millis(380))).unwrap();
+    frame.clear();
+    let error = panel.read_line(&mut frame).unwrap_err();
+    assert!(matches!(error.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut));
+    assert_eq!(level(), 32);
+    panel.get_ref().set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+    let mut await_level = |accept: &dyn Fn(u8) -> bool| {
+        let limit = Instant::now() + Duration::from_secs(2);
+        loop {
+            assert!(Instant::now() < limit);
+            frame.clear();
+            assert!(panel.read_line(&mut frame).unwrap() != 0);
+            let mut fields = frame.split_whitespace();
+            assert_eq!(fields.next(), Some("key-volume"), "{frame:?}");
+            let percent = fields.next().unwrap().parse::<u8>().unwrap();
+            assert_eq!(fields.next(), Some("0"));
+            if accept(percent) { return; }
+        }
+    };
+
+    keys.write_all(b"press up\n").unwrap();
+    await_level(&|percent| percent >= 34); // At least one step with no repeated presses.
+    keys.write_all(b"press down\nrelease up\n").unwrap();
+    await_level(&|percent| percent <= 31); // The old up release cannot cancel the newer down hold.
+    keys.write_all(b"release down\n").unwrap();
+    let stays_put = || {
+        std::thread::sleep(Duration::from_millis(130)); // Leave one in-flight mixer write time to finish.
+        let previous = level();
+        std::thread::sleep(Duration::from_millis(180));
+        assert_eq!(level(), previous);
+        previous
+    };
+    let released = stays_put();
+
+    keys.write_all(b"press up\n").unwrap();
+    await_level(&|percent| percent >= released + 2);
+    drop(keys);
+    assert!(bridge.wait().unwrap().success());
+    let disconnected = stays_put();
+    assert!(disconnected > released);
+    lab.quit();
+}
+
+#[test]
+fn spectrum_watch_measures_capture_and_clears_when_capture_stalls() {
+    use std::ffi::CString;
+    use std::io::{self, BufRead, BufReader, Write};
+    use std::os::unix::{fs::OpenOptionsExt, net::UnixStream};
+
+    let mut lab = Lab::new("spectrum-watch");
+    let fifo = lab.path("capture.pcm");
+    let name = CString::new(fifo.as_os_str().as_encoded_bytes()).unwrap();
+    assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
+    let mut pcm = fs::OpenOptions::new().read(true).write(true)
+        .custom_flags(libc::O_NONBLOCK).open(fifo).unwrap();
+    lab.start();
+    lab.wait_for("live capture", Lab::engaged);
+    lab.wait_until_listening();
+
+    let mut stream = UnixStream::connect(lab.path("runtime/oureq.sock")).unwrap();
+    stream.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+    stream.write_all(b"stream\n1 watch on\n").unwrap();
+    let mut client = BufReader::new(stream);
+    let mut line = String::new();
+    client.read_line(&mut line).unwrap();
+    assert_eq!(line, "panel-open 0\n");
+    line.clear();
+    client.read_line(&mut line).unwrap();
+    assert_eq!(line, "1 ok\n");
+
+    fn spectrum(client: &mut BufReader<UnixStream>, line: &mut String) -> Vec<u8> {
+        line.clear();
+        assert!(client.read_line(line).unwrap() != 0);
+        let measurements = line.strip_prefix("spectrum ").unwrap_or_else(|| panic!("{line:?}"));
+        let values: Vec<u8> = measurements.split_whitespace()
+            .map(|value| value.parse::<u8>().unwrap()).collect();
+        assert!(!values.is_empty() && values.iter().all(|&value| value <= 100));
+        values
+    }
+
+    let idle = spectrum(&mut client, &mut line);
+    assert_eq!(idle, vec![0u8; idle.len()]);
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            let mut block = [0u8; 480 * 2 * 4];
+            let mut frame = 0;
+            for _ in 0..36 {
+                for stereo in block.chunks_exact_mut(8) {
+                    let phase = std::f32::consts::TAU * frame as f32 * 1_000.0 / 44_100.0;
+                    let sample = (phase.sin() * 0.25).to_le_bytes();
+                    stereo[..4].copy_from_slice(&sample);
+                    stereo[4..].copy_from_slice(&sample);
+                    frame += 1;
+                }
+                match pcm.write(&block) {
+                    Ok(count) => assert_eq!(count, block.len()),
+                    Err(error) if error.kind() == io::ErrorKind::WouldBlock => {}
+                    Err(error) => panic!("write PCM: {error}"),
+                }
+                std::thread::sleep(Duration::from_millis(11));
+            }
+        });
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            assert!(Instant::now() < deadline, "a 1 kHz tone never registered");
+            let bands = spectrum(&mut client, &mut line);
+            // ISO third-octave centers starting at 20 Hz: bin 17 is the
+            // 1 kHz center on the full grid the analyzer publishes.
+            if bands[17] > 55 {
+                assert_eq!(bands.iter().position(|&value| value == bands[17]), Some(17));
+                assert!(bands[17] > bands[13] + 30, "{bands:?}");
+                break;
+            }
+        }
+    });
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while spectrum(&mut client, &mut line) != vec![0u8; idle.len()] {
+        assert!(Instant::now() < deadline, "the last tone persisted without new capture");
+    }
+    client.get_mut().write_all(b"2 watch off\n").unwrap();
+    loop {
+        line.clear();
+        assert!(client.read_line(&mut line).unwrap() != 0);
+        if line == "2 ok\n" { break; }
+        assert!(line.starts_with("spectrum "));
+    }
+    client.get_ref().set_read_timeout(Some(Duration::from_millis(170))).unwrap();
+    line.clear();
+    let error = client.read_line(&mut line).unwrap_err();
+    assert!(matches!(error.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut));
+    lab.quit();
 }

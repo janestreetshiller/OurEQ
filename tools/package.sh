@@ -23,19 +23,28 @@ if [ "$target" = "aarch64-unknown-linux-gnu" ]; then
     -Clink-arg=--sysroot=$HOME/Dependencies/aarch64-sysroot \
     -Clink-arg=-fuse-ld=lld \
     -Clink-arg=-B$(dirname "$(rustc --print target-libdir)")/bin/gcc-ld" \
-    cargo build --release --target "$target"
+    cargo build --locked --release --target "$target"
 else
-  cargo build --release --target "$target"
+  cargo build --locked --release --target "$target"
 fi
 
 rm -rf "$stage"
 install -d "$stage/plugin/oureq.bar"
 install -m755 "$binary" "$stage/oureq"
 install -m755 "$root/packaging/oureq-open" "$stage/oureq-open"
+install -m755 "$root/packaging/oureq-media" "$stage/oureq-media"
+install -m755 "$root/packaging/oureq-ouros" "$stage/oureq-ouros"
+install -m755 "$root/packaging/oureq-spotify" "$stage/oureq-spotify"
+if [ -n "${OUREQ_ACCOUNT_HELPER:-}" ]; then
+  install -m755 "$OUREQ_ACCOUNT_HELPER" "$stage/ouros-spotify-account"
+fi
+install -m755 "$root/packaging/oureq-volume" "$stage/oureq-volume"
+install -m644 "$root/packaging/omarchy-bindings.lua" "$stage/omarchy-bindings.lua"
+install -m644 "$root/packaging/oureq.service" "$stage/oureq.service"
 install -m644 "$root/packaging/oureq.desktop" "$stage/oureq.desktop"
 install -m644 "$root/assets/oureq.png" "$stage/oureq.png"
 install -m644 "$root/packaging/install.sh" "$stage/install.sh"
-install -m644 "$root/plugin/oureq.bar/Bar.qml" "$stage/plugin/oureq.bar/Bar.qml"
+install -m644 "$root/plugin/oureq.bar/"*.qml "$stage/plugin/oureq.bar/"
 install -m644 "$root/plugin/oureq.bar/manifest.json" "$stage/plugin/oureq.bar/manifest.json"
 cp "$root/README.md" "$stage/README.md"
 cp "$root/DESIGN.md" "$stage/DESIGN.md"

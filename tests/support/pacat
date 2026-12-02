@@ -1,4 +1,9 @@
 #!/usr/bin/env bash
 # Swallow the rendered stream.
 printf 'pacat %s\n' "$*" >>"$LAB/pacat.log"
+for argument in "$@"; do
+    case "$argument" in
+        --device=*) printf '%s %s\n' "$$" "${argument#--device=}" > "$LAB/playback.endpoint" ;;
+    esac
+done
 exec cat >/dev/null

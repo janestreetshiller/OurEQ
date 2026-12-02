@@ -4,6 +4,8 @@
 set -u
 state="$LAB/state"
 log="$LAB/pactl.log"
+exec 9>"$LAB/pactl.lock"
+flock -x 9
 line_of() { sed -n "s/^$1=//p" "$state"; }
 default=$(line_of default)
 sinks=$(line_of sinks)
@@ -26,7 +28,57 @@ set_sink_key() {
   fi
 }
 
+sink_index() {
+  local wanted="$1" sink index=0 override
+  for sink in $sinks; do
+    index=$((index + 1))
+    if [ "$sink" = "$wanted" ]; then
+      override=$(line_of "index.$sink")
+      printf '%s' "${override:-$index}"
+      return
+    fi
+  done
+  printf '4294967295'
+}
+
+child_link() {
+  local child="$1" key="$2" node="$3" pid device index override
+  if ! read -r pid device < "$LAB/$child.endpoint" 2>/dev/null || ! kill -0 "$pid" 2>/dev/null; then
+    return
+  fi
+  override=$(line_of "$child.link")
+  index=$(sink_index "${override:-${device%.monitor}}")
+  printf '{"index":%s,"%s":%s,"properties":{"node.name":"%s","application.name":"OurEQ","application.id":"md.ouros.oureq"}}' \
+    "$pid" "$key" "$index" "$node"
+}
+
 case "${1:-}" in
+  --format=json)
+    printf '['
+    case "${3:-}" in
+      sink-inputs)
+        separator=
+        while IFS='=' read -r key fields; do
+          case "$key" in stream.*) ;; *) continue ;; esac
+          IFS='|' read -r sink serial name app binary node role <<< "$fields"
+          printf '%s{"index":%s,"sink":%s,"properties":{"object.serial":"%s","application.name":"%s","application.id":"%s","application.process.binary":"%s","node.name":"%s","media.role":"%s"}}' \
+            "$separator" "${key#stream.}" "$(sink_index "$sink")" "$serial" "$name" "$app" "$binary" "$node" "$role"
+          separator=,
+        done < "$state"
+        child=$(child_link playback sink ouros_eq.output || :)
+        [ -z "$child" ] || printf '%s%s' "$separator" "$child"
+        ;;
+      source-outputs)
+        child_link capture source ouros_eq.capture || :
+        ;;
+    esac
+    printf ']\n'
+    ;;
+  move-sink-input)
+    ticket=$(line_of "stream.${2:-}")
+    [ -n "$ticket" ] || exit 1
+    sed -i "s|^stream\\.${2}=[^|]*|stream.${2}=${3}|" "$state"
+    ;;
   get-default-sink)
     printf '%s\n' "$default"
     ;;
@@ -63,15 +115,18 @@ case "${1:-}" in
       short)
         case "${3:-}" in
           sinks)
-            index=0
             for sink in $sinks; do
-              index=$((index + 1))
-              printf '%s\t%s\tFake\tfloat32le 2ch 48000Hz\tIDLE\n' "$index" "$sink"
+              printf '%s\t%s\tFake\tfloat32le 2ch 48000Hz\tIDLE\n' "$(sink_index "$sink")" "$sink"
+            done
+            ;;
+          sources)
+            for sink in $sinks; do
+              printf '%s\t%s.monitor\tFake\tfloat32le 2ch 48000Hz\tIDLE\n' "$(sink_index "$sink")" "$sink"
             done
             ;;
           modules)
             if [ "$module" = "1" ]; then
-              printf '42\tmodule-null-sink\targument=sink_name=ouros_eq description=OurEQ\n'
+              printf '42\tmodule-null-sink\tsink_name=ouros_eq sink_properties=device.description=OurEQ\n'
             fi
             ;;
         esac

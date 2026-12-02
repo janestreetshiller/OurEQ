@@ -11,11 +11,14 @@
 //! the same on the station (aarch64, Mesa) and under a headless test
 //! compositor.
 
+use crate::controller::Controller;
 use crate::paint::{Canvas, Textures};
 use crate::ui::{self, OurEq, Outcome};
 use egui::{Event, Key, Modifiers, PointerButton, Pos2, Rect, Vec2, pos2, vec2};
+use std::collections::VecDeque;
 use std::ffi::CString;
-use std::os::fd::{AsFd, AsRawFd, FromRawFd, OwnedFd};
+use std::io;
+use std::os::fd::{AsFd, AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -31,14 +34,12 @@ use xkbcommon::xkb;
 pub const PANEL_WIDTH: usize = ui::WIDTH as usize;
 pub const PANEL_HEIGHT: usize = ui::HEIGHT as usize;
 const GAP_BELOW_BAR: i32 = 6;
-const SCREEN_MARGIN: i32 = 12;
 const FOLD_AFTER_LEAVING: Duration = Duration::from_millis(900);
 /// Two toggles closer together than this are one click: a bar button can
 /// report a press and a release, and a panel that folds on the second report
 /// would never stay open.
 const TOGGLE_FLOOR: Duration = Duration::from_millis(280);
-/// 60 frames a second while the panel is open. The analyzer and the fader
-/// caps need it; a folded panel idles at the state-write cadence instead.
+/// 60 frames a second while the panel is open, for the analyzer and faders.
 const FRAME_INTERVAL: Duration = Duration::from_micros(16_667);
 
 /// Where the bar item sits, in its monitor's coordinate space.
@@ -49,6 +50,9 @@ pub struct Anchor {
     pub width: i32,
     pub height: i32,
     pub screen: Option<String>,
+    pub gap: i32,
+    pub animation_ms: u32,
+    pub logical_size: Option<(i32, i32)>,
 }
 
 impl Anchor {
@@ -63,59 +67,77 @@ impl Anchor {
             .next()
             .map(|name| name.trim().to_string())
             .filter(|name| !name.is_empty());
+        let gap = fields.next().and_then(|value| value.parse().ok()).unwrap_or(5).max(0);
+        let animation_ms = fields.next().and_then(|value| value.parse().ok()).unwrap_or(180);
+        let logical_size = fields.next().and_then(|value| value.parse::<i32>().ok())
+            .zip(fields.next().and_then(|value| value.parse::<i32>().ok()))
+            .filter(|(width, height)| *width > 0 && *height > 0);
         Some(Self {
             x,
             y,
             width,
             height,
             screen,
+            gap,
+            animation_ms,
+            logical_size,
         })
     }
 }
 
-#[derive(Clone, Debug)]
 pub enum Command {
-    None,
     Toggle(Option<Anchor>),
     Show(Option<Anchor>),
     Hide,
-    Bypass,
-    Volume(u8),
-    VolumeStep(f32),
-    Quit,
 }
 
 #[derive(Clone)]
 pub struct Control {
-    pub command: Arc<Mutex<Command>>,
+    pending: Arc<Mutex<VecDeque<Command>>>,
+    wake: Arc<OwnedFd>,
     pub open: Arc<AtomicBool>,
 }
 
-impl Default for Control {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
 impl Control {
-    pub fn new() -> Self {
-        Self {
-            command: Arc::new(Mutex::new(Command::None)),
-            open: Arc::new(AtomicBool::new(false)),
+    pub fn new() -> io::Result<Self> {
+        let fd = unsafe { libc::eventfd(0, libc::EFD_CLOEXEC | libc::EFD_NONBLOCK) };
+        if fd < 0 {
+            return Err(io::Error::last_os_error());
         }
+        Ok(Self {
+            pending: Arc::new(Mutex::new(VecDeque::new())),
+            wake: Arc::new(unsafe { OwnedFd::from_raw_fd(fd) }),
+            open: Arc::new(AtomicBool::new(false)),
+        })
     }
 
     pub fn send(&self, command: Command) {
-        if let Ok(mut slot) = self.command.lock() {
-            *slot = command;
+        if let Ok(mut pending) = self.pending.lock() {
+            if pending.len() >= 16 {
+                pending.pop_front();
+            }
+            pending.push_back(command);
         }
+        let one = 1u64;
+        unsafe { libc::write(self.wake_fd(), (&raw const one).cast(), size_of::<u64>()); }
     }
 
-    pub fn take(&self) -> Command {
-        self.command
-            .lock()
-            .map(|mut slot| std::mem::replace(&mut *slot, Command::None))
-            .unwrap_or(Command::None)
+    pub fn take(&self) -> Option<Command> {
+        self.pending.lock().ok()?.pop_front()
+    }
+
+    fn wake_fd(&self) -> RawFd {
+        self.wake.as_raw_fd()
+    }
+
+    pub fn drain_wake(&self) {
+        let mut count = 0u64;
+        unsafe { libc::read(self.wake_fd(), (&raw mut count).cast(), size_of::<u64>()); }
+    }
+
+    pub fn wait(&self, timeout: Duration) {
+        let mut descriptor = libc::pollfd { fd: self.wake_fd(), events: libc::POLLIN, revents: 0 };
+        unsafe { libc::poll(&mut descriptor, 1, timeout.as_millis() as i32); }
     }
 }
 
@@ -161,6 +183,45 @@ struct Panel {
     scale: i32,
     font_scale: f32,
     buffers: Vec<ShmBuffer>,
+    transition: Transition,
+}
+
+// Omarchy's KeyboardPanel: 180 ms in, 120 ms out, cubic (0.23, 1, 0.32, 1).
+struct Transition {
+    started: Instant,
+    from: f32,
+    opening: bool,
+    open_ms: u32,
+}
+
+impl Transition {
+    fn shown(&self, now: Instant) -> f32 {
+        let duration = if self.opening { self.open_ms } else { self.open_ms * 2 / 3 };
+        let progress = if duration == 0 { 1.0 } else {
+            (now.duration_since(self.started).as_secs_f32() * 1000.0 / duration as f32).min(1.0)
+        };
+        let eased = ease_out(progress);
+        self.from + ((if self.opening { 1.0 } else { 0.0 }) - self.from) * eased
+    }
+
+    fn set_open(&mut self, opening: bool) {
+        let now = Instant::now();
+        self.from = self.shown(now);
+        self.started = now;
+        self.opening = opening;
+    }
+}
+
+fn ease_out(progress: f32) -> f32 {
+    if progress <= 0.0 || progress >= 1.0 { return progress.clamp(0.0, 1.0); }
+    let (mut low, mut high) = (0.0_f32, 1.0_f32);
+    for _ in 0..14 {
+        let t = (low + high) * 0.5;
+        let x = 3.0 * (1.0 - t).powi(2) * t * 0.23
+            + 3.0 * (1.0 - t) * t * t * 0.32 + t * t * t;
+        if x < progress { low = t; } else { high = t; }
+    }
+    1.0 - (1.0 - (low + high) * 0.5).powi(3)
 }
 
 struct Sink {
@@ -185,21 +246,43 @@ struct Sink {
     anchor: Option<Anchor>,
     target_output: Option<String>,
     control: Control,
-    quit: bool,
     fold: bool,
     context: egui::Context,
     app: OurEq,
     textures: Textures,
     canvas: Canvas,
     started: Instant,
-    last_state_write: Instant,
     last_frame: Instant,
     frames_drawn: u32,
     fps_window: Instant,
     fps: f32,
 }
 
-pub fn run(app: OurEq, control: Control, open: bool, anchor: Option<Anchor>) -> Result<(), String> {
+pub fn start(controller: Controller, control: Control, open: bool, anchor: Option<Anchor>, integrated: bool) {
+    std::thread::spawn(move || {
+        let mut start = Some((open, anchor));
+        while !crate::audio::stop_requested() {
+            if let Some((open, anchor)) = start.take() {
+                let app = OurEq::new(Some(controller.clone()), Default::default(), None)
+                    .with_integration(integrated);
+                if let Err(error) = run(app, control.clone(), open, anchor) {
+                    eprintln!("oureq: {error}");
+                }
+                control.open.store(false, Ordering::Relaxed);
+            }
+            control.wait(Duration::from_millis(200));
+            control.drain_wake();
+            while let Some(command) = control.take() {
+                start = match command {
+                    Command::Toggle(anchor) | Command::Show(anchor) => Some((true, anchor)),
+                    Command::Hide => None,
+                };
+            }
+        }
+    });
+}
+
+fn run(app: OurEq, control: Control, open: bool, anchor: Option<Anchor>) -> Result<(), String> {
     let connection = Connection::connect_to_env()
         .map_err(|error| format!("no Wayland compositor: {error}"))?;
     let (globals, mut queue) =
@@ -239,14 +322,12 @@ pub fn run(app: OurEq, control: Control, open: bool, anchor: Option<Anchor>) -> 
         anchor: None,
         target_output: None,
         control,
-        quit: false,
         fold: false,
         context: egui::Context::default(),
         app,
         textures: Textures::default(),
         canvas: Canvas::new(PANEL_WIDTH, PANEL_HEIGHT),
         started: Instant::now(),
-        last_state_write: Instant::now(),
         last_frame: Instant::now(),
         frames_drawn: 0,
         fps_window: Instant::now(),
@@ -289,9 +370,10 @@ pub fn run(app: OurEq, control: Control, open: bool, anchor: Option<Anchor>) -> 
         sink.last_toggle = Some(Instant::now());
     }
 
-    loop {
-        match sink.control.take() {
-            Command::Quit => break,
+    while !crate::audio::stop_requested() {
+        sink.control.drain_wake();
+        while let Some(command) = sink.control.take() {
+            match command {
             Command::Toggle(anchor) => {
                 let now = Instant::now();
                 let repeat = toggle_repeats(sink.last_toggle, now);
@@ -300,7 +382,7 @@ pub fn run(app: OurEq, control: Control, open: bool, anchor: Option<Anchor>) -> 
                     // The bar can deliver a press and a release for one click;
                     // a second toggle that close is the same gesture.
                 } else if open {
-                    close_panel(&mut sink);
+                    begin_close(&mut sink);
                     open = false;
                 } else {
                     apply_anchor(&mut sink, anchor);
@@ -325,38 +407,24 @@ pub fn run(app: OurEq, control: Control, open: bool, anchor: Option<Anchor>) -> 
             }
             Command::Hide => {
                 if open {
-                    close_panel(&mut sink);
+                    begin_close(&mut sink);
                     open = false;
                 }
                 sink.control.open.store(false, Ordering::Relaxed);
             }
-            Command::Bypass => {
-                if open {
-                    close_panel(&mut sink);
-                    open = false;
-                }
-                sink.app.toggle_bypass();
-                sink.control.open.store(false, Ordering::Relaxed);
             }
-            Command::Volume(percent) => {
-                sink.app.set_output_level(percent as f32 / 100.0);
-            }
-            Command::VolumeStep(percent) => {
-                sink.app.step_output_level(percent);
-            }
-            Command::None => {}
         }
 
         if sink.fold {
             sink.fold = false;
             if open {
-                close_panel(&mut sink);
+                begin_close(&mut sink);
                 open = false;
                 sink.control.open.store(false, Ordering::Relaxed);
             }
         }
 
-        if open
+        if sink.panel.is_some()
             && let Some(panel) = &sink.panel
             && panel.configured
             && panel.buffers.is_empty()
@@ -372,13 +440,13 @@ pub fn run(app: OurEq, control: Control, open: bool, anchor: Option<Anchor>) -> 
                 .opened_at
                 .is_some_and(|opened| opened.elapsed() > Duration::from_millis(300))
         {
-            close_panel(&mut sink);
+            begin_close(&mut sink);
             open = false;
             sink.pointer_left_at = None;
             sink.control.open.store(false, Ordering::Relaxed);
         }
 
-        if open && sink.last_frame.elapsed() >= FRAME_INTERVAL {
+        if sink.panel.is_some() && sink.last_frame.elapsed() >= FRAME_INTERVAL {
             sink.last_frame = Instant::now();
             frame(&mut sink);
             sink.frames_drawn += 1;
@@ -387,45 +455,39 @@ pub fn run(app: OurEq, control: Control, open: bool, anchor: Option<Anchor>) -> 
                 sink.fps = sink.frames_drawn as f32 / window.as_secs_f32();
                 sink.frames_drawn = 0;
                 sink.fps_window = Instant::now();
+                sink.app.publish_visual(sink.fps);
+            }
+            if sink.panel.as_ref().is_some_and(|panel|
+                !panel.transition.opening && panel.transition.shown(Instant::now()) <= 0.0)
+            {
+                close_panel(&mut sink);
             }
         }
 
-        if sink.last_state_write.elapsed() > Duration::from_millis(400) {
-            sink.last_state_write = Instant::now();
-            sink.app.refresh();
-            sink.app.set_fps(if open { sink.fps } else { 0.0 });
-            sink.app.write_state(open);
-        }
-
         let _ = queue.flush();
-        let timeout = if open {
+        let timeout = if sink.panel.is_some() {
             FRAME_INTERVAL.saturating_sub(sink.last_frame.elapsed())
         } else {
             Duration::from_millis(200)
         };
         if let Some(guard) = queue.prepare_read() {
             let fd = guard.connection_fd();
-            let mut descriptor = libc::pollfd {
-                fd: fd.as_raw_fd(),
-                events: libc::POLLIN,
-                revents: 0,
-            };
-            let ready = unsafe { libc::poll(&mut descriptor, 1, timeout.as_millis() as i32) };
-            if ready > 0 {
+            let mut descriptors = [
+                libc::pollfd { fd: fd.as_raw_fd(), events: libc::POLLIN, revents: 0 },
+                libc::pollfd { fd: sink.control.wake_fd(), events: libc::POLLIN, revents: 0 },
+            ];
+            let ready = unsafe { libc::poll(descriptors.as_mut_ptr(), 2, timeout.as_millis() as i32) };
+            if ready > 0 && descriptors[0].revents != 0 {
                 let _ = guard.read();
             }
         }
         queue
             .dispatch_pending(&mut sink)
             .map_err(|error| error.to_string())?;
-        if sink.quit {
-            break;
-        }
     }
 
     close_panel(&mut sink);
     sink.control.open.store(false, Ordering::Relaxed);
-    sink.app.write_state(false);
     Ok(())
 }
 
@@ -446,6 +508,9 @@ fn output_for(sink: &Sink, name: Option<&str>) -> Option<wl_output::WlOutput> {
 }
 
 fn output_logical_size(sink: &Sink) -> Option<(i32, i32)> {
+    if let Some(size) = sink.anchor.as_ref().and_then(|anchor| anchor.logical_size) {
+        return Some(size);
+    }
     let candidate = match &sink.target_output {
         Some(name) => sink
             .outputs
@@ -472,7 +537,11 @@ fn output_scale(sink: &Sink) -> i32 {
 }
 
 fn open_panel(sink: &mut Sink) {
-    if sink.panel.is_some() {
+    if let Some(panel) = &mut sink.panel {
+        panel.transition.set_open(true);
+        panel.layer.set_keyboard_interactivity(zwlr_layer_surface_v1::KeyboardInteractivity::OnDemand);
+        panel.surface.set_input_region(None);
+        panel.surface.commit();
         return;
     }
     let anchor = sink.anchor.clone();
@@ -483,35 +552,30 @@ fn open_panel(sink: &mut Sink) {
     let layer = sink.layer_shell.get_layer_surface(
         &surface,
         output.as_ref(),
-        zwlr_layer_shell_v1::Layer::Top,
+        zwlr_layer_shell_v1::Layer::Overlay,
         "oureq".to_string(),
         &sink.queue,
         (),
     );
     layer.set_anchor(zwlr_layer_surface_v1::Anchor::Top | zwlr_layer_surface_v1::Anchor::Left);
-    layer.set_exclusive_zone(0);
+    // Match KeyboardPanel's ExclusionMode.Ignore: margins already include
+    // the real bar thickness, and must not be offset by its reserved zone.
+    layer.set_exclusive_zone(-1);
     layer.set_keyboard_interactivity(zwlr_layer_surface_v1::KeyboardInteractivity::OnDemand);
 
-    let font_scale = crate::theme::Theme::load().font_scale();
-    let width = (PANEL_WIDTH as f32 * font_scale).round() as usize;
-    let available = logical.map(|(_, height)| height).unwrap_or(1000);
-    let height = (PANEL_HEIGHT as f32 * font_scale).round() as usize;
-    let top = match &anchor {
-        Some(anchor) => anchor.y + anchor.height + GAP_BELOW_BAR,
-        None => GAP_BELOW_BAR,
-    }
-    .max(GAP_BELOW_BAR);
-    let mut left = match &anchor {
-        Some(anchor) => anchor.x + anchor.width - width as i32,
-        None => logical.map(|(width, _)| width).unwrap_or(1400) - width as i32,
-    };
-    if let Some((width, _)) = logical {
-        left = left.min(width - (PANEL_WIDTH as f32 * font_scale).round() as i32 - SCREEN_MARGIN);
-    }
-    left = left.max(SCREEN_MARGIN);
-
+    let gap = anchor.as_ref().map_or(5, |anchor| anchor.gap);
+    let (screen_width, screen_height) = logical.unwrap_or((1400, 1000));
+    let top = anchor.as_ref().map_or(GAP_BELOW_BAR, |anchor| anchor.y + anchor.height + gap)
+        .clamp(0, (screen_height - 1).max(0));
+    let available_width = (screen_width - gap * 2).max(1);
+    let available_height = (screen_height - top - gap).max(1);
+    let font_scale = crate::theme::Theme::load().font_scale()
+        .min(available_width as f32 / PANEL_WIDTH as f32)
+        .min(available_height as f32 / PANEL_HEIGHT as f32);
+    let width = (PANEL_WIDTH as f32 * font_scale).round().max(1.0) as usize;
+    let height = (PANEL_HEIGHT as f32 * font_scale).round().max(1.0) as usize;
+    let left = (screen_width - width as i32 - gap).max(0);
     layer.set_margin(top, 0, 0, left);
-    let height = height.min((available - top - SCREEN_MARGIN).max(1) as usize);
     layer.set_size(width as u32, height as u32);
     let scale = output_scale(sink);
     surface.set_buffer_scale(scale);
@@ -527,6 +591,10 @@ fn open_panel(sink: &mut Sink) {
         scale,
         font_scale,
         buffers: Vec::new(),
+        transition: Transition {
+            started: Instant::now(), from: 0.0, opening: true,
+            open_ms: anchor.as_ref().map_or(180, |anchor| anchor.animation_ms),
+        },
     });
     sink.app.opened();
     ui::install_fonts(&sink.context);
@@ -604,6 +672,19 @@ fn create_buffer(
     })
 }
 
+fn begin_close(sink: &mut Sink) {
+    let Some(panel) = &mut sink.panel else { return };
+    panel.transition.set_open(false);
+    panel.layer.set_keyboard_interactivity(zwlr_layer_surface_v1::KeyboardInteractivity::None);
+    let empty = sink.compositor.create_region(&sink.queue, ());
+    panel.surface.set_input_region(Some(&empty));
+    empty.destroy();
+    panel.surface.commit();
+    sink.events.clear();
+    sink.pointer_position = None;
+    sink.keyboard_focus = false;
+}
+
 fn close_panel(sink: &mut Sink) {
     let Some(panel) = sink.panel.take() else { return };
     for buffer in panel.buffers {
@@ -656,7 +737,25 @@ fn frame(sink: &mut Sink) {
     }
     textures.apply(&output.textures_delta);
     let pixels_per_point = context.pixels_per_point();
-    let primitives = context.tessellate(output.shapes, pixels_per_point);
+    let mut primitives = context.tessellate(output.shapes, pixels_per_point);
+    let shown = sink.panel.as_ref().map_or(1.0, |panel| panel.transition.shown(Instant::now()));
+    if shown < 1.0 {
+        let scale = 0.97 + 0.03 * shown;
+        let origin = pos2(width as f32 / font_scale, 0.0);
+        for primitive in &mut primitives {
+            primitive.clip_rect = Rect::from_min_max(
+                origin + (primitive.clip_rect.min - origin) * scale,
+                origin + (primitive.clip_rect.max - origin) * scale,
+            );
+            if let egui::epaint::Primitive::Mesh(mesh) = &mut primitive.primitive {
+                for vertex in &mut mesh.vertices {
+                    vertex.pos = origin + (vertex.pos - origin) * scale;
+                    let [r, g, b, a] = vertex.color.to_array().map(|channel| (channel as f32 * shown).round() as u8);
+                    vertex.color = egui::Color32::from_rgba_premultiplied(r, g, b, a);
+                }
+            }
+        }
+    }
     canvas.clear();
     canvas.scale = scale as f32 * font_scale;
     let bands = std::thread::available_parallelism()
@@ -703,6 +802,14 @@ impl Dispatch<wl_compositor::WlCompositor, ()> for Sink {
         _handle: &QueueHandle<Self>,
     ) {
     }
+}
+
+impl Dispatch<wayland_client::protocol::wl_region::WlRegion, ()> for Sink {
+    fn event(
+        _: &mut Self, _: &wayland_client::protocol::wl_region::WlRegion,
+        _: wayland_client::protocol::wl_region::Event, _: &(),
+        _: &Connection, _: &QueueHandle<Self>,
+    ) {}
 }
 
 impl Dispatch<wl_shm::WlShm, ()> for Sink {
@@ -905,6 +1012,19 @@ impl Dispatch<wl_pointer::WlPointer, ()> for Sink {
                     matches!(button_state, WEnum::Value(wl_pointer::ButtonState::Pressed));
                 if pressed {
                     state.interacted = true;
+                    if button == PointerButton::Primary
+                        && let Some(panel) = &state.panel
+                        && panel.transition.opening
+                    {
+                        let now = Instant::now();
+                        let shown = panel.transition.shown(now);
+                        let scale = 0.97 + 0.03 * shown;
+                        let origin = pos2(panel.size.0 as f32 / panel.font_scale, 0.0);
+                        let hit = origin + (position - origin) / scale;
+                        if state.app.press_playback(hit) {
+                            state.last_frame = now - FRAME_INTERVAL;
+                        }
+                    }
                 }
                 state.events.push(Event::PointerButton {
                     pos: position,
@@ -1048,6 +1168,19 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for Sink {
                     return;
                 }
                 let keysym = keymap.key_get_one_sym(xkb::Keycode::new(code));
+                let transport_key = match keysym.raw() {
+                    0x20 => Some(false), // Space when not editing another control.
+                    0xff0d => Some(true), // Enter on the focused playback button.
+                    _ => None,
+                };
+                if let Some(enter) = transport_key
+                    && state.panel.as_ref().is_some_and(|panel| panel.transition.opening)
+                    && state.modifiers == Modifiers::NONE
+                    && state.app.press_playback_key(&state.context, enter)
+                {
+                    state.last_frame = Instant::now() - FRAME_INTERVAL;
+                    return;
+                }
                 if let Some(key) = egui_key(keysym) {
                     state.events.push(Event::Key {
                         key,
@@ -1126,6 +1259,32 @@ fn egui_key(keysym: xkb::Keysym) -> Option<Key> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn native_transition_opens_closes_reverses_and_respects_reduced_motion() {
+        let start = Instant::now();
+        let mut transition = Transition { started: start, from: 0.0, opening: true, open_ms: 180 };
+        assert_eq!(transition.shown(start), 0.0);
+        assert!(transition.shown(start + Duration::from_millis(90)) > 0.9);
+        assert_eq!(transition.shown(start + Duration::from_millis(180)), 1.0);
+        transition.from = 1.0;
+        transition.opening = false;
+        assert_eq!(transition.shown(start + Duration::from_millis(120)), 0.0);
+        transition.set_open(true);
+        assert!(transition.opening);
+        transition.open_ms = 0;
+        assert_eq!(transition.shown(Instant::now()), 1.0);
+        transition.set_open(false);
+        assert_eq!(transition.shown(Instant::now()), 0.0);
+    }
+
+    #[test]
+    fn anchor_carries_native_gap_motion_and_fractional_screen_geometry() {
+        let anchor = Anchor::parse("0,0,24,32,DP-1,7,0,960,720").unwrap();
+        assert_eq!(anchor.gap, 7);
+        assert_eq!(anchor.animation_ms, 0);
+        assert_eq!(anchor.logical_size, Some((960, 720)));
+    }
 
     #[test]
     fn a_keymap_is_cut_at_its_terminator() {
