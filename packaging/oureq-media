@@ -1,0 +1,48 @@
+#!/usr/bin/env bash
+# Control the same Spotify players as OurTunes, never an unrelated MPRIS app.
+set -euo pipefail
+
+verb=${1:-}
+case "$verb" in
+  play) method=Play ;;
+  pause) method=Pause ;;
+  play-pause) method=PlayPause ;;
+  next) method=Next ;;
+  previous) method=Previous ;;
+  *) printf 'Usage: oureq-media <play|pause|play-pause|next|previous>\n' >&2; exit 2 ;;
+esac
+
+# A toggle is read-then-act on Soloist. Serialize all key/panel actions so
+# rapid presses cannot read the same pre-toggle state.
+if [[ -n ${XDG_RUNTIME_DIR:-} ]]; then
+  exec 9>"$XDG_RUNTIME_DIR/oureq-media.lock"
+  flock -w 3 9
+fi
+
+if command -v soloist >/dev/null; then
+  state=$(timeout 3 soloist ctl now --json 2>/dev/null || true)
+  if jq -e '.is_active == true' >/dev/null 2>&1 <<<"$state"; then
+    case "$verb" in
+      play-pause)
+        if jq -e '.status == "playing"' >/dev/null <<<"$state"; then
+          verb=pause
+        else
+          verb=play
+        fi ;;
+      previous) verb=prev ;;
+    esac
+    # Do not retry on a different player after a command has been sent.
+    exec timeout 3 soloist ctl "$verb"
+  fi
+fi
+
+# Address the current unique owner rather than starting Spotify or delivering
+# this event to a player that replaced it while the command was in flight.
+owner=$(busctl --user --timeout=3 --json=short call org.freedesktop.DBus \
+  /org/freedesktop/DBus org.freedesktop.DBus GetNameOwner s org.mpris.MediaPlayer2.spotify 2>/dev/null |
+  jq -er '.data[0]' || true)
+if [[ -z $owner ]]; then
+  printf 'No active Soloist or Spotify desktop player.\n' >&2
+  exit 1
+fi
+exec busctl --user --timeout=3 call "$owner" /org/mpris/MediaPlayer2 org.mpris.MediaPlayer2.Player "$method"

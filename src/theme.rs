@@ -27,6 +27,7 @@ pub struct Theme {
     pub urgent: Color32,
     pub border: Color32,
     pub border_width: f32,
+    pub border_edges: [f32; 4],
     font_sizes: [f32; 5],
     font_scale: f32,
 }
@@ -213,7 +214,22 @@ impl Theme {
         let background = resolve(&shell, "popups.background", FALLBACK_BACKGROUND);
         let border = resolve(&shell, "popups.border", accent);
         let border_alpha = number(&shell, "popups.border-alpha", 1.0);
-        let border_width = number(&shell, "popups.border-width", 2.0).max(1.0);
+        // Omarchy popups use per-edge widths like "2 1 1 1": the top edge is
+        // the heavy line, the sides and bottom follow. Parse all four; the
+        // panel matches their look exactly instead of flattening to one width.
+        let border_edges: [f32; 4] = match shell.get("popups.border-width") {
+            Some(value) => match value.split_whitespace()
+                .map(|token| token.parse::<f32>().ok())
+                .collect::<Option<Vec<f32>>>()
+            {
+                Some(values) if values.len() == 4 => {
+                    [values[0], values[1], values[2], values[3]]
+                }
+                _ => [2.0, 2.0, 2.0, 2.0],
+            },
+            None => [2.0, 2.0, 2.0, 2.0],
+        };
+        let border_width = border_edges[0];
         Self {
             background,
             foreground,
@@ -222,6 +238,7 @@ impl Theme {
             urgent,
             border: with_alpha(border, border_alpha),
             border_width,
+            border_edges,
             font_sizes,
             font_scale,
         }
@@ -332,6 +349,7 @@ mod tests {
             urgent: FALLBACK_URGENT,
             border: with_alpha(FALLBACK_ACCENT, 1.0),
             border_width: 2.0,
+            border_edges: [2.0; 4],
             font_sizes: [10.0, 11.0, 12.0, 13.0, 14.0],
             font_scale: 12.0 / 14.0,
         };

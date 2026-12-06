@@ -31,6 +31,97 @@ pub struct State {
     pub playing: bool,
     pub volume: Option<u8>,
     pub track: Option<String>,
+    pub song: Option<Song>,
+    pub actions: PlaybackActions,
+}
+
+#[derive(Clone, Debug, serde::Serialize)]
+pub struct Song {
+    pub title: String,
+    pub artist: String,
+    pub artwork: Option<String>,
+    pub uri: Option<String>,
+}
+
+impl Song {
+    pub fn artist(&self) -> &str {
+        &self.artist
+    }
+
+    pub fn uri(&self) -> Option<&str> {
+        self.uri.as_deref()
+    }
+
+    pub fn artwork(&self) -> Option<&str> {
+        self.artwork.as_deref()
+    }
+}
+
+/// Account commands use the same Ouros Music Tools backend/profile as the web
+/// app. Soloist remains the playback engine; no desktop Spotify client is used.
+#[derive(Clone, Debug)]
+pub struct AccountError {
+    pub message: String,
+    pub connect_needed: bool,
+    pub mutation_may_have_applied: bool,
+}
+
+fn valid_track_uri(uri: &str) -> bool {
+    uri.strip_prefix("spotify:track:")
+        .is_some_and(|id| id.len() == 22 && id.bytes().all(|byte| byte.is_ascii_alphanumeric()))
+}
+
+/// Call from a worker, never the UI thread. A successful mutation reply already
+/// includes the backend's exact-URI readback; never replace a failed mutation
+/// with a later, unrelated successful probe.
+pub fn account_action(action: &str, uri: &str) -> Result<bool, AccountError> {
+    if !matches!(action, "saved-status" | "like" | "unlike") || !valid_track_uri(uri) {
+        return Err(AccountError {
+            message: "A Spotify track identity and account action are required.".into(),
+            connect_needed: false,
+            mutation_may_have_applied: false,
+        });
+    }
+    let output = Command::new("oureq-spotify").args([action, uri]).output()
+        .map_err(|error| AccountError {
+            message: format!("Could not start OurEQ’s Spotify account helper: {error}"),
+            connect_needed: false,
+            mutation_may_have_applied: false,
+        })?;
+    account_reply(action, uri, output.status.success(), &output.stdout)
+}
+
+fn account_reply(action: &str, uri: &str, success: bool, bytes: &[u8]) -> Result<bool, AccountError> {
+    let value = serde_json::from_slice::<Value>(bytes).unwrap_or(Value::Null);
+    let mutation = action != "saved-status";
+    if success && value["ok"] == true && value["uri"].as_str() == Some(uri)
+        && let Some(saved) = value["saved"].as_bool()
+        && (!mutation || saved == (action == "like"))
+    {
+        return Ok(saved);
+    }
+    let rejected = value["ok"] == false;
+    let detail = if rejected {
+        value["error"].as_str().or_else(|| value.pointer("/error/message").and_then(Value::as_str))
+    } else {
+        None
+    };
+    Err(AccountError {
+        message: detail.map(str::trim).filter(|message| !message.is_empty())
+            .unwrap_or(if mutation { "Spotify did not confirm the requested change." }
+                else { "Could not check Spotify Liked Songs." }).to_owned(),
+        connect_needed: rejected && value["connectNeeded"] == true,
+        mutation_may_have_applied: mutation
+            && (!rejected || value["mutationMayHaveApplied"] != false),
+    })
+}
+
+#[derive(Clone, Copy, Debug, Default, serde::Serialize)]
+pub struct PlaybackActions {
+    play: bool,
+    pause: bool,
+    next: bool,
+    previous: bool,
 }
 
 impl State {
@@ -194,24 +285,43 @@ fn command(socket: &mut WebSocket<TcpStream>, name: &str) -> Result<(), String> 
     )).map_err(|error| format!("Spotify command {name}: {error}"))
 }
 
-fn track(item: &Value) -> Option<String> {
+fn song(item: &Value) -> Option<Song> {
     let title = item.pointer("/decorations/identity/name")?.as_str()?.trim();
     if title.is_empty() {
         return None;
     }
-    let mut text = title.to_string();
-    if let Some(creators) = item.pointer("/decorations/creators").and_then(Value::as_array) {
-        let mut first = true;
-        for name in creators.iter().filter_map(|creator| {
-            creator.pointer("/entity/decorations/identity/name").and_then(Value::as_str)
-                .map(str::trim).filter(|name| !name.is_empty())
-        }) {
-            text.push_str(if first { " — " } else { ", " });
-            text.push_str(name);
-            first = false;
-        }
+    let artist = item.pointer("/decorations/creators")
+        .and_then(Value::as_array)
+        .map(|creators| {
+            creators.iter().filter_map(|creator| {
+                creator.pointer("/entity/decorations/identity/name").and_then(Value::as_str)
+                    .map(str::trim).filter(|name| !name.is_empty())
+            }).collect::<Vec<_>>().join(", ")
+        }).unwrap_or_default();
+    let artwork = item.pointer("/decorations/visual_identity/cover")
+        .and_then(Value::as_array)
+        .and_then(|covers| covers.iter().filter_map(|cover| cover["url"].as_str())
+            .find(|url| url.len() <= 4096 && url.starts_with("https://")))
+        .map(str::to_owned);
+    let uri = item["uri"].as_str().filter(|uri| valid_track_uri(uri)).map(str::to_owned);
+    Some(Song { title: title.to_owned(), artist, artwork, uri })
+}
+
+fn set_song(state: &mut State, item: &Value) {
+    state.song = song(item);
+    state.track = state.song.as_ref().map(|song| {
+        if song.artist.is_empty() { song.title.clone() }
+        else { format!("{} — {}", song.title, song.artist) }
+    });
+}
+
+fn read_actions(value: &Value) -> PlaybackActions {
+    PlaybackActions {
+        play: value.get("play").is_some(),
+        pause: value.get("pause").is_some(),
+        next: value.get("skip_next").is_some(),
+        previous: value.get("skip_prev").is_some(),
     }
-    Some(text)
 }
 
 /// Shared by the persistent client and the explicit CLI login helper.
@@ -223,20 +333,24 @@ fn apply_event(state: &mut State, event: &Value) -> bool {
             state.active = event["is_active"].as_bool().unwrap_or(false);
             if !state.logged_in {
                 state.playing = false;
-                state.track = None;
+                set_song(state, &Value::Null);
+                state.actions = PlaybackActions::default();
                 state.volume = None;
             }
         }
         "playback_state" | "playback_changed" => {
             state.playing = matches!(event["status"].as_str(), Some("playing" | "buffering"));
+            if let Some(actions) = event.get("available_actions") {
+                state.actions = read_actions(actions);
+            }
             if kind == "playback_state" {
-                state.track = track(&event["item"]);
+                set_song(state, &event["item"]);
                 state.volume = event["volume"].as_u64()
                     .filter(|volume| *volume <= 100).map(|volume| volume as u8);
                 state.active = event["is_active"].as_bool().unwrap_or(false);
             }
         }
-        "track_changed" => state.track = track(&event["item"]),
+        "track_changed" => set_song(state, &event["item"]),
         "volume_changed" => {
             state.volume = event["volume"].as_u64()
                 .filter(|volume| *volume <= 100).map(|volume| volume as u8);
@@ -672,6 +786,31 @@ mod tests {
     use super::*;
 
     #[test]
+    fn account_replies_require_success_exact_identity_and_confirmed_state() {
+        let uri = "spotify:track:4uLU6hMCjMI75M1A2tKUQC";
+        let reply = serde_json::json!({"ok":true,"uri":uri,"saved":true}).to_string();
+        assert_eq!(account_reply("like", uri, true, reply.as_bytes()).unwrap(), true);
+        assert_eq!(account_reply("saved-status", uri, true, reply.as_bytes()).unwrap(), true);
+        assert!(account_reply("unlike", uri, true, reply.as_bytes()).unwrap_err().mutation_may_have_applied);
+        assert!(account_reply("like", uri, false, reply.as_bytes()).is_err());
+        assert!(account_reply("like", "spotify:track:0VjIjW4GlUZAMYd2vXMi3b", true, reply.as_bytes()).is_err());
+        assert!(account_reply("saved-status", uri, true, br#"{"saved":true}"#).is_err());
+        assert!(account_reply("like", uri, true, b"not JSON").unwrap_err().mutation_may_have_applied);
+        let error = account_reply("like", uri, true,
+            br#"{"ok":false,"error":"Connect Spotify in Music settings first.","connectNeeded":true,"mutationMayHaveApplied":false}"#)
+            .unwrap_err();
+        assert!(error.connect_needed);
+        assert!(!error.mutation_may_have_applied);
+        assert_eq!(error.message, "Connect Spotify in Music settings first.");
+        let error = account_reply("unlike", uri, false,
+            br#"{"ok":false,"error":{"message":"Readback failed"},"mutationMayHaveApplied":true}"#)
+            .unwrap_err();
+        assert!(!error.connect_needed);
+        assert!(error.mutation_may_have_applied);
+        assert_eq!(error.message, "Readback failed");
+    }
+
+    #[test]
     fn a_key_is_checked_before_it_reaches_the_service_file() {
         assert!(sanitize_key("31ujheihqmai6uy66qtjeimpi5ha").is_some());
         assert!(sanitize_key("  abcdefghijklmnop  ").is_some());
@@ -694,14 +833,44 @@ mod tests {
         let mut state = State::default();
         apply_event(&mut state, &serde_json::json!({
             "type": "playback_state", "status": "buffering", "is_active": true, "volume": 94,
-            "item": {"decorations": {
+            "available_actions": {"pause": {}, "skip_next": {}},
+            "item": {"uri": "spotify:track:4uLU6hMCjMI75M1A2tKUQC", "decorations": {
                 "identity": {"name": "Get It Together"},
-                "creators": [{"entity": {"decorations": {"identity": {"name": "Artist"}}}}]
+                "creators": [{"entity": {"decorations": {"identity": {"name": "Artist"}}}}],
+                "visual_identity": {"cover": [
+                    {"url":"file:///not-spotify-art"},
+                    {"url":"https://i.scdn.co/image/example"}
+                ]}
             }}
         }));
         assert_eq!(state.track.as_deref(), Some("Get It Together — Artist"));
         assert_eq!(state.volume, Some(94));
         assert!(state.playing);
+        let song = state.song.as_ref().unwrap();
+        assert_eq!((&*song.title, &*song.artist), ("Get It Together", "Artist"));
+        assert_eq!(song.artwork.as_deref(), Some("https://i.scdn.co/image/example"));
+        assert_eq!(serde_json::to_value(song).unwrap()["uri"], "spotify:track:4uLU6hMCjMI75M1A2tKUQC");
+        assert!(state.actions.pause && state.actions.next);
+        assert!(!state.actions.previous);
+        apply_event(&mut state, &serde_json::json!({"type":"auth_state","logged_in":false}));
+        assert!(state.song.is_none() && state.track.is_none() && !state.actions.pause);
+    }
+
+    #[test]
+    fn unsupported_items_keep_their_metadata_without_an_account_uri() {
+        for uri in [
+            "spotify:episode:4uLU6hMCjMI75M1A2tKUQC",
+            "spotify:track:4uLU6hMCjMI75M1A2tKUQ",
+            "spotify:track:4uLU6hMCjMI75M1A2tKUQ-",
+            "spotify:track:4uLU6hMCjMI75M1A2tKUQC\n",
+        ] {
+            let item = serde_json::json!({
+                "uri": uri, "decorations": {"identity": {"name": "Still playable"}}
+            });
+            let song = song(&item).unwrap();
+            assert_eq!(song.title, "Still playable");
+            assert!(song.uri.is_none(), "{uri:?} is not a canonical Spotify track");
+        }
     }
 
     #[test]
@@ -818,7 +987,7 @@ mod tests {
             self.emit(serde_json::json!({
                 "type": "auth_state", "logged_in": true, "is_active": active
             }));
-            self.snapshot(active, "paused", "spotify:track:one", "One", 37);
+            self.snapshot(active, "paused", "spotify:track:4uLU6hMCjMI75M1A2tKUQC", "One", 37);
         }
     }
 
@@ -849,15 +1018,22 @@ mod tests {
         peer.login(true);
         let update = observed(&client, |update| update.state.volume == Some(37));
         assert_eq!(update.state.track.as_deref(), Some("One — Artist"));
+        assert_eq!(update.state.song.unwrap().uri.as_deref(), Some("spotify:track:4uLU6hMCjMI75M1A2tKUQC"));
         assert!(update.state.logged_in && update.state.active && !update.state.playing);
         peer.emit(serde_json::json!({"type":"playback_changed", "status":"buffering"}));
         observed(&client, |update| update.state.playing);
         peer.emit(serde_json::json!({"type":"volume_changed", "volume":0}));
         observed(&client, |update| update.state.volume == Some(0));
         peer.emit(serde_json::json!({"type":"track_changed", "item":{
-            "uri":"spotify:track:two", "decorations":{"identity":{"name":"Two"}}
+            "uri":"spotify:track:0VjIjW4GlUZAMYd2vXMi3b", "decorations":{"identity":{"name":"Two"}}
         }}));
-        observed(&client, |update| update.state.track.as_deref() == Some("Two"));
+        let update = observed(&client, |update| update.state.track.as_deref() == Some("Two"));
+        assert_eq!(update.state.song.unwrap().uri.as_deref(), Some("spotify:track:0VjIjW4GlUZAMYd2vXMi3b"));
+        peer.emit(serde_json::json!({"type":"track_changed", "item":{
+            "uri":"spotify:episode:0VjIjW4GlUZAMYd2vXMi3b", "decorations":{"identity":{"name":"Episode"}}
+        }}));
+        let update = observed(&client, |update| update.state.track.as_deref() == Some("Episode"));
+        assert!(update.state.song.unwrap().uri.is_none());
         peer.emit(serde_json::json!({"type":"device_changed", "is_active":false}));
         let update = observed(&client, |update| !update.state.active);
         assert!(!update.state.playing);

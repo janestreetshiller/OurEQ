@@ -1,39 +1,5 @@
 #!/usr/bin/env bash
-# Show or hide OurEQ, launching it the first time.
-#
-# Arguments pass straight through: the bar sends `--toggle --at x,y,w,h,screen`
-# so the first click starts the panel open underneath the bar item, and a later
-# click only asks the running instance to fold.
+# Open the editor through the retained audio engine, or launch standalone.
 set -euo pipefail
-
-if pgrep -x oureq >/dev/null; then
-  exec oureq "$@"
-fi
-
-log="${XDG_RUNTIME_DIR:-/tmp}/oureq.log"
-socket="${XDG_RUNTIME_DIR:-/tmp}/oureq.sock"
-
-# Volume is a plain sink control: never start the equalizer to turn a knob.
-for argument in "$@"; do
-  case "$argument" in
-    --volume|--volume-step) exec oureq "$@" ;;
-  esac
-done
-
-for argument in "$@"; do
-  if [ "$argument" = "--bypass" ]; then
-    # Nothing to talk to yet: start folded, then hand over the command.
-    setsid oureq --hidden >"$log" 2>&1 &
-    for _ in $(seq 120); do
-      [ -S "$socket" ] && break
-      sleep 0.05
-    done
-    exec oureq "$@"
-  fi
-done
-
-setsid oureq "$@" >"$log" 2>&1 &
-for _ in $(seq 120); do
-  pgrep -x oureq >/dev/null && exit 0
-  sleep 0.05
-done
+if (( $# == 0 )); then set -- --show; fi
+exec oureq "$@"

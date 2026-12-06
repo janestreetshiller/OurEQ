@@ -2,9 +2,18 @@
 
 ## One mixer, one volume
 
-The panel has exactly one master volume: the physical output's own level and
-mute. Omarchy resolves OurEQ's named downstream playback stream to that same
-device. The EQ sink stays at unity; no device level is saved back on exit.
+Omarchy Audio shows one master volume: the selected output's own level and
+mute. Its fader, wheel, keys and CLI go through the OurEQ mixer. The EQ path
+stays at unity; no device level is saved back on exit.
+
+Each playback application has exactly one route to that output. Excluded
+applications skip the EQ but still use the same master and platform speaker
+protection. Capture and playback endpoints are explicitly pinned: the
+speaker monitor is never an input to OurEQ.
+Microphone capture is outside the playback path. After a bridge stall,
+the EQ drops queued complete capture blocks, emits silence, then fades
+back in, rather than playing the old burst. It does not change the
+platform's speaker protection or ask the drawing thread for audio.
 
 `TRIM` is manual EQ output gain, separate from the physical master volume.
 Band boosts never trigger a static output cut. `LIMIT` is a working on/off
@@ -23,15 +32,15 @@ EQ boosts are intentional and must not be canceled by automatic normalization:
 3. Every change walks to its target in 2% steps. No single command moves the
    output by more than that.
 4. Relative steps are measured against the live level, never a cached state.
-5. System keys and the shell's output slider resolve the named OurEQ playback
-   stream to the physical device. They do not adjust EQ input gain.
+5. System keys and the shell's output slider both delegate to OurEQ. They do
+   not adjust EQ input gain or maintain an independent volume value.
 6. A fader is grabbed, not jumped: a press away from the cap changes nothing
    until the pointer moves.
 7. The mute follows the device; quitting never unmutes into sound.
 8. The optional limiter catches actual overloads; it never anticipates them by cutting a requested curve.
-9. There is one path and it follows the device: the sink, capture, playback,
-   DSP and analyzer all use the output's own rate and channel count, so nothing
-   is resampled by a constant the code picked. One `OutputFormat` carries it.
+9. The EQ path follows the chosen device. The sink, capture, playback, DSP
+   and analyzer use the output's rate and channel count; one `OutputFormat`
+   carries it.
 10. There is one mixer type and one fader walk. A level is read, walked,
     muted or put back to unity through `Mixer`; no call site invents its own
     steps or its own sink.
@@ -94,9 +103,9 @@ decimal for Q and for a peak's width in octaves, one decimal for kilohertz under
 ## Quiet visual hierarchy
 
 The selected filter gets visual emphasis on the graph; the analyzer remains
-real measured audio. The inspector owns precision adjustments. Presets, master
-volume and EQ trim remain distinct rows; secondary settings stay in menus.
-No extra meters, animated decoration or competing copies of settings.
+real measured audio. The inspector owns precision adjustments. Keep master
+volume distinct from EQ trim. No extra meters, animated decoration or
+competing copies of settings.
 
 Four direct modes (Flat, Bass, Voice, Night) and five direct filter-type choices
 replace routine menu navigation. The graph has six points. Static explanatory

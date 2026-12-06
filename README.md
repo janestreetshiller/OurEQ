@@ -1,63 +1,53 @@
 # OurEQ
 
-A menu bar drop-down equalizer **and mixer** for this machine's output: ten
-nodes, a 31-band analyzer, one volume, per-output presets, and the audio path
-owned by the application. One Rust binary, `oureq`, and a three-fader mark in
-the Omarchy bar.
+OurEQ extends Omarchy's **Audio** control with a full-width master fader,
+per-application EQ bypass, and a six-band equalizer with a 31-band analyzer
+and per-output presets. It replaces the standalone OurEQ bar icon and the
+stock Audio entry with one control in the same place.
 
 ## Shape
 
-The panel is a `zwlr_layer_shell_v1` surface, not a window. It is created on the
-overlay layer, anchored to the top edge of the output its bar item lives on, with
-no exclusive zone and keyboard interactivity `OnDemand`. That is what makes it a
-drop-down rather than a floating window:
-
-- the bar owns where it appears, so the panel is placed under the item that
-  opened it and never enters the tiling layout;
-- opening it does not resize or move any other window, and it does not take the
-  keyboard, so the owner keeps working in whatever they were in;
-- clicking the item again, pressing Escape, or clicking away folds it back up;
-  folding is not quitting.
+Open **Audio** from the Omarchy bar to open OurEQ's own sound card at the
+top right. Its header, theme and opening/closing motion follow the shell;
+opening another bar card closes OurEQ. Escape folds it without stopping
+audio processing. No separate Spotify desktop application is required.
 
 Keyboard shortcuts (listed below) only apply once the panel has the keyboard,
 which happens after a click inside it.
 
-The picker for where the panel goes is the bar item itself: the widget sends its
-own screen rectangle with `--toggle --at x,y,w,h,screen`, and the application
-clamps the surface under it. At the current Date-widget standard (14 px body),
-the panel is 520×596 logical pixels: curve, selected-band inspector, six-point
-strip, quick modes and preset picker, master volume and EQ trim. Text and geometry follow the shell's font
-base size together. It redraws at 60 frames a second while open, rasterising
+The editor follows the shell's font scale. Its curve, selected-band inspector,
+six-point strip, modes, presets, and manual EQ trim keep their own space.
+It redraws at 60 frames a second while open, rasterising
 horizontal bands across the machine's cores; `oureq --bench` prints its frame cost.
 Folded, it idles on the state-write tick instead of drawing.
 
 ## The mixer
 
-The panel has one volume. `VOL` is the physical output's own level — the same
-number the device's volume shows, and the number the owner hears. Not a copy,
-not a second stage.
+The master fader controls the selected output's real level and mute. The bar
+wheel, the fader, the volume keys, and the `oureq` CLI use the same mixer.
+Each volume-key tap changes 1%; holding Shift changes 5%. The editor's wheel
+and arrow controls use the same increments. Holding a key glides by elapsed
+time, not keyboard repeat. Larger moves are ramped through the same mixer.
+Volume keys and the bar wheel show Omarchy's transient volume measurement
+without opening a second mixer or adding another bar icon.
+At rest the main volume track shows measured audio activity; hovering or
+dragging exposes the precise fader. Silence stays still.
 
-- The equalizer sink is a pass-through at unity. The physical device keeps the
-  level it already had, and the panel's fader moves that level directly.
-  Stopping, crashing, unplugging or a failed start cannot leave the device
-  louder than the owner put it, because the application never raises it on its
-  own.
-- A device whose level cannot be read is not taken over at all.
-- Every fader move walks to its target in 2% steps, never in one jump.
-- Omarchy's volume keys and output slider follow the named OurEQ playback
-  stream to the physical device. Their value, mute and the panel's master fader
-  therefore refer to the same output, not to the unity EQ sink.
-- The bar wheel sends a *relative* step which the application measures against
-  the live device level, so a stale state file cannot turn one notch into a
-  jump.
-- The faders are grabbed, not jumped: pressing the track away from the cap
-  changes nothing, and only moving the pointer does. The wheel moves the volume
-  in 5% steps and the output gain in 0.5 dB steps; `Alt` makes either fine.
-  Double-clicking the gain row returns the output gain to unity.
-- `M` or the `MUTE` button mutes the physical device. The panel and Omarchy
-  read that same mute, and quitting never unmutes into sound.
+The systemd user service keeps the audio controller running when the editor
+and Audio card are closed. The card sends control changes over a persistent
+connection; drawing the editor does not run the mixer or hold up commands.
 
-The `0 dB` row under the mixer is manual output trim, separate from the physical
+The routing sink and OurEQ playback stream stay at unity. A restart or
+output change does not turn the routing path into another volume control.
+The physical output keeps its own level; the engine does not increase it
+during start or hand-back.
+
+Per-application exclusion uses `oureq --source-eq <id> off` (and `on` to
+restore EQ), with IDs available in `oureq --status`. Excluded sources use
+the same selected output and master volume. Speaker protection stays in
+both paths.
+
+The editor's `0 dB` row is manual output trim, separate from the physical
 master volume. It does not move when a band is boosted. `LIMIT` enables or
 disables overload protection; it never normalizes a curve in advance.
 
@@ -68,9 +58,10 @@ high pass. Output gain, click-free bypass, per-node solo, A/B against the
 untouched signal, undo/redo, and drag-to-reorder bands.
 
 Flat, Bass, Voice and Night switch in one click without changing master volume
-or mute. The adjacent picker retains every built-in and saved preset. Node types
-are direct multiple-choice buttons, not another menu. The inspector shows only
-Hz, dB and Q; explanations stay out of the working composition.
+or mute. The adjacent picker retains every built-in and saved preset. The
+selected band's frequency, gain and Q have rotary controls and editable values;
+hold Alt for fine adjustment. Filter type, audition and compare are in the
+header menu. Pass filters correctly disable their unused gain control.
 
 Older ten-node sessions, profiles and presets migrate when read. Up to six
 active filters retain their parameters exactly; flat nodes are dropped first.
@@ -166,20 +157,28 @@ decode. The equalizer runs on the float mix after it; nothing is re-encoded.
   `~/.config/soloist/env` with mode 600, installs the user service if it is
   missing, restarts it, and waits until Spotify accepts the login. It reports the
   device name Spotify will show.
-- Soloist's source gain remains native to Soloist. OurEQ observes it and does
-  not repeatedly multiply it into the master or force it back to 100%.
-- **Unified Soloist gain is not implemented.** The installed Soloist maps its
-  Connect volume bidirectionally to its own PipeWire stream. A true single-gain
-  integration needs an external-volume backend that targets the physical
-  master without attenuating that stream. The published binary exposes no such
-  option, and its public repository contains no implementation source.
-  Relabeling the source or resetting its slider would not solve that constraint.
+- Omarchy's play/pause, next and previous keys control the active Soloist
+  session that OurTunes uses, or the Spotify desktop player if Soloist is not
+  active. They do not target unrelated browser or media players.
+- **Open in Ouros** opens OurTunes in the installed Ouros workspace, not a
+  second Spotify client. **Get Ouros** opens the official download page when
+  Ouros isn't installed.
+- OurEQ is the system output master, not the Spotify Connect receiver's
+  protocol volume. The installed Soloist offers no external-volume backend.
+  Its native source gain is not mirrored into or forcibly reset by OurEQ.
 - `Unlink Spotify` clears the key and stops the service. Playback hands back to
   whatever Spotify last used.
-- The header stays focused on OurEQ. Click the track line (or `⋯ → Spotify`)
-  for an orderly playback popover with previous, play/pause, next and connection
-  settings. Track and artist share the output line; the physical output remains
-  visible at its right. No permanent player controls, card or second master volume.
+- The Audio card shows the current track, artist, artwork and available
+  transport. When multiple players are available, select the provider name
+  to switch which one the card controls. This does not transfer playback
+  or replace the Spotify-specific hardware media keys.
+- The heart checks and updates the current Spotify track through Ouros Music
+  Tools. A confirmed heart reflects your Spotify library, not a local list.
+  If the account isn't connected, use **Connect Spotify** to open the same
+  Ouros Music profile. Soloist remains the lossless receiver; liking a track
+  doesn't change playback or the selected output.
+- The spectrum strip shows real EQ audio. Select it to open the full editor,
+  or switch EQ off while keeping the same output and master volume.
 - Playback comes from Soloist's local WebSocket events on one background
   worker, not blocking CLI calls during rendering. Buttons follow observed
   state, disable while a command is pending, and show command failures rather
@@ -194,9 +193,8 @@ exports; exports go to `~/.local/share/oureq/exports/`. Presets live in
 `~/.local/share/oureq/presets/`, one JSON file each.
 
 Each output keeps its own shape in `~/.local/share/oureq/profiles.json`, so the
-Volt 1 and the built-in speakers do not have to share one curve. The output
-picker in the panel's `⋯` menu switches playback without dropping the equalizer
-sink and loads that output's profile.
+Volt 1 and the built-in speakers do not have to share one curve. Selecting
+an output in Audio switches playback and loads that output's profile.
 
 ## Keys
 
@@ -211,7 +209,6 @@ sink and loads that output's profile.
 | `B` | bypass |
 | `S` | solo the selected node |
 | `A` | compare with the untouched signal |
-| `M` | mute the output |
 | `R` | reset the shape |
 | `Ctrl+Z`, `Ctrl+Shift+Z` | undo, redo |
 | `?` | every shortcut, over the curve |
@@ -219,13 +216,13 @@ sink and loads that output's profile.
 
 ## Run
 
-    oureq                     open the panel (takes the output while it runs)
-    oureq --toggle [--at x,y,w,h,screen]
-                              fold or unfold a running panel; with an anchor and
-                              nothing running, start with it open under the bar
+    oureq --show              open the equalizer editor
+    oureq --hide              fold the editor, keep the audio running
     oureq --volume 65         set the output's level to 65%
     oureq --volume-step -5    step it, measured against the live level
-    oureq --hide              fold the panel, keep the audio running
+    oureq --mute-toggle       toggle the output's mute
+    oureq --set-output SINK   select an output without changing its level
+    oureq --source-eq ID off  bypass EQ for a source listed by --status
     oureq --bypass            flip bypass without opening the panel
     oureq --quit              stop and restore the output
     oureq --restore           put the output back after a run that was killed
@@ -238,12 +235,23 @@ reads is `$XDG_RUNTIME_DIR/oureq.state`, which includes `volume` and `muted`.
 
 ## The bar item
 
-`plugin/oureq.bar/` is the Omarchy bar widget: three faders that dim when the
-equalizer is bypassed or not running, light with the theme's foreground while it
-shapes, and open the panel underneath themselves. Left click toggles the panel,
-right click toggles bypass, and the wheel moves the mixer by 5%. Install it by
-copying the directory to `~/.config/omarchy/plugins/` and enabling it
-(`omarchy plugin enable oureq.bar --section right`).
+The installer puts `oureq.bar` in the native Omarchy Audio slot, not a second
+bar button. The custom card owns the equalizer, master and playback controls;
+the header menu selects the output. Soloist supplies playback and current
+track information without a resident Spotify GUI. Liked Songs uses the same
+short-lived account backend and profile as Ouros's Spotify web application.
+
+People and agents edit the same live settings. `oureq --status` includes
+the complete EQ settings; these commands update the open card and saved
+output profile without changing the physical master:
+
+    oureq --band 4 1000 3 1   # band 4: 1 kHz, +3 dB, Q 1; keep its filter type
+    oureq --trim -2
+    oureq --eq off
+    oureq --limiter on
+
+Band indices are 1–6. Invalid frequency, gain, Q or non-finite values are
+rejected without changing the curve.
 
 ## Look
 
@@ -275,14 +283,15 @@ reverb and FX remain the expansion direction, not features claimed in this relea
 
 From an unpacked release directory:
 
-    ./install.sh                # binary, desktop entry, icon, bar widget
+    ./install.sh                # install and enable the Omarchy Audio integration
+    ./install.sh --no-bar       # standalone binary and desktop entry
 
     tools/package.sh            # build dist/oureq-<version>-<arch>.tar.gz
 
-The tarball holds the binary, `oureq-open`, the desktop entry, the icon, the bar
-widget and the installer; `sha256sum -c` against the `.sha256` file verifies it.
-The first launch takes the output through the equalizer; quitting hands it back
-at the mixer's level.
+Verify the archive with `sha256sum -c` against its `.sha256` file. The
+integration starts OurEQ with the graphical session; `systemctl --user
+start oureq.service` activates it in an already running session. Quit a
+manually launched older copy first.
 
 ## Build
 
@@ -331,11 +340,11 @@ runs before a launch installs its sink.
     src/paint.rs       the CPU rasteriser for egui's meshes
     src/ui.rs          the panel: layout, interaction, menus, snapshot
     src/theme.rs       the Omarchy palette and the shell typeface
-    src/soloist.rs     Spotify Soloist: detection, linking, pinned volume
+    src/soloist.rs     Spotify Soloist: detection, linking and playback
     src/audio.rs       private sink, pipeline, sessions, mixer, profiles, recovery
     src/dsp/           biquads, cascade, limiter, RTA analyzer, snapping, history
-    plugin/oureq.bar/  the Omarchy bar widget
-    packaging/         installer, launcher, desktop entry
+    plugin/oureq.bar/  the native Omarchy Audio replacement
+    packaging/        installer, launcher, keys, Spotify transport and user service
     tools/             preview, measurement, packaging
 
 ## License

@@ -1,3 +1,10 @@
 #!/usr/bin/env bash
-# Endless digital silence: the DSP just needs a stream that keeps flowing.
+# A live capture endpoint; tests can opt into real PCM instead of silence.
+printf 'parec %s\n' "$*" >> "$LAB/parec.log"
+for argument in "$@"; do
+    case "$argument" in
+        --device=*) printf '%s %s\n' "$$" "${argument#--device=}" > "$LAB/capture.endpoint" ;;
+    esac
+done
+if [[ -p "$LAB/capture.pcm" ]]; then exec cat "$LAB/capture.pcm"; fi
 exec cat /dev/zero

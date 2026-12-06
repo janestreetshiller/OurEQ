@@ -1,18 +1,19 @@
 //! The audio side of OurEQ.
 //!
-//! The application owns the whole path: it installs a private sink, moves the
-//! default output onto it, runs `parec` and `pacat` as children, renders the
-//! panel's nodes on a dedicated thread, and puts the system back the way it
-//! found it when it quits or loses its window.
+//! The private sink and its monitor form a single wet path to the system
+//! output. Excluded sources go straight to that same output. Neither route
+//! owns a hardware gain; the device is the one master.
 //!
 //! Folding the panel does not touch any of this: the thread and the children
 //! keep running, so the shape stays in the signal while the panel is up.
 
 use crate::dsp::{Analysis, Analyzer, BAND_BINS, EqProcessor, EqSettings, FLOOR_DB};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::{BufReader, Read, Write};
+use std::os::fd::AsRawFd;
+use std::os::unix::process::CommandExt;
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -26,12 +27,22 @@ pub const SINK: &str = "ouros_eq";
 pub const DEFAULT_RATE: u32 = 48_000;
 pub const DEFAULT_CHANNELS: usize = 2;
 const DESCRIPTION: &str = "OurEQ";
+const MONITOR: &str = "ouros_eq.monitor";
+const CAPTURE_NODE: &str = "ouros_eq.capture";
+const PLAYBACK_NODE: &str = "ouros_eq.output";
+const APP_ID: &str = "md.ouros.oureq";
 const LATENCY_MS: u32 = 20;
 const BLOCK_FRAMES: usize = 480;
 /// The UI reads a fresh analyzer and meter frame at about 60 Hz; without this
 /// the panel would draw the same spectrum twice or three times.
 const PUBLISH: Duration = Duration::from_millis(12);
 const CLIP_HOLD: Duration = Duration::from_millis(1200);
+
+pub const COMPACT_BANDS: usize = BAND_BINS.div_ceil(2);
+const SPECTRUM_FRESH: Duration = Duration::from_millis(120);
+const SIGNAL_GRACE: Duration = Duration::from_millis(75);
+// -60 dBFS is also the bottom of the full editor's visible scale.
+const SIGNAL_THRESHOLD: f32 = 0.001;
 
 #[derive(Clone, Debug)]
 pub struct Frame {
@@ -48,6 +59,8 @@ pub struct Frame {
     pub peak_hold: f32,
     pub clipping: bool,
     pub limiting: f32,
+    spectrum_at: Option<Instant>,
+    signal_at: Option<Instant>,
 }
 
 impl Frame {
@@ -77,6 +90,8 @@ impl Default for Frame {
             peak_hold: 0.0,
             clipping: false,
             limiting: 0.0,
+            spectrum_at: None,
+            signal_at: None,
         }
     }
 }
@@ -120,16 +135,18 @@ pub fn load_settings() -> EqSettings {
         .unwrap_or_default()
 }
 
-/// The small status line the bar item reads; written by the running panel.
+/// The small status line the bar item reads; written by the controller.
 pub fn read_state() -> String {
-    let path = std::env::var_os("XDG_RUNTIME_DIR")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("/tmp"))
-        .join("oureq.state");
-    match fs::read_to_string(path) {
+    match fs::read_to_string(runtime_directory().join("oureq.state")) {
         Ok(text) if !text.trim().is_empty() => text,
         _ => "{}".to_string(),
     }
+}
+
+pub fn runtime_directory() -> PathBuf {
+    std::env::var_os("XDG_RUNTIME_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("/tmp"))
 }
 
 pub fn load_session() -> Option<Session> {
@@ -221,6 +238,7 @@ fn save_profile_at(
 
 fn pactl(arguments: &[&str]) -> Result<String, String> {
     let output = Command::new("pactl")
+        .env("LC_ALL", "C")
         .args(arguments)
         .output()
         .map_err(|error| format!("pactl {}: {error}", arguments.join(" ")))?;
@@ -232,14 +250,7 @@ fn pactl(arguments: &[&str]) -> Result<String, String> {
 }
 
 fn sinks() -> Vec<String> {
-    pactl(&["list", "short", "sinks"])
-        .map(|output| {
-            output
-                .lines()
-                .filter_map(|line| line.split('\t').nth(1).map(str::to_string))
-                .collect()
-        })
-        .unwrap_or_default()
+    sinks_with_index().unwrap_or_default().into_keys().collect()
 }
 
 fn default_sink() -> Option<String> {
@@ -251,21 +262,21 @@ fn default_sink() -> Option<String> {
 
 /// Read a percentage out of `pactl get-sink-volume`:
 /// `Volume: front-left: 45875 /  70% / -9.29 dB, ...`.
-fn parse_percent(text: &str) -> Option<f32> {
-    let head = text.split('%').next()?;
-    let number = head
-        .rsplit(|character: char| character.is_whitespace() || character == '/')
-        .find(|token| !token.is_empty())?;
-    let percent = number.trim().parse::<f32>().ok()?;
-    percent.is_finite().then(|| (percent / 100.0).clamp(0.0, 1.0))
+fn parse_percent(text: &str) -> Option<u32> {
+    let (head, _) = text.split_once('%')?;
+    head.rsplit(|character: char| character.is_whitespace() || character == '/')
+        .find(|token| !token.is_empty())?.parse().ok()
 }
 
 fn sink_volume(name: &str) -> Option<f32> {
+    Some(sink_percent(name)?.min(100) as f32 / 100.0)
+}
+
+fn sink_percent(name: &str) -> Option<u32> {
     parse_percent(&pactl(&["get-sink-volume", name]).ok()?)
 }
 
-fn set_sink_volume(name: &str, level: f32) -> Option<()> {
-    let percent = (level.clamp(0.0, 1.0) * 100.0).round() as u32;
+fn set_sink_volume(name: &str, percent: u32) -> Option<()> {
     pactl(&["set-sink-volume", name, &format!("{percent}%")]).ok()?;
     Some(())
 }
@@ -307,26 +318,13 @@ impl Mixer {
 
     pub fn default_sink() -> Option<Self> {
         let sink = default_sink()?;
-        if sink != SINK {
-            return Some(Self::named(sink));
-        }
-        let target = load_session()?.target;
-        sinks().contains(&target).then(|| Self::named(target))
-    }
-
-    pub fn level(&self) -> Option<f32> {
-        if !mixing_available() {
-            return None;
-        }
-        if VOLUME_RAMPING.load(Ordering::SeqCst)
-            && let Ok(sink) = VOLUME_SINK.lock()
-            && sink.as_deref() == Some(self.sink.as_str())
-            && let Ok(target) = VOLUME_TARGET.lock()
-            && let Some(level) = *target
-        {
-            return Some(level);
-        }
-        sink_volume(&self.sink)
+        let live = sinks();
+        physical_output(&sink).then_some(sink)
+            .filter(|name| live.contains(name))
+            .or_else(|| load_session().map(|session| session.target)
+                .filter(|name| physical_output(name) && live.contains(name)))
+            .or_else(|| live.into_iter().find(|name| physical_output(name)))
+            .map(Self::named)
     }
 
     pub fn muted(&self) -> Option<bool> {
@@ -336,23 +334,23 @@ impl Mixer {
         sink_mute(&self.sink)
     }
 
-    pub fn set_level(&self, level: f32) {
-        walk_sink(&self.sink, level);
-    }
-
     /// The same walk, synchronously, for a one-shot command whose process ends
     /// as soon as it returns.
-    pub fn set_level_now(&self, level: f32) {
-        let level = level.clamp(0.0, 1.0);
-        if !mixing_available() {
-            return;
-        }
-        walk_blocking(&self.sink, level);
+    pub fn set_level_now(&self, level: f32) -> Result<(), String> {
+        let current = self.read_percent()?;
+        walk_blocking(&self.sink, current, (level.clamp(0.0, 1.0) * 100.0).round() as u8)
     }
 
-    pub fn step_now(&self, percent: f32) {
-        let live = self.level().unwrap_or(0.0);
-        self.set_level_now(live + percent / 100.0);
+    pub fn step_now(&self, percent: f32) -> Result<u8, String> {
+        let current = self.read_percent()?;
+        let target = (current.min(100) as f32 + percent).clamp(0.0, 100.0).round() as u8;
+        walk_blocking(&self.sink, current, target)?;
+        Ok(target)
+    }
+
+    pub fn read_percent(&self) -> Result<u32, String> {
+        mixing_available().then(|| sink_percent(&self.sink)).flatten()
+            .ok_or_else(|| "Could not read the output level.".into())
     }
 
     pub fn set_muted(&self, muted: bool) -> Option<()> {
@@ -361,103 +359,58 @@ impl Mixer {
         }
         set_sink_mute(&self.sink, muted)
     }
+
+    pub fn toggle_mute(&self) -> Result<bool, String> {
+        let muted = self.muted().ok_or("Could not read the output mute.")?;
+        self.set_muted(!muted).ok_or("Could not change the output mute.")?;
+        Ok(!muted)
+    }
 }
 
-/// Every change the application makes walks to its target in small steps. A
-/// 9% → 100% jump is a speaker-damaging event; forty 2% steps over a third of a
-/// second is a fade. The newest request wins: older ramps stop at the next
-/// tick.
-static VOLUME_EPOCH: AtomicU64 = AtomicU64::new(0);
-static VOLUME_RAMPING: AtomicBool = AtomicBool::new(false);
-static VOLUME_TARGET: Mutex<Option<f32>> = Mutex::new(None);
-static VOLUME_SINK: Mutex<Option<String>> = Mutex::new(None);
+/// The controller advances the one master-volume walk. Keeping ticks on its
+/// thread prevents writes to the old sink after routing has changed.
+pub const VOLUME_TICK: Duration = Duration::from_millis(8);
 
-fn walk_sink(sink: &str, level: f32) {
-    let level = level.clamp(0.0, 1.0);
-    if !mixing_available() {
-        return;
+pub struct VolumeRamp {
+    current: u32,
+    pub target: u8,
+}
+
+impl VolumeRamp {
+    pub fn new(current: u32, target: u8) -> Self {
+        Self { current, target }
     }
-    if let Ok(mut target) = VOLUME_TARGET.lock() {
-        *target = Some(level);
-    }
-    if let Ok(mut current) = VOLUME_SINK.lock() {
-        *current = Some(sink.to_string());
-    }
-    let epoch = VOLUME_EPOCH.fetch_add(1, Ordering::SeqCst) + 1;
-    VOLUME_RAMPING.store(true, Ordering::SeqCst);
-    let sink = sink.to_string();
-    std::thread::spawn(move || {
-        let mut current = sink_volume(&sink).unwrap_or(level);
-        for _ in 0..64 {
-            if VOLUME_EPOCH.load(Ordering::SeqCst) != epoch {
-                return;
-            }
-            let difference = level - current;
-            if difference.abs() <= 0.005 {
-                break;
-            }
-            let next = current + difference.clamp(-0.02, 0.02);
-            if set_sink_volume(&sink, next).is_none() {
-                break;
-            }
-            current = next;
-            std::thread::sleep(Duration::from_millis(8));
+
+    pub fn tick(&mut self, mixer: &Mixer) -> Result<bool, String> {
+        let next = next_volume(self.current, self.target);
+        if next != self.current {
+            set_sink_volume(&mixer.sink, next).ok_or("Could not change the output level.")?;
+            self.current = next;
         }
-        if VOLUME_EPOCH.load(Ordering::SeqCst) == epoch {
-            VOLUME_RAMPING.store(false, Ordering::SeqCst);
-        }
-    });
-}
-
-fn walk_blocking(sink: &str, level: f32) {
-    let mut current = sink_volume(sink).unwrap_or(level);
-    for _ in 0..64 {
-        let difference = level - current;
-        if difference.abs() <= 0.005 {
-            break;
-        }
-        let next = current + difference.clamp(-0.02, 0.02);
-        if set_sink_volume(sink, next).is_none() {
-            break;
-        }
-        current = next;
-        std::thread::sleep(Duration::from_millis(8));
+        Ok(next == u32::from(self.target))
     }
 }
 
-// The free functions are the two things the CLI needs when no panel exists.
-pub fn output_volume() -> Option<f32> {
-    Mixer::default_sink().and_then(|mixer| mixer.level())
+fn next_volume(current: u32, target: u8) -> u32 {
+    u32::from(target).clamp(current.saturating_sub(2), current.saturating_add(2))
 }
 
-pub fn set_output_volume(level: f32) {
-    if let Some(mixer) = Mixer::default_sink() {
-        mixer.set_level(level);
+fn walk_blocking(sink: &str, mut current: u32, target: u8) -> Result<(), String> {
+    while current != u32::from(target) {
+        current = next_volume(current, target);
+        set_sink_volume(sink, current).ok_or("Could not change the output level.")?;
+        std::thread::sleep(VOLUME_TICK);
     }
+    Ok(())
 }
 
-pub fn set_output_volume_blocking(level: f32) {
-    if let Some(mixer) = Mixer::default_sink() {
-        mixer.set_level_now(level);
-    }
+
+pub fn set_output_volume_blocking(level: f32) -> Result<(), String> {
+    Mixer::default_sink().ok_or("No physical output is available.")?.set_level_now(level)
 }
 
-pub fn step_output_volume_blocking(percent: f32) {
-    if let Some(mixer) = Mixer::default_sink() {
-        mixer.step_now(percent);
-    }
-}
-
-pub fn output_muted() -> bool {
-    Mixer::default_sink()
-        .and_then(|mixer| mixer.muted())
-        .unwrap_or(false)
-}
-
-pub fn set_output_mute(muted: bool) {
-    if let Some(mixer) = Mixer::default_sink() {
-        let _ = mixer.set_muted(muted);
-    }
+pub fn step_output_volume_blocking(percent: f32) -> Result<u8, String> {
+    Mixer::default_sink().ok_or("No physical output is available.")?.step_now(percent)
 }
 
 fn unload_sink() {
@@ -509,8 +462,11 @@ impl OutputFormat {
     }
 }
 
-pub fn device_format_label(name: &str) -> String {
-    device_format(name).map(|format| format.label()).unwrap_or_else(|| "—".into())
+#[derive(Clone, PartialEq)]
+pub struct Device {
+    pub name: String,
+    pub label: String,
+    pub format: String,
 }
 
 fn parse_sample_spec(spec: &str) -> Option<OutputFormat> {
@@ -570,144 +526,241 @@ fn install_sink(format: OutputFormat) -> Result<(), String> {
     Err("the equalizer sink did not appear".into())
 }
 
-/// Sink indexes read from `pactl`, so a stream's `sink` column can be named.
-fn sinks_with_index() -> Vec<(u32, String)> {
-    pactl(&["list", "short", "sinks"])
-        .map(|text| {
-            text.lines()
-                .filter_map(|line| {
-                    let mut fields = line.split_whitespace();
-                    Some((fields.next()?.parse().ok()?, fields.next()?.to_string()))
-                })
-                .collect()
+fn sinks_with_index() -> Result<BTreeMap<String, u32>, String> {
+    short_devices("sinks")
+}
+
+fn short_devices(kind: &str) -> Result<BTreeMap<String, u32>, String> {
+    Ok(pactl(&["list", "short", kind])?
+        .lines()
+        .filter_map(|line| {
+            let mut fields = line.split_whitespace();
+            let id = fields.next()?.parse().ok()?;
+            Some((fields.next()?.to_owned(), id))
         })
-        .unwrap_or_default()
+        .collect())
 }
 
-/// Playback streams as (stream id, sink index).
-fn sink_inputs() -> Vec<(u32, u32)> {
-    pactl(&["list", "short", "sink-inputs"])
-        .map(|text| {
-            text.lines()
-                .filter_map(|line| {
-                    let mut fields = line.split_whitespace();
-                    Some((fields.next()?.parse().ok()?, fields.next()?.parse().ok()?))
-                })
-                .collect()
-        })
-        .unwrap_or_default()
+fn physical_output(name: &str) -> bool {
+    !name.is_empty()
+        && !matches!(name, SINK | "auto_null")
+        && !name.starts_with("ouros_eq.")
+        && !name.starts_with("effect_output.")
+        // On Asahi the public convolver sink is the master, not the codec
+        // node it drives. Never open a route around speaker protection.
+        && !name.ends_with(".RawSpeakers")
 }
 
-fn sink_index(name: &str) -> Option<u32> {
-    sinks_with_index()
-        .into_iter()
-        .find(|(_, sink)| sink == name)
-        .map(|(index, _)| index)
+#[derive(Deserialize)]
+struct Stream {
+    index: u32,
+    sink: Option<u32>,
+    source: Option<u32>,
+    #[serde(default)]
+    properties: BTreeMap<String, String>,
 }
 
-/// Route every playing stream into the equalizer sink, so nothing is heard
-/// around it. Run this before the playback child exists: that one stream has to
-/// stay on the real device, or the output would be captured again.
-fn intercept_streams() {
-    let Some(equalizer) = sink_index(SINK) else {
-        return;
-    };
-    let names: BTreeMap<u32, String> = sinks_with_index().into_iter().collect();
-    for (id, sink) in sink_inputs() {
-        if sink != equalizer && names.contains_key(&sink) {
-            let _ = pactl(&["move-sink-input", &id.to_string(), SINK]);
+impl Stream {
+    fn read(kind: &str) -> Result<Vec<Self>, String> {
+        serde_json::from_str(&pactl(&["--format=json", "list", kind])?)
+            .map_err(|error| format!("Could not read the audio server's {kind}: {error}"))
+    }
+
+    fn prop(&self, key: &str) -> Option<&str> {
+        self.properties.get(key).map(String::as_str).filter(|value| !value.is_empty())
+    }
+
+    fn at(&self, endpoint: Option<u32>, expected: u32) -> Link {
+        match endpoint {
+            None | Some(u32::MAX) => Link::Pending,
+            Some(actual) if actual == expected => Link::Ready,
+            Some(_) => Link::Wrong,
         }
+    }
+
+    fn display_name(&self) -> Option<&str> {
+        self.prop("application.name")
+            .or_else(|| self.prop("application.id"))
+            .or_else(|| self.prop("application.process.binary"))
+    }
+
+    fn app_key(&self) -> Option<String> {
+        let node = self.prop("node.name").unwrap_or_default();
+        if self.prop("application.id") == Some(APP_ID)
+            || node.starts_with("ouros_eq.")
+            || node.starts_with("effect_output.")
+            || self.prop("media.class").is_some_and(|class| class != "Stream/Output/Audio")
+            || self.prop("media.role").is_some_and(|role| {
+                matches!(role.to_ascii_lowercase().as_str(), "filter" | "loopback")
+            })
+            || ["node.passive", "node.virtual", "stream.capture.sink", "stream.monitor"]
+                .into_iter().any(|key| matches!(self.prop(key), Some("true" | "1")))
+            || self.prop("node.link-group").is_some_and(|group| group.starts_with("filter-chain-"))
+        {
+            return None;
+        }
+
+        let name = self.display_name()?.to_lowercase();
+        if let Some(id) = self.prop("application.id") {
+            Some(format!("id:{}", id.to_lowercase()))
+        } else if let Some(binary) = self.prop("application.process.binary") {
+            // Browser tabs and Wine programs can share one executable.
+            Some(format!("binary:{binary}:{name}"))
+        } else {
+            Some(format!("name:{name}"))
+        }
+    }
+
+    fn serial(&self) -> u64 {
+        self.prop("object.serial")
+            .and_then(|serial| serial.parse().ok())
+            .unwrap_or(u64::from(self.index))
+    }
+
+    fn move_to(&self, name: &str, index: u32) -> Result<(), String> {
+        if self.sink == Some(index) {
+            return Ok(());
+        }
+        pactl(&["move-sink-input", &self.index.to_string(), name]).map(|_| ())
     }
 }
 
-/// Give the streams back to the real device before it becomes the default
-/// again, so nothing is left playing into a sink that is about to go away.
-fn release_streams(target: &str) {
-    let Some(equalizer) = sink_index(SINK) else {
-        return;
-    };
-    for (id, sink) in sink_inputs() {
-        if sink == equalizer {
-            let _ = pactl(&["move-sink-input", &id.to_string(), target]);
-        }
-    }
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Link {
+    Pending,
+    Ready,
+    Wrong,
 }
 
-fn choose_target(remembered: Option<String>) -> Option<String> {
-    let live = sinks();
-    remembered
-        .filter(|name| name != SINK && live.contains(name))
-        .or_else(|| default_sink().filter(|name| name != SINK && live.contains(name)))
-        .or_else(|| live.iter().find(|name| *name != SINK).cloned())
+#[derive(Serialize)]
+pub struct Source {
+    id: u64,
+    name: String,
+    excluded: bool,
+}
+
+fn exclusions_path() -> PathBuf {
+    data_directory().join("excluded-sources.json")
+}
+
+fn save_exclusions(exclusions: &BTreeSet<String>) -> Result<(), String> {
+    let path = exclusions_path();
+    let temporary = path.with_extension("json.tmp");
+    let text = serde_json::to_vec(exclusions).map_err(|error| error.to_string())?;
+    fs::create_dir_all(data_directory())
+        .and_then(|()| fs::write(&temporary, text))
+        .and_then(|()| fs::rename(&temporary, path))
+        .map_err(|error| format!("Could not save the source preference: {error}"))
 }
 
 pub struct AudioEngine {
-    pub target: String,
+    target: String,
+    output: Option<String>,
     shared: Arc<Mutex<(u64, EqSettings)>>,
     revision: Arc<AtomicU64>,
     frame: Arc<Mutex<Frame>>,
-    stop: Arc<AtomicBool>,
-    capture: Option<Child>,
-    playback: Option<Child>,
+    pipeline: Option<Pipeline>,
+    exclusions: BTreeSet<String>,
+    sources: Vec<Source>,
     settings: EqSettings,
     /// The device's own starting level, kept for the session record only.
     device_volume: Option<f32>,
     /// The output's own rate and channel count; the pipeline follows them.
     rate: u32,
     channels: usize,
-    /// The physical output's level and mute, read and written through one type.
-    mixer: Mixer,
-    restored: bool,
+    owns_route: bool,
+    route_revision: u64,
 }
 
 struct Pipeline {
     capture: Child,
     playback: Child,
     stop: Arc<AtomicBool>,
+    renderer: Option<std::thread::JoinHandle<()>>,
+    monitor: u32,
+    output: u32,
 }
 
-fn spawn_pipeline(
-    target: &str,
-    format: OutputFormat,
-    shared: Arc<Mutex<(u64, EqSettings)>>,
-    revision: Arc<AtomicU64>,
-    frame: Arc<Mutex<Frame>>,
-    stop: Arc<AtomicBool>,
-    settings: EqSettings,
-) -> Result<Pipeline, String> {
-    let mut capture = Command::new("parec")
-        .args([
-            &format!("--device={SINK}.monitor"),
-            "--format=float32le",
-            &format!("--rate={}", format.rate),
-            &format!("--channels={}", format.channels),
-            &format!("--latency-msec={LATENCY_MS}"),
-            "--raw",
-        ])
+impl Pipeline {
+    fn linked(streams: &[Stream], node: &str, expected: u32, capture: bool) -> Link {
+        streams.iter()
+            .find(|stream| stream.prop("node.name") == Some(node)
+                && stream.prop("application.id") == Some(APP_ID))
+            .map_or(Link::Pending, |stream| {
+                stream.at(if capture { stream.source } else { stream.sink }, expected)
+            })
+    }
+
+    fn links(&self, inputs: &[Stream]) -> Result<(Link, Link), String> {
+        let captures = Stream::read("source-outputs")?;
+        Ok((
+            Self::linked(&captures, CAPTURE_NODE, self.monitor, true),
+            Self::linked(inputs, PLAYBACK_NODE, self.output, false),
+        ))
+    }
+}
+
+impl Drop for Pipeline {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        let _ = self.playback.kill();
+        let _ = self.capture.kill();
+        let _ = self.playback.wait();
+        let _ = self.capture.wait();
+        if let Some(renderer) = self.renderer.take() {
+            let _ = renderer.join();
+        }
+    }
+}
+
+fn audio_child(binary: &str, node: &str, device: &str, format: OutputFormat) -> Command {
+    let mut command = Command::new(binary);
+    command.args([
+        &format!("--property=node.name={node}"),
+        &format!("--property=application.id={APP_ID}"),
+        "--property=application.name=OurEQ",
+        "--property=node.dont-reconnect=true",
+        "--property=node.dont-move=true",
+        "--property=node.dont-fallback=true",
+        "--property=state.restore-target=false",
+        "--property=state.restore-props=false",
+        "--volume=65536",
+        &format!("--device={device}"),
+        "--format=float32le",
+        &format!("--rate={}", format.rate),
+        &format!("--channels={}", format.channels),
+        &format!("--latency-msec={LATENCY_MS}"),
+        "--raw",
+    ]).stderr(Stdio::null());
+    let owner = std::process::id() as libc::pid_t;
+    // Do not leave a capture or playback client around after a hard kill.
+    // Check the owner after registering, to cover a death during fork/exec.
+    unsafe {
+        command.pre_exec(move || {
+            if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL) != 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            if libc::getppid() != owner {
+                return Err(std::io::Error::from_raw_os_error(libc::ESRCH));
+            }
+            Ok(())
+        });
+    }
+    command
+}
+
+fn spawn_pipeline(target: &str, output: u32, format: OutputFormat) -> Result<Pipeline, String> {
+    let monitor = *short_devices("sources")?.get(MONITOR)
+        .ok_or("The OurEQ monitor did not appear.")?;
+    let mut capture = audio_child("parec", CAPTURE_NODE, MONITOR, format)
         .stdout(Stdio::piped())
-        .stderr(Stdio::null())
         .spawn()
         .map_err(|error| format!("parec: {error}"))?;
-    let playback = Command::new("pacat")
-        .args([
-            "--playback",
-            // Omarchy follows this prefix from the virtual default sink to
-            // the physical sink containing our playback stream.
-            "--property=node.name=ouros_eq.output",
-            "--property=application.id=md.ouros.oureq",
-            "--property=application.name=OurEQ",
-            "--property=node.dont-reconnect=true",
-            &format!("--device={target}"),
-            "--format=float32le",
-            &format!("--rate={}", format.rate),
-            &format!("--channels={}", format.channels),
-            &format!("--latency-msec={LATENCY_MS}"),
-            "--raw",
-        ])
+    let playback = match audio_child("pacat", PLAYBACK_NODE, target, format)
+        .arg("--playback")
         .stdin(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn();
-    let mut playback = match playback {
+        .spawn()
+    {
         Ok(playback) => playback,
         Err(error) => {
             let _ = capture.kill();
@@ -715,42 +768,87 @@ fn spawn_pipeline(
             return Err(format!("pacat: {error}"));
         }
     };
-    let (Some(capture_out), Some(playback_in)) =
-        (capture.stdout.take(), playback.stdin.take())
-    else {
-        let _ = capture.kill();
-        let _ = playback.kill();
-        let _ = capture.wait();
-        let _ = playback.wait();
-        return Err("The audio children did not provide their streams.".into());
-    };
-    let thread_stop = Arc::clone(&stop);
-    let renderer = std::thread::Builder::new()
-        .name("oureq-dsp".into())
-        .spawn(move || {
-            render(
-                capture_out,
-                playback_in,
-                shared,
-                revision,
-                frame,
-                thread_stop,
-                settings,
-                format,
-            );
-        });
-    if let Err(error) = renderer {
-        let _ = capture.kill();
-        let _ = playback.kill();
-        let _ = capture.wait();
-        let _ = playback.wait();
-        return Err(format!("audio thread: {error}"));
-    }
-    Ok(Pipeline {
+    let mut pipeline = Pipeline {
         capture,
         playback,
-        stop,
-    })
+        stop: Arc::new(AtomicBool::new(false)),
+        renderer: None,
+        monitor,
+        output,
+    };
+    // Never let a single sample through until the Pulse links (not merely
+    // the requested devices) have been observed at both ends.
+    let deadline = Instant::now() + Duration::from_secs(1);
+    loop {
+        match pipeline.links(&Stream::read("sink-inputs")?)? {
+            (Link::Ready, Link::Ready) => return Ok(pipeline),
+            (Link::Wrong, _) | (_, Link::Wrong) => {
+                return Err("OurEQ refused an unexpected audio link.".into());
+            }
+            _ if pipeline.capture.try_wait().ok().flatten().is_some()
+                || pipeline.playback.try_wait().ok().flatten().is_some()
+                || Instant::now() >= deadline =>
+            {
+                return Err("OurEQ could not link both audio endpoints.".into());
+            }
+            _ => std::thread::sleep(Duration::from_millis(25)),
+        }
+    }
+}
+
+impl Pipeline {
+    fn render_with(&mut self, engine: &AudioEngine, format: OutputFormat) -> Result<(), String> {
+        let capture = self.capture.stdout.take().expect("piped capture");
+        let playback = self.playback.stdin.take().expect("piped playback");
+        let shared = Arc::clone(&engine.shared);
+        let revision = Arc::clone(&engine.revision);
+        let frame = Arc::clone(&engine.frame);
+        let stop = Arc::clone(&self.stop);
+        let settings = engine.settings;
+        self.renderer = Some(std::thread::Builder::new().name("oureq-dsp".into())
+            .spawn(move || render(capture, playback, shared, revision, frame, stop, settings, format))
+            .map_err(|error| format!("audio thread: {error}"))?);
+        Ok(())
+    }
+}
+
+
+// Discard only whole PCM blocks already available. Waiting for future blocks
+// in a catch-up loop would just extend the interruption.
+fn discard_capture_backlog<R: Read + AsRawFd>(
+    input: &mut BufReader<R>,
+    block: &mut [u8],
+) -> std::io::Result<()> {
+    let mut queued: libc::c_int = 0;
+    // SAFETY: FIONREAD writes one c_int; input owns the pipe read end.
+    if unsafe { libc::ioctl(input.get_ref().as_raw_fd(), libc::FIONREAD, &mut queued) } == 0 {
+        let blocks = (input.buffer().len() + queued.max(0) as usize) / block.len();
+        for _ in 0..blocks {
+            input.read_exact(block)?;
+        }
+    }
+    Ok(())
+}
+
+fn fade_recovery(block: &mut [f32], channels: usize, frames: usize) {
+    let extent = frames.max(1).min(block.len() / channels);
+    for (index, frame) in block.chunks_exact_mut(channels).take(extent).enumerate() {
+        let gain = index as f32 / extent as f32;
+        frame.iter_mut().for_each(|sample| *sample *= gain);
+    }
+}
+
+fn refresh_settings(
+    processor: &mut EqProcessor,
+    shared: &Mutex<(u64, EqSettings)>,
+    revision: &AtomicU64,
+    seen: &mut u64,
+) {
+    let current = revision.load(Ordering::Relaxed);
+    if current != *seen && let Ok(settings) = shared.try_lock() {
+        processor.set_settings(settings.1);
+        *seen = current;
+    }
 }
 
 fn render(
@@ -772,31 +870,54 @@ fn render(
     let mut block = vec![0f32; BLOCK_FRAMES * channels];
     let mut published = Instant::now();
     let mut clip_until: Option<Instant> = None;
+    let mut signal_at = None;
     let mut hold_until: Option<Instant> = None;
     let mut held = 0.0f32;
+    let lateness_budget = Duration::from_secs_f64(4.0 * BLOCK_FRAMES as f64 / f64::from(format.rate));
+    let recovery_frames = (format.rate as usize * 3) / 1000;
+    let mut last_capture = None;
+    let mut recovering = false;
     while !stop.load(Ordering::Relaxed) {
         if capture_out.read_exact(&mut bytes).is_err() {
             break;
         }
+        let captured_at = Instant::now();
+        if last_capture.replace(captured_at).is_some_and(|last| captured_at - last > lateness_budget) {
+            if discard_capture_backlog(&mut capture_out, &mut bytes).is_err() {
+                break;
+            }
+            // The sink supplies silence while underrunning. Do not restart it
+            // with a burst of old samples held in the capture bridge.
+            bytes.fill(0);
+            if playback_in.write_all(&bytes).is_err() { break; }
+            processor.reset_signal();
+            recovering = true;
+            continue;
+        }
         for (index, chunk) in bytes.chunks_exact(4).enumerate() {
             block[index] = f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
         }
-        let current = revision.load(Ordering::Relaxed);
-        if current != seen
-            && let Ok(settings) = shared.try_lock()
-        {
-            processor.set_settings(settings.1);
-            seen = current;
-        } else if seen == 0 {
-            seen = current;
-        }
+        refresh_settings(&mut processor, &shared, &revision, &mut seen);
         let analysis = processor.settings().analyze;
+        let input_active = analysis == Analysis::Pre
+            && block.iter().any(|sample| sample.abs() >= SIGNAL_THRESHOLD);
         if analysis == Analysis::Pre {
             analyzer.push(&block);
         }
         processor.process_interleaved(&mut block);
         if analysis == Analysis::Post {
             analyzer.push(&block);
+        }
+        if captured_at.elapsed() > lateness_budget {
+            bytes.fill(0);
+            if playback_in.write_all(&bytes).is_err() { break; }
+            processor.reset_signal();
+            recovering = true;
+            continue;
+        }
+        if recovering {
+            fade_recovery(&mut block, channels, recovery_frames);
+            recovering = false;
         }
         let report = processor.take_report();
         for (index, sample) in block.iter().enumerate() {
@@ -806,6 +927,9 @@ fn render(
             break;
         }
         let now = Instant::now();
+        if input_active || (analysis == Analysis::Post && report.peak >= SIGNAL_THRESHOLD) {
+            signal_at = Some(now);
+        }
         if report.peak >= 0.999 {
             clip_until = Some(now + CLIP_HOLD);
         }
@@ -817,6 +941,8 @@ fn render(
             published = now;
             if let Ok(mut frame) = frame.try_lock() {
                 frame.update_spectrum(&analyzer);
+                frame.spectrum_at = Some(now);
+                frame.signal_at = signal_at;
                 frame.level = report.peak.min(1.2);
                 frame.peak_hold = held.min(1.2);
                 frame.clipping = clip_until.is_some_and(|until| now < until);
@@ -828,154 +954,233 @@ fn render(
 }
 
 impl AudioEngine {
-    pub fn start(settings: EqSettings) -> Result<Self, String> {
-        let remembered = load_session().map(|session| session.target);
-        let target = choose_target(remembered)
-            .ok_or("Connect a speaker, headphones or interface first.")?;
-        // The physical device keeps its own level for the whole session. The
-        // equalizer sink is a pass-through at unity, so the panel controls the
-        // device directly and stop, crash or unplug cannot leave the device at
-        // a level the owner did not set.
-        let device_volume = sink_volume(&target).ok_or(
-            "Could not read the output level, so OurEQ left the output alone.",
-        )?;
-        let format = device_format(&target).unwrap_or(OutputFormat {
+    pub fn start(settings: EqSettings) -> Self {
+        let exclusions = fs::read(exclusions_path()).ok()
+            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+            .unwrap_or_default();
+        let settings = settings.sanitized();
+        let mut engine = Self {
+            target: String::new(),
+            output: None,
+            shared: Arc::new(Mutex::new((1, settings))),
+            revision: Arc::new(AtomicU64::new(1)),
+            frame: Arc::new(Mutex::new(Frame::default())),
+            pipeline: None,
+            exclusions,
+            sources: Vec::new(),
+            settings,
+            device_volume: None,
             rate: DEFAULT_RATE,
             channels: DEFAULT_CHANNELS,
-        });
-        install_sink(format)?;
-        if let Err(error) = pactl(&["set-default-sink", SINK]) {
-            abandon_start(&target);
-            return Err(error);
-        }
-        // Everything that was already playing moves across, so the equalizer
-        // owns the whole output instead of shaping a copy beside it.
-        intercept_streams();
-
-        let shared = Arc::new(Mutex::new((1u64, settings.sanitized())));
-        let revision = Arc::new(AtomicU64::new(1));
-        let frame = Arc::new(Mutex::new(Frame::default()));
-        let stop = Arc::new(AtomicBool::new(false));
-        let pipeline = match spawn_pipeline(
-            &target,
-            format,
-            Arc::clone(&shared),
-            Arc::clone(&revision),
-            Arc::clone(&frame),
-            Arc::clone(&stop),
-            settings,
-        ) {
-            Ok(pipeline) => pipeline,
-            Err(error) => {
-                // The sink is already installed and the default already moved:
-                // put the machine back before reporting, or a failure would
-                // leave it pointing at a sink with nothing behind it.
-                restore_output(&target);
-                return Err(error);
-            }
+            owns_route: false,
+            route_revision: 0,
         };
-
-        save_session(&settings, &target, Some(device_volume));
-        remember_target(&target);
-        Ok(Self {
-            device_volume: Some(device_volume),
-            rate: format.rate,
-            channels: format.channels,
-            mixer: Mixer::named(&target),
-            target,
-            shared,
-            revision,
-            frame,
-            stop: Arc::clone(&pipeline.stop),
-            capture: Some(pipeline.capture),
-            playback: Some(pipeline.playback),
-            settings: settings.sanitized(),
-            restored: false,
-        })
+        if let Err(error) = engine.reconcile() {
+            eprintln!("oureq: {error}");
+        }
+        engine
     }
 
-    /// Move playback to another output without dropping the equalizer sink:
-    /// this is how a profile follows the device the owner picked.
-    pub fn switch_target(&mut self, target: &str) -> Result<(), String> {
-        if target == self.target {
-            return Ok(());
+    fn engage(&mut self, target: &str, index: u32) -> Result<(), String> {
+        let volume = sink_volume(target).ok_or(
+            "Could not read the output level, so OurEQ left the output alone.",
+        )?;
+        let format = device_format(target).unwrap_or_default();
+        // Acquire the private sink only after the master is known. If setup
+        // fails, drop our children before unloading that sink.
+        self.owns_route = true;
+        let result = (|| {
+            install_sink(format)?;
+            // The routing sink must not multiply the selected output's master
+            // level by a stale, restored software gain. Do not touch app gains.
+            let private_level = sink_percent(SINK)
+                .ok_or("Could not read the private audio path's level.")?;
+            if private_level != 100 {
+                set_sink_volume(SINK, 100)
+                    .ok_or("Could not restore unity gain on the private audio path.")?;
+            }
+            let mut pipeline = spawn_pipeline(target, index, format)?;
+            // Journal the physical destination outside the settings directory
+            // before committing the default, for the lock-holding watchdog.
+            fs::write(runtime_directory().join("oureq.output"), target)
+                .map_err(|error| format!("Could not record the physical output: {error}"))?;
+            pactl(&["set-default-sink", SINK])?;
+            if pipeline.links(&Stream::read("sink-inputs")?)? != (Link::Ready, Link::Ready) {
+                return Err("OurEQ refused an unexpected audio link after changing the default.".into());
+            }
+            pipeline.render_with(self, format)?;
+            self.pipeline = Some(pipeline);
+            Ok(())
+        })();
+        if let Err(error) = result {
+            self.detach(target, false);
+            return Err(error);
         }
-        if target == SINK || !sinks().iter().any(|name| name == target) {
-            return Err("That output is not connected.".into());
+        save_session(&self.settings, target, Some(volume));
+        self.target = target.to_owned();
+        self.output = Some(target.to_owned());
+        self.device_volume = Some(volume);
+        self.rate = format.rate;
+        self.channels = format.channels;
+        Ok(())
+    }
+
+    fn detach(&mut self, target: &str, inherit_mute: bool) {
+        if self.owns_route {
+            self.route_revision += 1;
+            self.pipeline = None;
+            if let Ok(mut frame) = self.frame.lock() {
+                *frame = Frame::default();
+            }
+            restore_output(target, inherit_mute);
+            self.owns_route = false;
         }
-        // A target owns its level and mute before, during and after routing.
-        // Switching devices never changes either control.
-        let new_device_volume = sink_volume(target);
-        let format = device_format(target).unwrap_or(OutputFormat {
-            rate: DEFAULT_RATE,
-            channels: DEFAULT_CHANNELS,
-        });
-        pactl(&["set-default-sink", SINK])?;
-        self.stop.store(true, Ordering::Relaxed);
-        VOLUME_EPOCH.fetch_add(1, Ordering::SeqCst);
-        VOLUME_RAMPING.store(false, Ordering::SeqCst);
-        if let Some(mut capture) = self.capture.take() {
-            let _ = capture.kill();
-            let _ = capture.wait();
+    }
+
+    /// Re-check the graph, even when folded. New application streams and
+    /// WirePlumber's asynchronously restored routes use the same policy.
+    pub fn reconcile(&mut self) -> Result<(), String> {
+        let result = self.reconcile_graph();
+        if result.is_err() && self.owns_route {
+            let target = self.target.clone();
+            self.detach(&target, false);
         }
-        if let Some(mut playback) = self.playback.take() {
-            let _ = playback.kill();
-            let _ = playback.wait();
-        }
-        let stop = Arc::new(AtomicBool::new(false));
-        let pipeline = match spawn_pipeline(
-            target,
-            format,
-            Arc::clone(&self.shared),
-            Arc::clone(&self.revision),
-            Arc::clone(&self.frame),
-            Arc::clone(&stop),
-            self.settings,
-        ) {
-            Ok(pipeline) => pipeline,
+        result
+    }
+
+    fn reconcile_graph(&mut self) -> Result<(), String> {
+        let live = match sinks_with_index() {
+            Ok(live) => live,
             Err(error) => {
-                // Bring the previous stream back without touching either
-                // device's level or mute.
-                let previous_format = OutputFormat {
-                    rate: self.rate,
-                    channels: self.channels,
-                };
-                let recovery = spawn_pipeline(
-                    &self.target,
-                    previous_format,
-                    Arc::clone(&self.shared),
-                    Arc::clone(&self.revision),
-                    Arc::clone(&self.frame),
-                    Arc::clone(&stop),
-                    self.settings,
-                );
-                match recovery {
-                    Ok(pipeline) => {
-                        self.stop = stop;
-                        self.capture = Some(pipeline.capture);
-                        self.playback = Some(pipeline.playback);
-                    }
-                    Err(_) => restore_output(&self.target),
-                }
+                self.output = None;
+                self.sources.clear();
                 return Err(error);
             }
         };
-        self.stop = stop;
-        self.capture = Some(pipeline.capture);
-        self.playback = Some(pipeline.playback);
-        self.target = target.to_string();
-        self.device_volume = new_device_volume;
-        self.rate = format.rate;
-        self.channels = format.channels;
-        self.mixer = Mixer::named(target);
-        remember_target(target);
-        save_session(&self.settings, target, new_device_volume);
+        let default = default_sink().filter(|name| live.contains_key(name));
+        let physical_default = default.as_deref().filter(|name| physical_output(name));
+        let fallback = || physical_default.or_else(|| {
+            live.keys().find(|name| physical_output(name)).map(String::as_str)
+        });
+        // If PipeWire itself lost the private sink, the temporary physical
+        // default is policy's fallback, not necessarily a new user choice.
+        let external = physical_default.filter(|name| {
+            Some(*name) != self.output.as_deref()
+                && (!self.owns_route || live.contains_key(SINK))
+        });
+        let remembered = (self.target.is_empty() && live.contains_key(SINK))
+            .then(recovery_target).filter(|name| physical_output(name) && live.contains_key(name));
+        let target = external.or_else(|| {
+            live.contains_key(&self.target).then_some(self.target.as_str())
+        }).or(remembered.as_deref())
+          .or_else(|| self.target.is_empty().then(fallback).flatten()).map(str::to_owned);
+
+        if let Some(target) = target {
+            let inputs = Stream::read("sink-inputs")?;
+            let index = live[&target];
+            let healthy = self.pipeline.as_ref().is_some_and(|pipeline| {
+                self.target == target
+                    && pipeline.output == index
+                    && default.as_deref() == Some(SINK)
+                    && live.contains_key(SINK)
+                    && !pipeline.stop.load(Ordering::Relaxed)
+                    && pipeline.links(&inputs).is_ok_and(|links| links == (Link::Ready, Link::Ready))
+            });
+            if healthy {
+                self.reconcile_sources(&inputs, Some(live[SINK]), Some((&target, index)));
+                return Ok(());
+            }
+            // An explicit external default already represents the owner's
+            // choice. Don't briefly restore the old hardware before adopting it.
+            self.detach(&target, false);
+            self.reconcile_sources(&inputs, None, None);
+            self.output = Some(target.clone());
+            self.engage(&target, index)?;
+            let live = sinks_with_index()?;
+            let inputs = Stream::read("sink-inputs")?;
+            self.reconcile_sources(&inputs, live.get(SINK).copied(), Some((&target, index)));
+        } else {
+            let previous = self.target.clone();
+            self.detach(&previous, false);
+            self.output = fallback().map(str::to_owned);
+            let inputs = Stream::read("sink-inputs")?;
+            self.reconcile_sources(&inputs, None, None);
+        }
+        Ok(())
+    }
+
+    pub fn switch_target(&mut self, target: &str) -> Result<(), String> {
+        let live = sinks_with_index()?;
+        let index = live.get(target).copied().filter(|_| physical_output(target))
+            .ok_or("That output is not connected.")?;
+        if self.target == target && self.alive() {
+            return self.reconcile();
+        }
+        if sink_volume(target).is_none() {
+            return Err("Could not read that output's level.".into());
+        }
+        let release_to = if live.contains_key(&self.target) { self.target.clone() }
+                         else { target.to_owned() };
+        self.detach(&release_to, false);
+        self.output = Some(target.to_owned());
+        if let Err(error) = self.engage(target, index) {
+            let _ = self.reconcile();
+            return Err(error);
+        }
+        self.reconcile()
+    }
+
+    fn reconcile_sources(&mut self, inputs: &[Stream], wet: Option<u32>, dry: Option<(&str, u32)>) {
+        self.sources.clear();
+        for stream in inputs {
+            let Some(app) = stream.app_key() else { continue };
+            let excluded = self.exclusions.contains(&app);
+            let route = if excluded { dry } else { wet.map(|index| (SINK, index)) };
+            if let Some((name, index)) = route {
+                let _ = stream.move_to(name, index);
+            }
+            self.sources.push(Source {
+                id: stream.serial(),
+                name: stream.display_name().expect("identified application").to_owned(),
+                excluded,
+            });
+        }
+        self.sources.sort_unstable_by_key(|source| source.id);
+    }
+
+    pub fn sources(&self) -> &[Source] {
+        &self.sources
+    }
+
+    pub fn set_source_eq(&mut self, serial: u64, enabled: bool) -> Result<(), String> {
+        let inputs = Stream::read("sink-inputs")?;
+        let app = inputs.iter().find(|stream| stream.serial() == serial)
+            .and_then(Stream::app_key).ok_or("That audio source is no longer available.")?;
+        if self.alive() {
+            let live = sinks_with_index()?;
+            let target = if enabled { SINK } else { &self.target };
+            let index = *live.get(target).ok_or("The audio route is no longer available.")?;
+            for stream in &inputs {
+                if stream.app_key().as_ref() == Some(&app) {
+                    stream.move_to(target, index)?;
+                }
+            }
+        }
+        let changed = if enabled { self.exclusions.remove(&app) }
+                      else { self.exclusions.insert(app.clone()) };
+        if changed && let Err(error) = save_exclusions(&self.exclusions) {
+            if enabled { self.exclusions.insert(app); } else { self.exclusions.remove(&app); }
+            return Err(error);
+        }
+        self.reconcile_sources(&inputs, None, None);
         Ok(())
     }
 
     pub fn apply(&mut self, settings: EqSettings) {
         self.update(settings);
-        save_session(&self.settings, &self.target, self.device_volume);
+        if !self.target.is_empty() {
+            save_session(&self.settings, &self.target, self.device_volume);
+        }
     }
 
     pub fn apply_live(&mut self, settings: EqSettings) {
@@ -994,10 +1199,63 @@ impl AudioEngine {
         self.revision.fetch_add(1, Ordering::Relaxed);
     }
 
-    /// Copy into the UI's reusable frame. A busy audio publisher costs one UI
-    /// refresh, never a wait on either thread or new spectrum allocations.
-    pub fn read_frame(&self, destination: &mut Frame) {
-        if let Ok(frame) = self.frame.try_lock() {
+    pub fn frame_reader(&self) -> FrameReader {
+        FrameReader(Arc::clone(&self.frame))
+    }
+
+    pub fn route_revision(&self) -> u64 {
+        self.route_revision
+    }
+
+    pub fn alive(&self) -> bool {
+        self.pipeline.as_ref().is_some_and(|pipeline| !pipeline.stop.load(Ordering::Relaxed))
+    }
+
+    pub fn target_name(&self) -> &str {
+        self.output.as_deref().unwrap_or_default()
+    }
+
+    pub fn rate(&self) -> u32 {
+        self.rate
+    }
+
+    pub fn channels(&self) -> usize {
+        self.channels
+    }
+
+    pub fn mixer(&self) -> Option<Mixer> {
+        self.output.as_ref().map(Mixer::named)
+    }
+
+    fn shutdown(&mut self) {
+        let target = self.target.clone();
+        self.detach(&target, true);
+    }
+}
+
+#[derive(Clone)]
+pub struct FrameReader(Arc<Mutex<Frame>>);
+
+impl FrameReader {
+    /// Downsample the existing RTA only when a compact client asks for it.
+    /// Silenced or stopped capture must not leave the last spectrum on screen.
+    pub fn compact_spectrum(&self, now: Instant) -> Option<[u8; COMPACT_BANDS]> {
+        let frame = self.0.try_lock().ok()?;
+        let fresh = |at: Option<Instant>, limit| at.is_some_and(|at| now.saturating_duration_since(at) < limit);
+        let mut bands = [0; COMPACT_BANDS];
+        if fresh(frame.spectrum_at, SPECTRUM_FRESH) && fresh(frame.signal_at, SIGNAL_GRACE) {
+            let floor = crate::dsp::DISPLAY_FLOOR_DB;
+            for (out, input) in bands.iter_mut().zip(frame.bands.chunks(2)) {
+                let db = input.iter().copied().fold(floor, f32::max);
+                *out = ((db - floor) * (100.0 / -floor)).clamp(0.0, 100.0).round() as u8;
+            }
+        }
+        Some(bands)
+    }
+
+    /// Reuse the reader's buffers and skip a busy audio publisher.
+    pub fn read(&self, destination: &mut Frame) {
+        if let Ok(frame) = self.0.try_lock() {
             destination.bands.copy_from_slice(&frame.bands);
             destination.peaks.copy_from_slice(&frame.peaks);
             destination.left = frame.left;
@@ -1011,61 +1269,6 @@ impl AudioEngine {
             destination.limiting = frame.limiting;
         }
     }
-
-    pub fn alive(&self) -> bool {
-        !self.stop.load(Ordering::Relaxed)
-    }
-
-    pub fn target_name(&self) -> &str {
-        &self.target
-    }
-
-    /// The physical output's own level. The panel controls this directly; the
-    /// equalizer sink never attenuates, so quitting or dying cannot change it.
-    pub fn volume(&self) -> Option<f32> {
-        self.mixer.level()
-    }
-
-    pub fn muted(&self) -> Option<bool> {
-        self.mixer.muted()
-    }
-
-    pub fn rate(&self) -> u32 {
-        self.rate
-    }
-
-    pub fn channels(&self) -> usize {
-        self.channels
-    }
-
-    pub fn set_volume(&self, level: f32) {
-        self.mixer.set_level(level);
-    }
-
-    pub fn set_muted(&self, muted: bool) {
-        let _ = self.mixer.set_muted(muted);
-    }
-
-    pub fn shutdown(&mut self) {
-        if self.restored {
-            return;
-        }
-        self.restored = true;
-        VOLUME_EPOCH.fetch_add(1, Ordering::SeqCst);
-        VOLUME_RAMPING.store(false, Ordering::SeqCst);
-        self.stop.store(true, Ordering::Relaxed);
-        if let Some(capture) = self.capture.take() {
-            let mut capture = capture;
-            let _ = capture.kill();
-            let _ = capture.wait();
-        }
-        if let Some(playback) = self.playback.take() {
-            let mut playback = playback;
-            let _ = playback.kill();
-            let _ = playback.wait();
-        }
-        restore_output(&self.target);
-    }
 }
 
 impl Drop for AudioEngine {
@@ -1074,81 +1277,82 @@ impl Drop for AudioEngine {
     }
 }
 
-/// Undo routing after a failed start. The device controls were never changed.
-fn abandon_start(target: &str) {
-    let _ = pactl(&["set-default-sink", target]);
-    unload_sink();
-}
 
-pub fn restore_output(target: &str) {
-    // Never write a level or clear a mute during teardown. If the output was
-    // unplugged, mute any fallback before streams can be handed to it.
-    let live = sinks();
-    let destination = live.iter().find(|name| name.as_str() == target)
-        .or_else(|| live.iter().find(|name| name.as_str() != SINK));
-    if let Some(destination) = destination {
-        let changing_device = destination != target;
-        let muted = sink_mute(SINK).unwrap_or(false);
-        if (changing_device || muted) && set_sink_mute(destination, true).is_none() {
-            // Keep the silent routing sink instead of risking an audible
-            // automatic fallback when the audio server refuses the mute.
+fn restore_output(target: &str, inherit_mute: bool) {
+    let Ok(live) = sinks_with_index() else { return };
+    let Some(&wet) = live.get(SINK) else { return };
+    let default = default_sink();
+    let taking_back_default = default.as_deref() == Some(SINK);
+    let candidate = if taking_back_default { target } else { default.as_deref().unwrap_or(target) };
+    let destination = live.get_key_value(candidate).filter(|(name, _)| physical_output(name))
+        .or_else(|| live.iter().find(|(name, _)| physical_output(name)));
+    if let Some((name, index)) = destination {
+        // An implicit unplug fallback must not suddenly play at the fallback's
+        // old level. A same-device recovery or explicit selection never writes
+        // the physical gain or clears a mute.
+        if taking_back_default
+            && (name != target || (inherit_mute && sink_mute(SINK) == Some(true)))
+            && set_sink_mute(name, true).is_none()
+        {
             return;
         }
-        release_streams(destination);
-        let _ = pactl(&["set-default-sink", destination]);
+        if taking_back_default && pactl(&["set-default-sink", name]).is_err() {
+            return;
+        }
+        if let Ok(streams) = Stream::read("sink-inputs") {
+            for stream in streams {
+                if stream.sink == Some(wet) && stream.app_key().is_some() {
+                    let _ = stream.move_to(name, *index);
+                }
+            }
+        }
     }
     unload_sink();
 }
 
 /// Put the system back if a previous run ended without restoring it.
 pub fn recover_output() {
-    if default_sink().as_deref() == Some(SINK) {
-        let target = load_session().map(|session| session.target).unwrap_or_default();
-        restore_output(&target);
-        return;
-    }
-    if sinks().iter().any(|name| name == SINK) {
-        unload_sink();
-    }
+    restore_output(&recovery_target(), true);
+}
+
+fn recovery_target() -> String {
+    fs::read_to_string(runtime_directory().join("oureq.output"))
+        .ok()
+        .filter(|name| physical_output(name))
+        .or_else(|| load_session().map(|session| session.target))
+        .unwrap_or_default()
 }
 
 pub fn force_restore() -> String {
-    let target = load_session()
-        .map(|session| session.target)
-        .or_else(|| default_sink().filter(|name| name != SINK))
-        .unwrap_or_default();
-    let destination = sinks().into_iter().find(|name| name == &target)
-        .or_else(|| sinks().into_iter().find(|name| name != SINK));
-    match destination {
-        Some(destination) => {
-            restore_output(&target);
-            destination
-        }
-        None => {
-            unload_sink();
-            String::new()
+    recover_output();
+    default_sink().filter(|name| physical_output(name)).unwrap_or_default()
+}
+
+pub fn set_default_output(target: &str) -> Result<(), String> {
+    let live = sinks_with_index()?;
+    let index = live.get(target).copied().filter(|_| physical_output(target))
+        .ok_or("That output is not connected.")?;
+    pactl(&["set-default-sink", target])?;
+    for stream in Stream::read("sink-inputs")? {
+        if stream.app_key().is_some() {
+            let _ = stream.move_to(target, index);
         }
     }
-}
-
-pub fn output_devices() -> Vec<String> {
-    sinks()
-        .into_iter()
-        .filter(|name| name != SINK)
-        .collect()
-}
-
-static CLEANUP_TARGET: Mutex<Option<String>> = Mutex::new(None);
-
-fn remember_target(target: &str) {
-    if let Ok(mut remembered) = CLEANUP_TARGET.lock() {
-        *remembered = Some(target.to_string());
+    if live.contains_key(SINK) {
+        unload_sink();
     }
+    Ok(())
 }
 
-/// Block the stop signals and clean the output up from a normal thread, because
-/// restoring the sink runs `pactl`, which is not signal-safe. A hard kill skips
-/// this; the guard process and `--restore` cover that case.
+
+static STOP_REQUESTED: AtomicBool = AtomicBool::new(false);
+
+pub fn stop_requested() -> bool {
+    STOP_REQUESTED.load(Ordering::Relaxed)
+}
+
+/// Let the owning thread tear down the graph; it may be changing routes when
+/// a signal arrives and must not race a concurrent restore.
 pub fn install_cleanup() {
     unsafe {
         let mut set: libc::sigset_t = std::mem::zeroed();
@@ -1159,24 +1363,14 @@ pub fn install_cleanup() {
         libc::pthread_sigmask(libc::SIG_BLOCK, &set, std::ptr::null_mut());
         std::thread::spawn(move || {
             let mut signal: libc::c_int = 0;
-            loop {
-                libc::sigwait(&set, &mut signal);
-                if let Ok(mut shared) = CLEANUP_TARGET.lock()
-                    && let Some(target) = shared.take()
-                {
-                    restore_output(&target);
-                }
-                std::process::exit(0);
-            }
+            libc::sigwait(&set, &mut signal);
+            STOP_REQUESTED.store(true, Ordering::Relaxed);
         });
     }
 }
 
 pub fn control_socket_path() -> PathBuf {
-    if let Some(runtime) = std::env::var_os("XDG_RUNTIME_DIR") {
-        return PathBuf::from(runtime).join("oureq.sock");
-    }
-    PathBuf::from("/tmp/oureq.sock")
+    runtime_directory().join("oureq.sock")
 }
 
 pub fn ask_running_instance(message: &str) -> Result<(), String> {
@@ -1191,33 +1385,32 @@ pub fn ask_running_instance(message: &str) -> Result<(), String> {
     Ok(())
 }
 
-pub fn describe_device(device: &str) -> String {
-    let Ok(text) = pactl(&["list", "sinks"]) else {
-        return short_name(device);
-    };
-    let mut current = String::new();
-    let mut description: Option<String> = None;
-    let mut matched: Option<String> = None;
-    for line in text.lines() {
-        let trimmed = line.trim();
-        if let Some(name) = trimmed.strip_prefix("Name:") {
-            if current == device
-                && let Some(found) = description.take()
-            {
-                matched = Some(found);
+pub fn output_devices() -> Option<Vec<Device>> {
+    let text = pactl(&["list", "sinks"]).ok()?;
+    let mut devices = Vec::new();
+    for sink in text.split("\nSink #").map(str::lines) {
+        let mut name = "";
+        let mut description = None;
+        let mut format = None;
+        for line in sink.map(str::trim) {
+            if let Some(value) = line.strip_prefix("Name:") {
+                name = value.trim();
+            } else if let Some(value) = line.strip_prefix("Description:") {
+                description = Some(value.trim());
+            } else if let Some(value) = line.strip_prefix("Sample Specification:") {
+                format = parse_sample_spec(value);
             }
-            current = name.trim().to_string();
-            description = None;
-            continue;
         }
-        if let Some(value) = trimmed.strip_prefix("Description:") {
-            description = Some(value.trim().to_string());
+        if physical_output(name) {
+            devices.push(Device {
+                name: name.to_owned(),
+                label: description.map(str::to_owned).unwrap_or_else(|| short_name(name)),
+                format: format.map(|format| format.label()).unwrap_or_else(|| "—".into()),
+            });
         }
     }
-    if current == device && let Some(found) = description {
-        matched = Some(found);
-    }
-    matched.unwrap_or_else(|| short_name(device))
+    devices.sort_unstable_by(|a, b| a.name.cmp(&b.name));
+    Some(devices)
 }
 
 fn short_name(device: &str) -> String {
@@ -1234,6 +1427,24 @@ fn short_name(device: &str) -> String {
 mod tests {
     use super::*;
 
+    #[test]
+    fn contended_initial_settings_are_retried_instead_of_lost() {
+        let mut processor = EqProcessor::new(EqSettings::flat(), 2, 48_000.0);
+        let mut latest = EqSettings::flat();
+        latest.trim_db = -6.0;
+        let shared = Mutex::new((1, latest));
+        let revision = AtomicU64::new(2);
+        let mut seen = 0;
+        let held = shared.lock().unwrap();
+        refresh_settings(&mut processor, &shared, &revision, &mut seen);
+        drop(held);
+        refresh_settings(&mut processor, &shared, &revision, &mut seen);
+        let mut samples = [0.25; 2_000];
+        processor.process_interleaved(&mut samples);
+        let expected = 0.25 * 10f32.powf(-6.0 / 20.0);
+        assert!((samples[1_999] - expected).abs() < 1e-6);
+    }
+
     fn scratch(name: &str) -> std::path::PathBuf {
         let directory = std::env::temp_dir().join(format!(
             "oureq-audio-{}-{name}",
@@ -1242,6 +1453,30 @@ mod tests {
         std::fs::remove_dir_all(&directory).ok();
         fs::create_dir_all(&directory).unwrap();
         directory
+    }
+
+    #[test]
+    fn stalled_capture_drops_whole_queued_blocks_and_leaves_a_partial_frame_block() {
+        use std::os::unix::net::UnixStream;
+        let (reader, mut producer) = UnixStream::pair().unwrap();
+        producer.write_all(b"1111222233").unwrap();
+        let mut reader = BufReader::with_capacity(6, reader);
+        let mut block = [0; 4];
+        reader.read_exact(&mut block).unwrap();
+        assert_eq!(&block, b"1111");
+        discard_capture_backlog(&mut reader, &mut block).unwrap();
+        producer.write_all(b"334444").unwrap();
+        reader.read_exact(&mut block).unwrap();
+        assert_eq!(&block, b"3333");
+        reader.read_exact(&mut block).unwrap();
+        assert_eq!(&block, b"4444");
+    }
+
+    #[test]
+    fn stalled_capture_recovery_starts_silent_and_fades_both_channels_equally() {
+        let mut samples = [1.0, -1.0, 1.0, -1.0, 1.0, -1.0];
+        fade_recovery(&mut samples, 2, 2);
+        assert_eq!(samples, [0.0, 0.0, 0.5, -0.5, 1.0, -1.0]);
     }
 
     #[test]
@@ -1258,27 +1493,14 @@ mod tests {
             peak_hold: 0.6,
             clipping: true,
             limiting: 2.0,
+            spectrum_at: None,
+            signal_at: None,
         }));
-        let settings = EqSettings::flat();
-        let engine = AudioEngine {
-            target: String::new(),
-            shared: Arc::new(Mutex::new((0, settings))),
-            revision: Arc::new(AtomicU64::new(0)),
-            frame: Arc::clone(&shared_frame),
-            stop: Arc::new(AtomicBool::new(true)),
-            capture: None,
-            playback: None,
-            settings,
-            device_volume: None,
-            rate: DEFAULT_RATE,
-            channels: DEFAULT_CHANNELS,
-            mixer: Mixer::named("test-only"),
-            restored: true,
-        };
+        let reader = FrameReader(Arc::clone(&shared_frame));
         let mut destination = Frame::default();
         let bands_storage = destination.bands.as_ptr();
         let peaks_storage = destination.peaks.as_ptr();
-        engine.read_frame(&mut destination);
+        reader.read(&mut destination);
         assert_eq!(destination.bands, vec![-12.0; BAND_BINS]);
         assert_eq!(destination.peaks, vec![-9.0; BAND_BINS]);
         assert_eq!(destination.left, [-13.0; BAND_BINS]);
@@ -1292,10 +1514,10 @@ mod tests {
         );
         let mut guard = shared_frame.lock().unwrap();
         guard.level = 0.9;
-        engine.read_frame(&mut destination);
+        reader.read(&mut destination);
         assert_eq!(destination.level, 0.3);
         drop(guard);
-        engine.read_frame(&mut destination);
+        reader.read(&mut destination);
         assert_eq!(destination.level, 0.9);
         assert_eq!(destination.bands.as_ptr(), bands_storage);
         assert_eq!(destination.peaks.as_ptr(), peaks_storage);
@@ -1401,4 +1623,43 @@ mod tests {
         assert!(profiles_at(&path).is_empty());
         std::fs::remove_dir_all(&directory).ok();
     }
+}
+
+
+
+
+
+
+pub fn output_device_names() -> Vec<String> {
+    sinks()
+        .into_iter()
+        .filter(|name| name != SINK)
+        .collect()
+}
+pub fn device_format_label(name: &str) -> String {
+    device_format(name).map(|format| format.label()).unwrap_or_else(|| "—".into())
+}
+
+pub fn output_volume() -> Option<f32> {
+    Mixer::default_sink().and_then(|mixer| mixer.read_percent().ok()).map(|p| p as f32 / 100.0)
+}
+
+pub fn set_output_volume(level: f32) {
+    if let Some(mixer) = Mixer::default_sink() {
+        let _ = mixer.set_level_now(level);
+    }
+}
+
+pub fn output_muted() -> bool {
+    Mixer::default_sink().and_then(|mixer| mixer.muted()).unwrap_or(false)
+}
+
+pub fn set_output_mute(muted: bool) {
+    if let Some(mixer) = Mixer::default_sink() {
+        let _ = mixer.set_muted(muted);
+    }
+}
+
+pub fn describe_device(device: &str) -> String {
+    device.to_string()
 }

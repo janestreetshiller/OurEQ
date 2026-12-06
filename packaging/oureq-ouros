@@ -1,0 +1,45 @@
+#!/usr/bin/env bash
+# Open Ouros' existing music surface, or the official download page.
+set -euo pipefail
+
+music_profile() {
+  local unit
+  unit=$(busctl --user --timeout=2 --json=short call org.freedesktop.systemd1 \
+    /org/freedesktop/systemd1 org.freedesktop.systemd1.Manager LoadUnit s ouros-gpui.service \
+    2>/dev/null | jq -er '.data[0]' 2>/dev/null) || return 0
+  busctl --user --timeout=2 --json=short get-property org.freedesktop.systemd1 \
+    "$unit" org.freedesktop.systemd1.Service ExecStart 2>/dev/null |
+    jq -r '.data[0][1] as $args |
+      ($args | index("--state-directory")) as $i |
+      if $i == null then empty else $args[$i+1] // empty end' 2>/dev/null || true
+}
+
+if [[ ${1:-} == --music-profile ]]; then
+  music_profile
+  exit
+fi
+
+bundle=${XDG_DATA_HOME:-$HOME/.local/share}/ouros-gpui/current/bin/ouros-gpui
+if [[ -x $bundle ]]; then
+  launcher=("$bundle" --music-player)
+elif command -v ouros-music-player >/dev/null; then
+  launcher=(ouros-music-player)
+elif [[ -x /usr/lib/ouros-gpui/bin/ouros-gpui ]]; then
+  launcher=(/usr/lib/ouros-gpui/bin/ouros-gpui --music-player)
+elif command -v ouros-gpui >/dev/null; then
+  launcher=(ouros-gpui --music-player)
+else
+  launcher=()
+fi
+
+case ${1:-} in
+  --available) ((${#launcher[@]} > 0)); exit ;;
+  '') ;;
+  *) printf 'Usage: oureq-ouros [--available]\n' >&2; exit 2 ;;
+esac
+if ((${#launcher[@]})); then
+  profile=$(music_profile)
+  if [[ -n $profile ]]; then launcher+=(--state-directory "$profile"); fi
+  exec "${launcher[@]}"
+fi
+exec xdg-open https://ouros.md/download

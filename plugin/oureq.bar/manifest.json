@@ -1,20 +1,23 @@
 {
   "schemaVersion": 1,
   "id": "oureq.bar",
-  "name": "OurEQ",
-  "version": "1.6.0",
+  "name": "Audio with OurEQ",
+  "version": "1.8.0",
   "author": "Ouros",
   "license": "MIT",
-  "description": "Drop the OurEQ equalizer down from the bar.",
+  "description": "Omarchy audio controls with per-source equalization.",
   "kinds": [
     "bar-widget"
   ],
   "entryPoints": {
     "barWidget": "Bar.qml"
   },
+  "omarchy": {
+    "clonedFrom": "omarchy.audio"
+  },
   "barWidget": {
-    "displayName": "OurEQ",
-    "description": "A three-fader mark that opens the output equalizer under the bar.",
+    "displayName": "Audio",
+    "description": "Volume, output and input devices, and per-source EQ.",
     "category": "Audio",
     "allowMultiple": false,
     "defaultSection": "right"
