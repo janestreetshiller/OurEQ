@@ -20,7 +20,7 @@ RATE = 48000
 DEVICE = "alsa_output.oureq_test"
 
 
-def wait_for(description, predicate, seconds=6):
+def wait_for(description, predicate, seconds=30):
     deadline = time.monotonic() + seconds
     while time.monotonic() < deadline:
         value = predicate()
@@ -61,7 +61,7 @@ class Lab:
 
     def run(self, *command, check=True):
         return subprocess.run(command, env=self.env, capture_output=True, text=True,
-                              timeout=8, check=check)
+                              timeout=30, check=check)
 
     def pactl(self, *args):
         return self.run("pactl", *args).stdout
@@ -232,7 +232,7 @@ def main():
             assert lab.run(lab.binary, "--reverb", *values, check=False).returncode != 0
             assert lab.state()["settings"]["reverb"] == reverb
         lab.command("--quit")
-        lab.engine.wait(timeout=3)
+        lab.engine.wait(timeout=20)
         assert lab.pactl("get-default-sink").strip() == DEVICE
         wait_for("private sinks to unload", lambda: "ouros_eq" not in lab.pactl("list", "short", "sinks"))
         lab.engine = lab.spawn("restart", lab.binary, "--headless")

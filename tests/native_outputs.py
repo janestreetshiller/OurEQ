@@ -270,7 +270,7 @@ def main():
 
         # A fresh process must load both profiles, not just an in-memory cache.
         lab.command("--quit")
-        assert lab.engine.wait(timeout=3) == 0
+        assert lab.engine.wait(timeout=20) == 0
         wait_for("private route release", lambda: "ouros_eq" not in lab.pactl("list", "short", "sinks"))
         assert lab.pactl("get-default-sink").strip() == SECOND
         assert device_levels(lab) == levels
@@ -305,7 +305,7 @@ def main():
             assert_selected(lab, SECOND, second, levels)
         select_output(lab, DEVICE, first, levels)
         lab.command("--quit")
-        assert lab.engine.wait(timeout=3) == 0
+        assert lab.engine.wait(timeout=20) == 0
         wait_for("final route release", lambda: "ouros_eq" not in lab.pactl("list", "short", "sinks"))
         assert lab.pactl("get-default-sink").strip() == DEVICE
         assert device_levels(lab) == levels

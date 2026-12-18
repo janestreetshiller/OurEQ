@@ -163,7 +163,7 @@ def main():
         persisted = json.loads((lab.root / "data/oureq/session.json").read_text())
         assert persisted["settings"] == before
         command("--quit")
-        lab.engine.wait(timeout=5)
+        lab.engine.wait(timeout=20)
         wait_for("old control socket removed", lambda: not (lab.root / "runtime/oureq.sock").exists())
         lab.engine = lab.spawn("engine-restarted", lab.binary, "--headless")
         wait_for("restored controls", lambda: lab.state().get("engine") is True

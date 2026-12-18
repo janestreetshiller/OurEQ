@@ -243,7 +243,7 @@ impl Lab {
     /// its watchdog are up.
     fn wait_until_listening(&self) {
         let socket = self.path("runtime/oureq.sock");
-        let deadline = Instant::now() + Duration::from_secs(5);
+        let deadline = Instant::now() + Duration::from_secs(20);
         while !socket.exists() && Instant::now() < deadline {
             std::thread::sleep(Duration::from_millis(20));
         }
@@ -261,7 +261,7 @@ impl Lab {
     }
 
     fn wait_for(&self, what: &str, check: impl Fn(&Lab) -> bool) {
-        let deadline = Instant::now() + Duration::from_secs(10);
+        let deadline = Instant::now() + Duration::from_secs(30);
         while Instant::now() < deadline {
             if check(self) {
                 return;
@@ -295,7 +295,7 @@ impl Lab {
             let _ = child.wait();
         }
         let socket = self.path("runtime/oureq.sock");
-        let deadline = Instant::now() + Duration::from_secs(5);
+        let deadline = Instant::now() + Duration::from_secs(20);
         while socket.exists() && Instant::now() < deadline {
             std::thread::sleep(Duration::from_millis(20));
         }

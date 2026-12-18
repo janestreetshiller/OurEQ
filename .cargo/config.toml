@@ -1,0 +1,4 @@
+[env]
+# Integration tests drive a private PipeWire server and share timing-sensitive
+# process supervision; run them one at a time for deterministic results.
+RUST_TEST_THREADS = "1"
