@@ -10,7 +10,7 @@ stock Audio entry with one control in the same place.
 On an Omarchy desktop, paste this into a terminal:
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/janestreetshiller/OurEQ/master/install.sh -o /tmp/oureq-install.sh
+curl -fsSL https://raw.githubusercontent.com/janestreetshiller/OurEQ/v1.9.0/install.sh -o /tmp/oureq-install.sh
 bash /tmp/oureq-install.sh
 ```
 
