@@ -7,7 +7,20 @@ stock Audio entry with one control in the same place.
 
 ## Install
 
-On an Omarchy desktop, paste this into a terminal:
+From the Omarchy plugin marketplace, or:
+
+```sh
+omarchy plugin add https://github.com/janestreetshiller/OurEQ --enable
+```
+
+A few seconds after the widget is added, a small window asks
+**"Finish setting up OurEQ now?"**. Press **Enter**. It downloads the
+checksum-verified OurEQ engine for your machine (x86_64 or aarch64), seats it
+in Omarchy's Audio slot and starts it. No password is needed. Pressed "No"?
+Run `bash ~/.config/omarchy/plugins/oureq.bar/install.sh` later. Until setup
+runs, the widget shows Omarchy's stock Audio control.
+
+Without the marketplace, paste this into a terminal:
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/janestreetshiller/OurEQ/v1.9.0/install.sh -o /tmp/oureq-install.sh
@@ -22,8 +35,9 @@ existing Audio slot, wires the media keys, and starts the user service. It
 needs no root password, only an Omarchy/Hyprland session with PipeWire, Python 3,
 systemd-user, and `curl`/`tar`.
 
-Remove it with `bash uninstall.sh` from the unpacked release, or
-`bash ~/.local/share/ouros/audio/uninstall.sh` after removing the archive.
+Remove it with `bash ~/.local/share/ouros/audio/uninstall.sh` (or
+`bash uninstall.sh` from an unpacked release). A marketplace install also
+needs `omarchy plugin remove oureq.bar` afterwards.
 Omarchy's stock Audio control returns to its original place. Saved presets and
 output profiles under `~/.local/share/oureq` are kept.
 

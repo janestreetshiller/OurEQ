@@ -13,6 +13,24 @@ REPO="janestreetshiller/OurEQ"
 prefix=${PREFIX:-$HOME/.local}
 here=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)
 
+# --ask: started by the bar widget right after a marketplace install. Asks
+# once; a "no" is remembered so the widget never asks again.
+if [ "${1:-}" = "--ask" ]; then
+  shift
+  declined="${XDG_STATE_HOME:-$HOME/.local/state}/oureq/setup-declined"
+  echo "OurEQ adds an equalizer to Omarchy's Audio control."
+  echo "Setup downloads the verified OurEQ $VERSION release and replaces the"
+  echo "stock Audio widget with OurEQ (undo any time with its uninstaller)."
+  echo
+  if ! gum confirm "Finish setting up OurEQ now?"; then
+    mkdir -p -- "$(dirname -- "$declined")"
+    : >"$declined"
+    echo "Skipped. Run it later with: bash $here/install.sh"
+    exit 0
+  fi
+  rm -f -- "$declined"
+fi
+
 # Running from a source checkout: fetch the matching verified release first.
 if [ ! -x "$here/bin/oureq" ] || [ ! -f "$here/share/ouros/audio/setup.py" ]; then
   if [ "${OUREQ_BOOTSTRAP:-0}" = "1" ]; then

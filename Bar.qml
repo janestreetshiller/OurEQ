@@ -281,6 +281,25 @@ Panel {
       mixer.active = true
     }
   }
+  // Added from the marketplace without the engine: open the setup prompt
+  // once, from one monitor's widget. Installed (any oureq.service), already
+  // prompting, or declined before means nothing happens.
+  Timer {
+    interval: 3000
+    running: true
+    onTriggered: {
+      const widgets = root.bar ? root.bar.moduleWidgets(root.moduleName) : []
+      if (widgets.length > 0 && widgets[0] !== root) return
+      const dir = decodeURIComponent(String(Qt.resolvedUrl(".")).replace(/^file:\/\//, "")).replace(/\/$/, "")
+      Quickshell.execDetached(["bash", "-c",
+        "systemctl --user cat oureq.service >/dev/null 2>&1 && exit 0; " +
+        "[ -e \"${XDG_STATE_HOME:-$HOME/.local/state}/oureq/setup-declined\" ] && exit 0; " +
+        "[ -f \"$1/install.sh\" ] || exit 0; " +
+        "pgrep -f -- 'install.sh --ask' >/dev/null && exit 0; " +
+        "exec omarchy-launch-floating-terminal-with-presentation \"$(printf 'bash %q --ask' \"$1/install.sh\")\"",
+        "oureq-setup", dir])
+    }
+  }
   Timer {
     id: panelTransition
     interval: 1000

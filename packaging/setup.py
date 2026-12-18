@@ -164,7 +164,9 @@ def activate(config, assets, enable, *, refresh=False):
         unit: ((assets / UNIT).read_text().replace("@OUROS_AUDIO_BIN@", unit_path).encode()
                if enable else None),
     }
-    if enable:
+    # A widget folder installed through `omarchy plugin add` is a git clone
+    # that `omarchy plugin update` owns; leave its files to git.
+    if enable and not (widget / ".git").exists():
         # The widget folder mirrors the release: files a release no longer
         # ships are removed, and restored with the rest on failure.
         bundled = {path.name for path in (assets / PLUGIN).iterdir() if path.is_file()}

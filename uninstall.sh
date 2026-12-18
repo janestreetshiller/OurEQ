@@ -32,9 +32,15 @@ rm -f -- "$prefix/bin/oureq"
 for file in setup.py ouros-audio omarchy-bindings.lua oureq.service IBMPlexSans-LICENSE.txt uninstall.sh; do
   rm -f -- "$audio/$file"
 done
+widget="$config/omarchy/plugins/oureq.bar"
 for file in manifest.json Bar.qml SpeakerIcon.qml; do
-  rm -f -- "$config/omarchy/plugins/oureq.bar/$file" "$audio/oureq.bar/$file"
+  rm -f -- "$audio/oureq.bar/$file"
+  # A marketplace install is a git clone; `omarchy plugin remove` owns it.
+  [ -d "$widget/.git" ] || rm -f -- "$widget/$file"
 done
-rmdir -- "$config/omarchy/plugins/oureq.bar" "$audio/oureq.bar" "$audio" 2>/dev/null || true
+rmdir -- "$widget" "$audio/oureq.bar" "$audio" 2>/dev/null || true
 
 echo "OurEQ is removed. Saved presets and profiles were kept."
+if [ -d "$widget/.git" ]; then
+  echo "Remove the bar widget too with: omarchy plugin remove oureq.bar"
+fi
