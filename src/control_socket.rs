@@ -94,7 +94,6 @@ fn read_line(input: &mut BufReader<UnixStream>, line: &mut Vec<u8>) -> io::Resul
 /// No command waits for the mixer: release and EOF can withdraw a hold even
 /// while the worker is inside an audio-server call.
 fn keys(mut input: BufReader<UnixStream>, mut line: Vec<u8>, controller: &Controller) -> io::Result<()> {
-    let connected = Connection(Arc::new(AtomicBool::new(true)));
     let mut held: Option<(VolumeKey, Connection)> = None;
     let mut pressed = [false; 2];
     loop {
@@ -108,7 +107,7 @@ fn keys(mut input: BufReader<UnixStream>, mut line: Vec<u8>, controller: &Contro
             b"release up\n" => (false, VolumeKey::Up, 0, 1),
             b"release down\n" => (false, VolumeKey::Down, 1, 1),
             b"mute\n" => {
-                controller.send(Action::KeyMute(Arc::clone(&connected.0)), None).map_err(io::Error::other)?;
+                controller.send(Action::KeyMute, None).map_err(io::Error::other)?;
                 continue;
             }
             _ => return Err(io::Error::new(io::ErrorKind::InvalidData, INVALID)),
@@ -120,7 +119,6 @@ fn keys(mut input: BufReader<UnixStream>, mut line: Vec<u8>, controller: &Contro
             let lease = Connection(Arc::new(AtomicBool::new(true)));
             let action = Action::KeyPress(KeyPress {
                 key, step, started: Instant::now(), held: Arc::clone(&lease.0),
-                connected: Arc::clone(&connected.0),
             });
             controller.send(action, None).map_err(io::Error::other)?;
             held = Some((key, lease));
@@ -135,6 +133,7 @@ fn framed(mut input: BufReader<UnixStream>, mut line: Vec<u8>, visual: &Control,
     let connected = Connection(Arc::new(AtomicBool::new(true)));
     let mut previous = None;
     let mut key_seen = controller.key_level().map(|(sequence, _)| sequence);
+    let mut media_seen = controller.key_media().map(|(sequence, _)| sequence);
     let mut spectrum_due = None::<Instant>;
     let mut volume = None::<(u64, mpsc::Receiver<ResultReply>)>;
     line.clear();
@@ -154,6 +153,10 @@ fn framed(mut input: BufReader<UnixStream>, mut line: Vec<u8>, visual: &Control,
         if let Some((sequence, level)) = controller.key_level() && key_seen != Some(sequence) {
             write_key_level(input.get_mut(), level)?;
             key_seen = Some(sequence);
+        }
+        if let Some((sequence, osd)) = controller.key_media() && media_seen != Some(sequence) {
+            write_key_media(input.get_mut(), &osd)?;
+            media_seen = Some(sequence);
         }
         let now = Instant::now();
         if spectrum_due.is_some_and(|due| now >= due) {
@@ -241,6 +244,11 @@ fn write_key_level(stream: &mut UnixStream, level: crate::controller::Level) -> 
     writeln!(stream, "key-volume {} {}", level.percent, u8::from(level.muted))
 }
 
+fn write_key_media(stream: &mut UnixStream, osd: &crate::controller::MediaOsd) -> io::Result<()> {
+    let clean = osd.message.split_whitespace().collect::<Vec<_>>().join(" ");
+    writeln!(stream, "key-media {} {}", osd.icon, clean)
+}
+
 fn write_spectrum(stream: &mut UnixStream, bands: [u8; audio::COMPACT_BANDS]) -> io::Result<()> {
     let mut bytes = [0u8; b"spectrum\n".len() + 4 * audio::COMPACT_BANDS];
     let mut frame = Cursor::new(bytes.as_mut_slice());
@@ -259,17 +267,19 @@ fn legacy(stream: &mut UnixStream, message: &str, visual: &Control, controller: 
         "show" => visual.send(Command::Show(anchor())),
         "hide" => visual.send(Command::Hide),
         "quit" => controller.quit(),
-        "bypass" => {
-            let _ = controller.send(Action::Bypass(None), None);
-            visual.send(Command::Hide);
-        }
         "status" => stream.write_all(audio::read_state().as_bytes())?,
         "media" => {
             let result = Media::parse(args).ok_or_else(|| INVALID.to_owned())
-                .and_then(|command| controller.spotify.send_media(command));
+                .and_then(|command| {
+                    let osd = controller.spotify.media_osd(command);
+                    controller.spotify.send_media(command).map(|sent| sent.then_some(osd))
+                });
             match result {
-                Ok(true) => stream.write_all(b"ok")?,
-                Ok(false) => stream.write_all(b"inactive")?,
+                Ok(Some((icon, message))) => {
+                    controller.record_key_media(icon, message);
+                    stream.write_all(b"ok")?;
+                }
+                Ok(None) => stream.write_all(b"inactive")?,
                 Err(error) => write!(stream, "error {error}")?,
             }
         }
@@ -280,7 +290,7 @@ fn legacy(stream: &mut UnixStream, message: &str, visual: &Control, controller: 
                 write!(stream, "error {error}")?;
             }
         }
-        "volume-step" | "set-output" | "source-eq" | "mute-toggle" | "band" | "eq" | "trim" | "limiter" => {
+        "volume-step" | "set-output" | "source-eq" | "mute-toggle" | "band" | "band-kind" | "band-slope" | "solo" | "bypass" | "eq" | "level" | "reverb" | "limiter" | "analyze" => {
             let result = if let Some(action) = parse(verb, args) {
                 let (tx, rx) = mpsc::sync_channel(1);
                 match controller.send(action, Some(Reply { tx, errors_only: false, connected: None })) {
@@ -292,7 +302,10 @@ fn legacy(stream: &mut UnixStream, message: &str, visual: &Control, controller: 
             };
             match result {
                 Ok(Some(level)) if verb == "volume-step" => write!(stream, "ok {}", level.percent)?,
-                Ok(_) => stream.write_all(b"ok")?,
+                Ok(_) => {
+                    if verb == "bypass" && args.is_empty() { visual.send(Command::Hide); }
+                    stream.write_all(b"ok")?;
+                }
                 Err(error) => write!(stream, "error {error}")?,
             }
         }
@@ -316,10 +329,49 @@ fn parse(verb: &str, args: &str) -> Option<Action> {
             if values.next().is_some() { return None; }
             Some(Action::Band(index, freq, gain, q))
         }
+        "band-kind" => {
+            let mut values = args.split_whitespace();
+            let index = values.next()?.parse::<usize>().ok()?.checked_sub(1)?;
+            let kind = match values.next()? {
+                "low_shelf" => crate::dsp::eq::BandKind::LowShelf,
+                "peaking" => crate::dsp::eq::BandKind::Peaking,
+                "high_shelf" => crate::dsp::eq::BandKind::HighShelf,
+                "low_pass" => crate::dsp::eq::BandKind::LowPass,
+                "high_pass" => crate::dsp::eq::BandKind::HighPass,
+                _ => return None,
+            };
+            if values.next().is_some() { return None; }
+            Some(Action::BandKind(index, kind))
+        }
+        "band-slope" => {
+            let mut values = args.split_whitespace();
+            let index = values.next()?.parse::<usize>().ok()?.checked_sub(1)?;
+            let slope = values.next()?.parse::<u8>().ok()?;
+            if values.next().is_some() { return None; }
+            Some(Action::BandSlope(index, slope))
+        }
+        "solo" => Some(Action::Solo(if args == "off" {
+            None
+        } else {
+            Some(args.parse::<usize>().ok()?.checked_sub(1)?)
+        })),
         "eq" => Some(Action::Bypass(Some(match args {
             "on" => false, "off" => true, _ => return None,
         }))),
-        "trim" => Some(Action::Trim(args.parse().ok()?)),
+        "analyze" => Some(Action::Analyze(match args {
+            "input" => crate::dsp::Analysis::Pre,
+            "output" => crate::dsp::Analysis::Post,
+            _ => return None,
+        })),
+        "level" => Some(Action::LevelDb(args.parse().ok()?)),
+        "reverb" => {
+            let mut values = args.split_whitespace();
+            let mix = values.next()?.parse().ok()?;
+            let decay_seconds = values.next()?.parse().ok()?;
+            let tone = values.next()?.parse().ok()?;
+            if values.next().is_some() { return None; }
+            Some(Action::Reverb(crate::dsp::eq::ReverbSettings { mix, decay_seconds, tone }))
+        }
         "limiter" => Some(Action::Limiter(match args {
             "on" => true, "off" => false, _ => return None,
         })),

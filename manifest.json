@@ -2,8 +2,9 @@
   "schemaVersion": 1,
   "id": "oureq.bar",
   "name": "Audio with OurEQ",
-  "version": "1.8.1",
+  "version": "1.9.0",
   "author": "Ouros",
+  "homepage": "https://ouros.md",
   "license": "MIT",
   "description": "Omarchy audio controls with per-source equalization.",
   "kinds": [
@@ -17,9 +18,9 @@
   },
   "barWidget": {
     "displayName": "Audio",
-    "description": "Volume, output and input devices, and per-source EQ.",
+    "description": "Volume, output devices, equalizer and Spotify playback.",
     "category": "Audio",
     "allowMultiple": false,
-    "defaultSection": "right"
+    "defaultSection": "centerEnd"
   }
 }

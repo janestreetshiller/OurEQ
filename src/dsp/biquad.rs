@@ -182,10 +182,6 @@ impl Biquad {
         (10.0 * (numerator / denominator).log10()) as f32
     }
 
-    pub fn unity_with_poles(self) -> Self {
-        Self { b0: 1.0, b1: self.a1, b2: self.a2, ..self }
-    }
-
     pub fn interpolate(self, target: Self, progress: f64) -> Self {
         Self {
             b0: (target.b0 - self.b0).mul_add(progress, self.b0),

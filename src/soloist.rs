@@ -5,10 +5,14 @@
 //! separate control because its binary backend applies and reports stream gain.
 //! Observing it must never multiply the master or reset the source to 100%.
 //!
-//! Linking writes the API key where the user service reads it, installs that
-//! service if it is missing, and waits until Spotify accepts the login. The
-//! panel calls this only when the owner asks, never on its own: restarting the
-//! daemon interrupts playback.
+//! Linking writes the API key where the user service reads it, fetches Soloist
+//! from Spotify when it is missing, installs that service if it is missing,
+//! and waits for the player to start. The panel calls this only when the owner
+//! asks, never on its own: restarting the daemon interrupts playback.
+//!
+//! Spotify issues each person their own key and asks that Soloist builds are
+//! fetched from its CDN rather than passed on, so the key never leaves this
+//! machine and the build is downloaded here.
 
 use serde_json::Value;
 use std::io;
@@ -35,6 +39,13 @@ pub struct State {
     pub track: Option<String>,
     pub song: Option<Song>,
     pub actions: PlaybackActions,
+    /// Upcoming entries from Soloist's queue, never listening history.
+    pub queue: Vec<Song>,
+    pub context_name: Option<String>,
+    pub queue_error: Option<String>,
+    /// The receiver's last reported position, and when it was observed.
+    pub position: Option<(u64, Instant)>,
+    pub duration_ms: Option<u64>,
 }
 
 #[derive(Clone, Debug, serde::Serialize)]
@@ -73,6 +84,15 @@ fn valid_track_uri(uri: &str) -> bool {
         .is_some_and(|id| id.len() == 22 && id.bytes().all(|byte| byte.is_ascii_alphanumeric()))
 }
 
+pub(crate) fn ouros_audio() -> io::Result<Command> {
+    let exe = std::env::current_exe()?;
+    let bundle = exe.parent().and_then(Path::parent)
+        .ok_or_else(|| io::Error::other("Ouros audio is not in a bundle"))?;
+    let mut command = Command::new("bash");
+    command.arg(bundle.join("share/ouros/audio/ouros-audio"));
+    Ok(command)
+}
+
 /// Call from a worker, never the UI thread. A successful mutation reply already
 /// includes the backend's exact-URI readback; never replace a failed mutation
 /// with a later, unrelated successful probe.
@@ -84,9 +104,9 @@ pub fn account_action(action: &str, uri: &str) -> Result<bool, AccountError> {
             mutation_may_have_applied: false,
         });
     }
-    let output = Command::new("oureq-spotify").args([action, uri]).output()
+    let output = ouros_audio().and_then(|mut command| command.args(["spotify", action, uri]).output())
         .map_err(|error| AccountError {
-            message: format!("Could not start OurEQ’s Spotify account helper: {error}"),
+            message: format!("Could not reach Ouros Music Tools: {error}"),
             connect_needed: false,
             mutation_may_have_applied: false,
         })?;
@@ -131,6 +151,17 @@ impl State {
         self.logged_in
     }
 
+    /// Playback position now: the last report, advanced while playing.
+    pub fn elapsed_ms(&self) -> Option<u64> {
+        let (base, at) = self.position?;
+        let live = if self.playing {
+            base.saturating_add(at.elapsed().as_millis() as u64)
+        } else {
+            base
+        };
+        Some(self.duration_ms.map_or(live, |duration| live.min(duration)))
+    }
+
     /// A short line for the menu.
     pub fn summary(&self) -> String {
         if !self.installed {
@@ -155,9 +186,12 @@ pub enum Transport {
     Next,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Media {
     Toggle,
     Command(Transport),
+    Forward,
+    Rewind,
 }
 
 impl Media {
@@ -168,14 +202,75 @@ impl Media {
             "pause" => Self::Command(Transport::Pause),
             "next" => Self::Command(Transport::Next),
             "previous" => Self::Command(Transport::Previous),
+            "forward" => Self::Forward,
+            "rewind" => Self::Rewind,
             _ => return None,
         })
+    }
+
+    pub(crate) fn osd(self, state: &State) -> (&'static str, String) {
+        let track = state.track.as_deref().unwrap_or("");
+        let (icon, fallback) = match self {
+            Self::Toggle if state.playing => ("media-pause", "Pause"),
+            Self::Toggle => ("media-play", "Play"),
+            Self::Command(Transport::Play) => ("media-play", "Play"),
+            Self::Command(Transport::Pause) => ("media-pause", "Pause"),
+            Self::Command(Transport::Next) => ("media-next", "Next"),
+            Self::Command(Transport::Previous) => ("media-previous", "Previous"),
+            Self::Forward => ("media-next", "+10s"),
+            Self::Rewind => ("media-previous", "-10s"),
+        };
+        let message = match self {
+            Self::Forward if !track.is_empty() => format!("+10s · {track}"),
+            Self::Rewind if !track.is_empty() => format!("-10s · {track}"),
+            _ if !track.is_empty() => track.to_owned(),
+            _ => fallback.to_owned(),
+        };
+        (icon, message)
     }
 }
 
 enum Request {
-    Editor(Transport),
+    Editor(Operation),
     Media(Media),
+}
+
+enum Operation {
+    Transport(Transport),
+    PlayUri(String),
+    Restart,
+    Seek(u64),
+}
+
+impl Operation {
+    fn transport(&self) -> Option<Transport> {
+        match self {
+            Self::Transport(action) => Some(*action),
+            Self::PlayUri(_) => Some(Transport::Play),
+            Self::Restart | Self::Seek(_) => None,
+        }
+    }
+
+    fn name(&self) -> &'static str {
+        match self {
+            Self::Transport(Transport::Previous) => "skip_prev",
+            Self::Transport(Transport::Next) => "skip_next",
+            Self::Transport(Transport::Pause) => "pause",
+            Self::Transport(Transport::Play) | Self::PlayUri(_) => "play",
+            Self::Restart | Self::Seek(_) => "seek",
+        }
+    }
+
+    fn send(&self, socket: &mut WebSocket<TcpStream>) -> Result<(), String> {
+        let mut value = serde_json::json!({"type":"command", "command":self.name()});
+        match self {
+            Self::PlayUri(uri) => value["uri"] = Value::String(uri.clone()),
+            Self::Restart => value["position_ms"] = Value::from(0),
+            Self::Seek(ms) => value["position_ms"] = Value::from(*ms),
+            Self::Transport(_) => {}
+        }
+        send_command(socket, &value)
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -188,6 +283,7 @@ pub struct Update {
 struct Shared {
     latest: Mutex<Option<Arc<Update>>>,
     refresh: AtomicBool,
+    queue_refresh: AtomicBool,
     inflight: AtomicUsize,
     stop: AtomicBool,
 }
@@ -203,6 +299,14 @@ pub struct Client {
 
 impl Client {
     pub fn new() -> Self {
+        // An existing Soloist service, even one set up by hand, gains the
+        // updater without a relink; Soloist itself is not restarted here.
+        #[cfg(not(test))]
+        std::thread::spawn(|| {
+            if let Err(error) = maintain() {
+                eprintln!("oureq: {error}");
+            }
+        });
         Self::start(None)
     }
 
@@ -211,6 +315,7 @@ impl Client {
         let shared = Arc::new(Shared {
             latest: Mutex::new(None),
             refresh: AtomicBool::new(false),
+            queue_refresh: AtomicBool::new(false),
             inflight: AtomicUsize::new(0),
             stop: AtomicBool::new(false),
         });
@@ -237,6 +342,22 @@ impl Client {
     }
 
     pub fn send(&self, action: Transport) -> Result<(), String> {
+        self.send_operation(Operation::Transport(action))
+    }
+
+    pub fn play_uri(&self, uri: &str) -> Result<(), String> {
+        if !valid_track_uri(uri) {
+            return Err("A canonical Spotify track URI is required.".into());
+        }
+        self.send_operation(Operation::PlayUri(uri.to_owned()))
+    }
+
+    /// Seek the current track to its beginning, preserving play/pause state.
+    pub fn restart(&self) -> Result<(), String> {
+        self.send_operation(Operation::Restart)
+    }
+
+    fn send_operation(&self, action: Operation) -> Result<(), String> {
         if self.shared.inflight.compare_exchange(0, 1, Ordering::AcqRel, Ordering::Relaxed).is_err() {
             return Err("Spotify is still completing the previous command.".into());
         }
@@ -255,6 +376,14 @@ impl Client {
         self.enqueue(Request::Media(media)).map(|()| true)
     }
 
+    pub(crate) fn media_osd(&self, media: Media) -> (&'static str, String) {
+        let state = self.shared.latest.lock().unwrap();
+        match state.as_ref() {
+            Some(update) => media.osd(&update.state),
+            None => media.osd(&State::default()),
+        }
+    }
+
     fn enqueue(&self, request: Request) -> Result<(), String> {
         self.commands.try_send(request).map_err(|error| {
             finish(&self.shared);
@@ -269,6 +398,13 @@ impl Client {
 
     pub fn refresh(&self) {
         self.shared.refresh.store(true, Ordering::Relaxed);
+        self.wake();
+    }
+
+    /// Request once when the carousel opens or its refresh control is used.
+    /// Repeated requests coalesce; discovery and all I/O stay on the worker.
+    pub fn refresh_queue(&self) {
+        self.shared.queue_refresh.store(true, Ordering::Relaxed);
         self.wake();
     }
 
@@ -344,6 +480,7 @@ impl Wake {
     }
 }
 const COMMAND_TIMEOUT: Duration = Duration::from_secs(5);
+const QUEUE_LIMIT: usize = 12;
 
 pub(crate) fn data_directory() -> PathBuf {
     std::env::var_os("XDG_DATA_HOME")
@@ -391,9 +528,12 @@ fn connect(directory: &Path) -> Result<WebSocket<TcpStream>, String> {
 }
 
 fn command(socket: &mut WebSocket<TcpStream>, name: &str) -> Result<(), String> {
-    socket.send(Message::Text(
-        serde_json::json!({"type": "command", "command": name}).to_string().into()
-    )).map_err(|error| format!("Spotify command {name}: {error}"))
+    send_command(socket, &serde_json::json!({"type": "command", "command": name}))
+}
+
+fn send_command(socket: &mut WebSocket<TcpStream>, value: &Value) -> Result<(), String> {
+    socket.send(Message::Text(value.to_string().into()))
+        .map_err(|error| format!("Spotify command {}: {error}", value["command"]))
 }
 
 fn song(item: &Value) -> Option<Song> {
@@ -411,8 +551,15 @@ fn song(item: &Value) -> Option<Song> {
         }).unwrap_or_default();
     let artwork = item.pointer("/decorations/visual_identity/cover")
         .and_then(Value::as_array)
-        .and_then(|covers| covers.iter().filter_map(|cover| cover["url"].as_str())
-            .find(|url| url.len() <= 4096 && url.starts_with("https://")))
+        .and_then(|covers| covers.iter()
+            .filter(|cover| cover["url"].as_str()
+                .is_some_and(|url| url.len() <= 4096 && url.starts_with("https://")))
+            .max_by_key(|cover| match cover["size"].as_str() {
+                Some("large" | "xlarge") => 2,
+                Some("default") => 1,
+                _ => 0,
+            }))
+        .and_then(|cover| cover["url"].as_str())
         .map(str::to_owned);
     let uri = item["uri"].as_str().filter(|uri| valid_track_uri(uri)).map(str::to_owned);
     Some(Song { title: title.to_owned(), artist, artwork, uri })
@@ -435,6 +582,33 @@ fn read_actions(value: &Value) -> PlaybackActions {
     }
 }
 
+fn clear_queue(state: &mut State, reason: &str) {
+    state.queue.clear();
+    state.queue_error = Some(reason.into());
+}
+
+/// Soloist's get_queue reply is queue_changed with upcoming[].item.
+/// previous[] belongs to playback history and is deliberately not consumed.
+fn apply_queue(state: &mut State, event: &Value, stale: bool) {
+    if stale || !state.logged_in {
+        clear_queue(state, "Spotify changed tracks or context. Refresh the queue.");
+        return;
+    }
+    let Some(upcoming) = event["upcoming"].as_array() else {
+        clear_queue(state, "Spotify did not provide an upcoming queue.");
+        return;
+    };
+    state.queue = upcoming.iter().take(QUEUE_LIMIT)
+        .filter_map(|entry| song(&entry["item"])).collect();
+    state.queue_error = (!upcoming.is_empty() && state.queue.is_empty())
+        .then(|| "Spotify queue metadata is unavailable.".into());
+}
+
+fn context_name(context: &Value) -> Option<String> {
+    context.pointer("/decorations/identity/name").and_then(Value::as_str)
+        .map(str::trim).filter(|name| !name.is_empty()).map(str::to_owned)
+}
+
 /// Shared by the persistent client and the explicit CLI login helper.
 fn apply_event(state: &mut State, event: &Value) -> bool {
     let kind = event["type"].as_str().unwrap_or("");
@@ -447,6 +621,8 @@ fn apply_event(state: &mut State, event: &Value) -> bool {
                 set_song(state, &Value::Null);
                 state.actions = PlaybackActions::default();
                 state.volume = None;
+                state.context_name = None;
+                clear_queue(state, "Spotify is not logged in.");
             }
         }
         "playback_state" | "playback_changed" => {
@@ -456,12 +632,17 @@ fn apply_event(state: &mut State, event: &Value) -> bool {
             }
             if kind == "playback_state" {
                 set_song(state, &event["item"]);
+                state.context_name = context_name(&event["context"]);
                 state.volume = event["volume"].as_u64()
                     .filter(|volume| *volume <= 100).map(|volume| volume as u8);
                 state.active = event["is_active"].as_bool().unwrap_or(false);
             }
         }
         "track_changed" => set_song(state, &event["item"]),
+        "context_changed" => {
+            state.context_name = context_name(&event["context"]);
+            clear_queue(state, "Spotify context changed. Refresh the queue.");
+        }
         "volume_changed" => {
             state.volume = event["volume"].as_u64()
                 .filter(|volume| *volume <= 100).map(|volume| volume as u8);
@@ -478,13 +659,18 @@ fn apply_event(state: &mut State, event: &Value) -> bool {
 }
 
 struct Pending {
-    action: Transport,
+    action: Operation,
     started: Instant,
     activating: bool,
     accepted: bool,
     item_uri: Option<String>,
 }
 
+
+struct QueuePending {
+    started: Instant,
+    stale: bool,
+}
 fn publish(shared: &Shared, state: &State, pending: &Option<Pending>, error: &Option<String>) {
     *shared.latest.lock().unwrap() = Some(Arc::new(Update {
         state: state.clone(),
@@ -498,7 +684,11 @@ fn finish(shared: &Shared) {
 }
 
 fn disconnected(state: &mut State, pending: &mut Option<Pending>, shared: &Shared) {
-    *state = State { installed: state.installed, ..State::default() };
+    *state = State {
+        installed: state.installed,
+        queue_error: Some("Spotify local API is not connected.".into()),
+        ..State::default()
+    };
     if pending.take().is_some() {
         finish(shared);
     }
@@ -513,6 +703,7 @@ fn worker(directory: Option<PathBuf>, receiver: mpsc::Receiver<Request>, shared:
     let mut state = State::default();
     let mut socket = None;
     let mut pending: Option<Pending> = None;
+    let mut queue_pending: Option<QueuePending> = None;
     let mut error = None;
     let mut connection_error = None;
     let mut item_uri = None;
@@ -523,7 +714,15 @@ fn worker(directory: Option<PathBuf>, receiver: mpsc::Receiver<Request>, shared:
     let mut next_monitor = Instant::now();
     while !shared.stop.load(Ordering::Acquire) {
         let now = Instant::now();
-        if state.active && now >= next_monitor {
+        // A live pw-dump keeps PipeWire awake. Pause still cuts the output:
+        // the monitor is only a warm cache, and Gate falls back to one dump.
+        let monitor_needed = state.playing || gate.is_some();
+        if !monitor_needed {
+            if monitor.is_some() {
+                monitor = None;
+                monitored_pid = None;
+            }
+        } else if now >= next_monitor {
             next_monitor = now + RECONNECT_DELAY;
             let pid = receiver_pid(&directory);
             if pid != monitored_pid || monitor.as_ref().is_some_and(crate::spotify_gate::Monitor::closed)
@@ -535,7 +734,7 @@ fn worker(directory: Option<PathBuf>, receiver: mpsc::Receiver<Request>, shared:
         }
         let gate_deadline = gate.as_ref().and_then(|gate| {
             gate.deadline(now, state.active, state.playing,
-                pending.as_ref().map(|operation| operation.action))
+                pending.as_ref().and_then(|operation| operation.action.transport()))
         });
         if gate_deadline.is_some_and(|deadline| deadline <= now)
             && gate.as_mut().is_some_and(|gate| gate.release(now, monitor.as_ref()))
@@ -555,6 +754,7 @@ fn worker(directory: Option<PathBuf>, receiver: mpsc::Receiver<Request>, shared:
                 }
                 Err(reason) => {
                     disconnected(&mut state, &mut pending, &shared);
+                    queue_pending = None;
                     connection_error = Some(reason);
                 }
             }
@@ -563,6 +763,33 @@ fn worker(directory: Option<PathBuf>, receiver: mpsc::Receiver<Request>, shared:
         }
 
         let mut socket_error = None;
+        if queue_pending.as_ref().is_some_and(|queue| queue.started.elapsed() >= COMMAND_TIMEOUT) {
+            queue_pending = None;
+            // There are no request IDs in this protocol. Reconnect rather than
+            // allowing a delayed reply to satisfy a later refresh.
+            socket_error = Some("Spotify did not return its queue.".into());
+        }
+        if pending.is_none() && queue_pending.is_none() && socket_error.is_none()
+            && shared.queue_refresh.swap(false, Ordering::Relaxed)
+        {
+            if !state.logged_in || socket.is_none() {
+                clear_queue(&mut state, "Spotify queue is unavailable while offline.");
+            } else if let Some(socket) = socket.as_mut() {
+                match send_command(socket, &serde_json::json!({
+                    "type":"command", "command":"get_queue", "limit":QUEUE_LIMIT
+                })) {
+                    Ok(()) => {
+                        queue_pending = Some(QueuePending { started: Instant::now(), stale: false });
+                        state.queue_error = None;
+                    }
+                    Err(reason) => socket_error = Some(reason),
+                }
+            }
+            publish(&shared, &state, &pending, &error);
+        } else if queue_pending.is_some() {
+            // One outstanding read serves every refresh made while it is in flight.
+            shared.queue_refresh.store(false, Ordering::Relaxed);
+        }
         if refresh && let Some(socket) = socket.as_mut() {
             let result = command(socket, "get_auth_state").and_then(|()| {
                 if state.logged_in { command(socket, "get_state") } else { Ok(()) }
@@ -574,13 +801,22 @@ fn worker(directory: Option<PathBuf>, receiver: mpsc::Receiver<Request>, shared:
         // Resolve toggles against the receiver's latest confirmed state, not
         // a shell snapshot taken while an earlier media key is still pending.
         for _ in 0..8 {
-            if pending.is_some() || socket_error.is_some() { break; }
+            if pending.is_some() || queue_pending.is_some() || socket_error.is_some() { break; }
             let Ok(request) = receiver.try_recv() else { break };
             let local_only = matches!(&request, Request::Media(_));
+            let current_pos = state.elapsed_ms().unwrap_or(0);
             let action = match request {
-                Request::Editor(action) | Request::Media(Media::Command(action)) => action,
-                Request::Media(Media::Toggle) if state.playing => Transport::Pause,
-                Request::Media(Media::Toggle) => Transport::Play,
+                Request::Editor(action) => action,
+                Request::Media(Media::Command(action)) => Operation::Transport(action),
+                Request::Media(Media::Toggle) => Operation::Transport(
+                    if state.playing { Transport::Pause } else { Transport::Play }),
+                Request::Media(Media::Forward) => {
+                    let target = current_pos.saturating_add(10_000);
+                    Operation::Seek(state.duration_ms.map_or(target, |dur| target.min(dur)))
+                }
+                Request::Media(Media::Rewind) => {
+                    Operation::Seek(current_pos.saturating_sub(10_000))
+                }
             };
             if !state.logged_in {
                 error = Some(if state.running {
@@ -588,26 +824,22 @@ fn worker(directory: Option<PathBuf>, receiver: mpsc::Receiver<Request>, shared:
                 } else {
                     connection_error.clone().unwrap_or_else(|| "Spotify local API is not connected.".into())
                 });
-            } else if !state.active && (local_only || action != Transport::Play) {
+            } else if !state.active && (local_only || action.transport() != Some(Transport::Play)) {
                 error = Some("Spotify is playing on another device.".into());
+            } else if matches!(action, Operation::Restart | Operation::Seek(_)) && item_uri.is_none() {
+                error = Some("Spotify has no current track to seek.".into());
             } else if let Some(socket) = socket.as_mut() {
-                let activating = matches!(action, Transport::Play) && !state.active;
-                let name = if activating { "activate" } else {
-                    match action {
-                        Transport::Previous => "skip_prev",
-                        Transport::Play => "play",
-                        Transport::Pause => "pause",
-                        Transport::Next => "skip_next",
-                    }
-                };
-                match command(socket, name) {
+                let activating = action.transport() == Some(Transport::Play) && !state.active;
+                let result = if activating { command(socket, "activate") } else { action.send(socket) };
+                let pausing = action.transport() == Some(Transport::Pause);
+                match result {
                     Ok(()) => {
                         pending = Some(Pending {
                             action, started: Instant::now(), activating, item_uri: item_uri.clone(),
                             accepted: false,
                         });
                         error = None;
-                        if action == Transport::Pause && gate.is_none() {
+                        if pausing && gate.is_none() {
                             // Send on the persistent connection before doing
                             // local graph I/O; both operations start on press.
                             gate = crate::spotify_gate::Gate::pause(&directory, monitor.as_ref());
@@ -627,8 +859,10 @@ fn worker(directory: Option<PathBuf>, receiver: mpsc::Receiver<Request>, shared:
         if let Some(reason) = socket_error {
             socket = None;
             item_uri = None;
+            queue_pending = None;
             let was_pending = pending.is_some();
             disconnected(&mut state, &mut pending, &shared);
+            clear_queue(&mut state, &reason);
             connection_error = Some(reason.clone());
             error = was_pending.then_some(reason);
             retry_at = Instant::now() + RECONNECT_DELAY;
@@ -651,6 +885,12 @@ fn worker(directory: Option<PathBuf>, receiver: mpsc::Receiver<Request>, shared:
                     Ok(event) => {
                         let kind = event["type"].as_str().unwrap_or("");
                         if kind == "error" {
+                            if queue_pending.take().is_some() {
+                                clear_queue(&mut state, event["message"].as_str()
+                                    .unwrap_or("Spotify could not provide its queue."));
+                                publish(&shared, &state, &pending, &error);
+                                continue;
+                            }
                             if pending.take().is_some() { finish(&shared); }
                             error = Some(event["message"].as_str()
                                 .unwrap_or("Spotify rejected the command.").to_string());
@@ -658,6 +898,16 @@ fn worker(directory: Option<PathBuf>, receiver: mpsc::Receiver<Request>, shared:
                             Ok(())
                         } else {
                             let was_paused = state.active && state.logged_in && !state.playing;
+                            let queue_invalidated = (matches!(kind, "playback_state" | "track_changed")
+                                && event.pointer("/item/uri").and_then(Value::as_str) != item_uri.as_deref())
+                                || kind == "context_changed"
+                                || (kind == "playback_state"
+                                    && event.pointer("/context/decorations/identity/name")
+                                        .and_then(Value::as_str).map(str::trim).filter(|name| !name.is_empty())
+                                        != state.context_name.as_deref())
+                                || (kind == "auth_state" && event["logged_in"] != true);
+                            let was_playing = state.playing;
+                            let live_position = state.elapsed_ms();
                             let mut changed = apply_event(&mut state, &event);
                             if was_paused && state.active && state.playing {
                                 crate::spotify_gate::resumed();
@@ -665,17 +915,39 @@ fn worker(directory: Option<PathBuf>, receiver: mpsc::Receiver<Request>, shared:
                             if matches!(kind, "playback_state" | "track_changed") {
                                 item_uri = event.pointer("/item/uri").and_then(Value::as_str)
                                     .map(str::to_string);
+                                if let Some(dur) = event.pointer("/item/decorations/playback/duration_ms").and_then(Value::as_u64) {
+                                    state.duration_ms = Some(dur);
+                                }
+                                if kind == "track_changed" {
+                                    state.position = Some((0, Instant::now()));
+                                    changed = true;
+                                }
+                            }
+                            if let Some(pos) = event.pointer("/position/position_ms").and_then(Value::as_u64) {
+                                state.position = Some((pos, Instant::now()));
+                                changed = true;
+                            } else if state.playing != was_playing {
+                                // Hold the clock where playback stopped, or
+                                // restart it from there, until the next report.
+                                state.position = live_position.map(|position| (position, Instant::now()));
+                            }
+                            if queue_invalidated {
+                                clear_queue(&mut state, "Spotify changed tracks or context. Refresh the queue.");
+                                if let Some(queue) = queue_pending.as_mut() { queue.stale = true; }
+                            }
+                            if kind == "queue_changed" {
+                                if let Some(queue) = queue_pending.take() {
+                                    apply_queue(&mut state, &event, queue.stale);
+                                    changed = true;
+                                } else if !state.queue.is_empty() {
+                                    clear_queue(&mut state, "Spotify queue changed. Refresh the queue.");
+                                    changed = true;
+                                }
                             }
                             let mut result = Ok(());
                             if kind == "command_result" && let Some(operation) = pending.as_mut() {
-                                let expected = if operation.activating { "activate" } else {
-                                    match operation.action {
-                                        Transport::Previous => "skip_prev",
-                                        Transport::Play => "play",
-                                        Transport::Pause => "pause",
-                                        Transport::Next => "skip_next",
-                                    }
-                                };
+                                let expected = if operation.activating { "activate" }
+                                    else { operation.action.name() };
                                 if event["command"].as_str() == Some(expected) {
                                     operation.accepted = true;
                                     // A fresh query after dispatch prevents buffered,
@@ -693,20 +965,29 @@ fn worker(directory: Option<PathBuf>, receiver: mpsc::Receiver<Request>, shared:
                                     // An acceptance acknowledgement is not activation.
                                     // Wait for the receiver to actually become local.
                                     if state.active && matches!(kind, "device_changed" | "auth_state" | "playback_state") {
-                                        result = command(connected, "play");
+                                        result = operation.action.send(connected);
                                         operation.activating = false;
                                         operation.accepted = false;
                                     }
                                 } else if operation.accepted {
-                                    let confirmed = match operation.action {
-                                        Transport::Play => state.active && state.playing
+                                    let confirmed = match &operation.action {
+                                        Operation::PlayUri(uri) =>
+                                            matches!(kind, "playback_state" | "track_changed" | "playback_changed")
+                                            && state.active && state.playing && item_uri.as_ref() == Some(uri),
+                                        Operation::Restart => state.active && item_uri == operation.item_uri
+                                            && matches!(kind, "position_sync" | "playback_state")
+                                            && event.pointer("/position/position_ms").and_then(Value::as_u64)
+                                                .is_some_and(|position| position <= 1000),
+                                        Operation::Seek(_) => state.active
+                                            && matches!(kind, "position_sync" | "playback_state"),
+                                        Operation::Transport(Transport::Play) => state.active && state.playing
                                             && matches!(kind, "playback_changed" | "playback_state"),
-                                        Transport::Pause => !state.playing
+                                        Operation::Transport(Transport::Pause) => !state.playing
                                             && matches!(kind, "playback_changed" | "playback_state"),
-                                        Transport::Next | Transport::Previous => {
+                                        Operation::Transport(action @ (Transport::Next | Transport::Previous)) => {
                                             kind == "track_changed"
                                                 || (kind == "playback_state" && item_uri != operation.item_uri)
-                                                || (matches!(operation.action, Transport::Previous)
+                                                || (*action == Transport::Previous
                                                     && ((kind == "position_sync"
                                                         && event.pointer("/position/position_ms")
                                                             .and_then(Value::as_u64).is_some_and(|position| position <= 5000))
@@ -742,8 +1023,9 @@ fn worker(directory: Option<PathBuf>, receiver: mpsc::Receiver<Request>, shared:
                     pending.as_ref().map(|op| op.started + COMMAND_TIMEOUT)
                         .into_iter().chain(gate.as_ref().and_then(|gate| {
                             gate.deadline(Instant::now(), state.active, state.playing,
-                                pending.as_ref().map(|operation| operation.action))
-                        })).chain(state.active.then_some(next_monitor)).min());
+                                pending.as_ref().and_then(|operation| operation.action.transport()))
+                        })).chain(queue_pending.as_ref().map(|queue| queue.started + COMMAND_TIMEOUT))
+                        .chain(monitor_deadline(state.playing || gate.is_some(), next_monitor)).min());
                 Ok(())
             }
             Err(reason) => Err(format!("Spotify local API disconnected: {reason}")),
@@ -751,6 +1033,7 @@ fn worker(directory: Option<PathBuf>, receiver: mpsc::Receiver<Request>, shared:
         if let Err(reason) = result {
             socket = None;
             item_uri = None;
+            queue_pending = None;
             let was_pending = pending.is_some();
             disconnected(&mut state, &mut pending, &shared);
             connection_error = Some(reason.clone());
@@ -776,6 +1059,114 @@ fn config_directory() -> PathBuf {
 
 pub fn env_path() -> PathBuf {
     config_directory().join("soloist/env")
+}
+
+/// Where a person generates their own Soloist key. Spotify requires Premium.
+pub const KEY_PAGE: &str = "https://developer.spotify.com/dashboard/soloist";
+
+/// Fetch the current Soloist build from Spotify when the installed one is a
+/// month old, or always with --force. Builds stop 90 days after they are made
+/// (exit 10); the service runs this before every start, so an expired player
+/// restarts on a fresh build by itself.
+const UPDATER: &str = r#"#!/bin/sh
+set -eu
+bin="$HOME/.local/bin/soloist"
+case $(uname -m) in
+  aarch64|arm64) arch=arm64 ;;
+  x86_64) arch=x86_64 ;;
+  armv7l) arch=arm32 ;;
+  *) echo "soloist-update: no Soloist build for $(uname -m)" >&2; exit 1 ;;
+esac
+if [ "${1-}" != --force ] && [ -x "$bin" ] && [ -n "$(find "$bin" -mtime -30 2>/dev/null)" ]; then
+  exit 0
+fi
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT
+curl --fail --silent --show-error --location --proto =https --max-time 180 \
+  -o "$work/soloist.tar.gz" "https://soloist-builds.spotifycdn.com/soloist_release_$arch.tar.gz"
+tar -xzf "$work/soloist.tar.gz" -C "$work"
+"$work/soloist" --version >/dev/null
+mkdir -p "${bin%/*}"
+install -m 755 "$work/soloist" "$bin.new"
+mv -f "$bin.new" "$bin"
+"#;
+
+fn data_home() -> PathBuf {
+    std::env::var_os("XDG_DATA_HOME")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| home().join(".local/share"))
+}
+
+fn updater_path() -> PathBuf {
+    data_home().join("oureq/soloist-update")
+}
+
+fn dropin_path() -> PathBuf {
+    config_directory().join("systemd/user/soloist.service.d/ouros-update.conf")
+}
+
+fn dropin(updater: &Path) -> String {
+    let path = updater.display().to_string().replace('%', "%%").replace('\\', "\\\\").replace('"', "\\\"");
+    format!("# Managed by OurEQ: fetch Spotify's current Soloist build before it expires.\n\
+[Service]\nExecStartPre=-\"{path}\"\n")
+}
+
+fn write_if_changed(path: &Path, contents: &str, mode: u32) -> Result<bool, String> {
+    use std::os::unix::fs::PermissionsExt;
+    if std::fs::read_to_string(path).is_ok_and(|current| current == contents) {
+        return Ok(false);
+    }
+    if let Some(directory) = path.parent() {
+        std::fs::create_dir_all(directory).map_err(|error| format!("{}: {error}", directory.display()))?;
+    }
+    std::fs::write(path, contents).map_err(|error| format!("{}: {error}", path.display()))?;
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode))
+        .map_err(|error| format!("{}: {error}", path.display()))?;
+    Ok(true)
+}
+
+/// Keep the updater beside every Soloist service, including one the owner
+/// wrote by hand: a drop-in adds the step without touching their unit.
+fn install_updater() -> Result<bool, String> {
+    let updater = updater_path();
+    write_if_changed(&updater, UPDATER, 0o755)?;
+    write_if_changed(&dropin_path(), &dropin(&updater), 0o644)
+}
+
+fn maintain() -> Result<(), String> {
+    if service_path().is_file() && install_updater()? {
+        systemctl(&["daemon-reload"])?;
+    }
+    Ok(())
+}
+
+fn download_soloist() -> Result<(), String> {
+    let output = Command::new(updater_path()).arg("--force").output()
+        .map_err(|error| format!("Could not run the Soloist updater: {error}"))?;
+    if output.status.success() && home().join(".local/bin/soloist").is_file() {
+        return Ok(());
+    }
+    let reason = String::from_utf8_lossy(&output.stderr).trim().to_string();
+    Err(if reason.is_empty() {
+        "Could not download Soloist from Spotify.".into()
+    } else {
+        format!("Could not download Soloist from Spotify: {reason}")
+    })
+}
+
+/// The name Spotify lists: the `-n` of an existing unit, else this machine's.
+pub fn device() -> String {
+    std::fs::read_to_string(service_path()).ok()
+        .and_then(|unit| unit_device(&unit))
+        .unwrap_or_else(device_name)
+}
+
+fn unit_device(unit: &str) -> Option<String> {
+    let exec = unit.lines().find_map(|line| line.trim().strip_prefix("ExecStart="))?;
+    let mut words = exec.split_whitespace();
+    words.by_ref().find(|word| matches!(*word, "-n" | "--device-name"))?;
+    words.next().map(|name| name.trim_matches('"').to_owned())
+        .filter(|name| !name.is_empty() && !name.starts_with('$'))
 }
 
 pub fn service_path() -> PathBuf {
@@ -859,8 +1250,7 @@ Description=Spotify Soloist (headless Spotify Connect player)\n\
 After=network-online.target pipewire.service\n\
 \n\
 [Service]\n\
-EnvironmentFile=%h/.config/soloist/env\n\
-ExecStart=%h/.local/bin/soloist -n {device} -k ${{SOLOIST_API_KEY}} -w 127.0.0.1:0\n\
+ExecStart=%h/.local/bin/soloist -n {device} -w 127.0.0.1:0\n\
 Restart=on-failure\n\
 RestartSec=5\n\
 \n\
@@ -893,16 +1283,65 @@ fn systemctl(arguments: &[&str]) -> Result<(), String> {
     ))
 }
 
-/// Write the key, install the user service when it is missing, and wait for
-/// Spotify to accept the login. Returns the device name Spotify will show.
-pub fn link(key: &str) -> Result<String, String> {
-    let key = sanitize_key(key).ok_or("That does not look like a Soloist API key.")?;
-    let device = device_name();
-    if let Some(directory) = service_path().parent() {
-        std::fs::create_dir_all(directory)
-            .map_err(|error| format!("{}: {error}", directory.display()))?;
+fn local_binary() -> PathBuf {
+    home().join(".local/bin/soloist")
+}
+
+/// Soloist 1.4 keeps the key in its own data directory, so the service never
+/// carries it on a command line where any process listing could read it.
+fn stores_keys(binary: &Path) -> bool {
+    Command::new(binary).arg("--help").output()
+        .is_ok_and(|output| String::from_utf8_lossy(&output.stdout).contains("setup-api-key")
+            || String::from_utf8_lossy(&output.stderr).contains("setup-api-key"))
+}
+
+fn stored_key_path() -> PathBuf {
+    data_home().join("soloist/credentials/api_key")
+}
+
+/// A key is saved, in Soloist's store or a hand-written unit's environment.
+pub fn has_key() -> bool {
+    stored_key_path().is_file()
+        || std::fs::read_to_string(env_path()).is_ok_and(|env| env.contains("SOLOIST_API_KEY="))
+}
+
+fn store_key(binary: &Path, key: &str) -> Result<(), String> {
+    use std::io::Write;
+    use std::os::unix::fs::PermissionsExt;
+    let mut child = Command::new(binary).arg("setup-api-key")
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::piped())
+        .spawn().map_err(|error| format!("Could not run Soloist: {error}"))?;
+    child.stdin.take().ok_or("Soloist did not accept the key.")?
+        .write_all(key.as_bytes()).map_err(|error| format!("Could not pass the key to Soloist: {error}"))?;
+    let output = child.wait_with_output().map_err(|error| error.to_string())?;
+    if !output.status.success() {
+        return Err(format!("Soloist did not save the key: {}",
+            String::from_utf8_lossy(&output.stderr).trim()));
     }
-    if let Some(directory) = env_path().parent() {
+    let path = stored_key_path();
+    if path.is_file() {
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))
+            .map_err(|error| format!("{}: {error}", path.display()))?;
+    }
+    Ok(())
+}
+
+/// Store the key, fetch Soloist from Spotify when it is missing or too old to
+/// keep a key, install the user service when it is missing, and wait for the
+/// player to start. A unit written by hand that reads the key from the
+/// environment file keeps receiving it there.
+pub fn link(key: &str, progress: &dyn Fn(&str)) -> Result<String, String> {
+    let key = sanitize_key(key).ok_or("That does not look like a Soloist API key.")?;
+    install_updater()?;
+    let binary = local_binary();
+    if !binary.is_file() || !stores_keys(&binary) {
+        progress("Downloading Soloist from Spotify…");
+        download_soloist()?;
+    }
+    let device = device();
+    if let Some(directory) = service_path().parent() {
         std::fs::create_dir_all(directory)
             .map_err(|error| format!("{}: {error}", directory.display()))?;
     }
@@ -910,27 +1349,157 @@ pub fn link(key: &str) -> Result<String, String> {
         std::fs::write(service_path(), service_unit(&device))
             .map_err(|error| format!("{}: {error}", service_path().display()))?;
     }
-    let body = format!("SOLOIST_API_KEY={key}\n");
-    std::fs::write(env_path(), body).map_err(|error| format!("{}: {error}", env_path().display()))?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(env_path(), std::fs::Permissions::from_mode(0o600));
+    // The running player holds its data directory; the key changes between runs.
+    progress("Saving your key with Soloist…");
+    let _ = systemctl(&["stop", "soloist.service"]);
+    store_key(&binary, &key)?;
+    let environment = std::fs::read_to_string(service_path())
+        .is_ok_and(|unit| unit.contains("SOLOIST_API_KEY"));
+    // The key is the owner's alone: the file is private from the moment it exists.
+    if environment {
+        if let Some(directory) = env_path().parent() {
+            std::fs::create_dir_all(directory)
+                .map_err(|error| format!("{}: {error}", directory.display()))?;
+        }
+        use std::io::Write;
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        let path = env_path();
+        let mut file = std::fs::OpenOptions::new().write(true).create(true).truncate(true)
+            .mode(0o600).open(&path).map_err(|error| format!("{}: {error}", path.display()))?;
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))
+            .map_err(|error| format!("{}: {error}", path.display()))?;
+        file.write_all(format!("SOLOIST_API_KEY={key}\n").as_bytes())
+            .map_err(|error| format!("{}: {error}", path.display()))?;
     }
+    progress("Starting Soloist…");
     systemctl(&["daemon-reload"])?;
     systemctl(&["enable", "soloist.service"])?;
     systemctl(&["restart", "soloist.service"])?;
 
-    // Login is a network round trip, and Spotify throttles repeated pairings.
-    // Wait for it rather than reporting a failure that would clear itself.
+    // A stored session logs straight back in; a new one waits for the owner
+    // to choose this device in a Spotify app, which no wait here can do.
+    let mut running = false;
     for _ in 0..48 {
         let state = state();
         if state.logged_in {
-            return Ok(device);
+            return Ok(format!("Spotify connected as {device}"));
         }
+        running = state.running;
         std::thread::sleep(std::time::Duration::from_millis(250));
     }
-    Err("Spotify did not accept the key yet. Give it a minute, then check again.".into())
+    if running {
+        Ok(format!("Now choose “{device}” in Spotify's device list"))
+    } else {
+        Err("Soloist did not start. Check the key, then run journalctl --user -u soloist.".into())
+    }
+}
+
+/// Read one line from the terminal without echoing it: the key never appears
+/// on screen, in scrollback, or in a screen capture.
+fn read_hidden() -> io::Result<String> {
+    // SAFETY: termios is plain data; tcgetattr fills it or fails.
+    let mut saved: libc::termios = unsafe { std::mem::zeroed() };
+    let terminal = unsafe { libc::tcgetattr(0, &mut saved) } == 0;
+    if terminal {
+        let mut quiet = saved;
+        quiet.c_lflag &= !libc::ECHO;
+        quiet.c_lflag |= libc::ECHONL;
+        // SAFETY: stdin is the terminal tcgetattr just described.
+        unsafe { libc::tcsetattr(0, libc::TCSANOW, &quiet) };
+    }
+    let mut line = String::new();
+    let result = io::stdin().read_line(&mut line);
+    if terminal {
+        // SAFETY: restores the settings read above.
+        unsafe { libc::tcsetattr(0, libc::TCSANOW, &saved) };
+    }
+    result.map(|_| line)
+}
+
+fn ask(prompt: &str) -> String {
+    use std::io::Write;
+    print!("{prompt}");
+    let _ = io::stdout().flush();
+    let mut line = String::new();
+    let _ = io::stdin().read_line(&mut line);
+    line.trim().to_lowercase()
+}
+
+/// The one-time setup the panel opens in a small terminal. Spotify issues the
+/// key to each person on its own page; the key is typed here without echo and
+/// handed straight to Soloist on this computer. Nothing is sent to Ouros.
+pub fn setup_terminal() -> i32 {
+    let bold = |text: &str| format!("\x1b[1m{text}\x1b[0m");
+    let dim = |text: &str| format!("\x1b[2m{text}\x1b[0m");
+    println!("\n  {}\n  {}\n", bold("Spotify through OurEQ"),
+        dim("Your key stays on this computer. Spotify requires Premium."));
+    if has_key() {
+        match ask("  A key is already saved. [r] replace it, [u] unlink Spotify, Enter to close: ").as_str() {
+            "r" => {}
+            "u" => {
+                return match unlink() {
+                    Ok(()) => { println!("\n  Spotify unlinked. Soloist is stopped."); close_prompt(0) }
+                    Err(error) => { println!("\n  Could not unlink: {error}"); close_prompt(1) }
+                };
+            }
+            _ => return 0,
+        }
+    }
+    println!("  {} Get your own key from Spotify.", bold("1"));
+    if ask("    Press Enter to open Spotify's key page (s to skip): ") != "s" {
+        match Command::new("xdg-open").arg(KEY_PAGE).spawn() {
+            Ok(mut child) => { let _ = child.wait(); }
+            Err(_) => println!("    Open {KEY_PAGE} in your browser."),
+        }
+    }
+    println!("    Sign in, generate a key, and copy it.\n");
+    let mut key = None;
+    for _ in 0..3 {
+        print!("  {} Paste your key here (it stays hidden), then Enter: ", bold("2"));
+        let _ = std::io::Write::flush(&mut io::stdout());
+        let Ok(line) = read_hidden() else { break };
+        if line.trim().is_empty() {
+            println!("\n  Nothing was changed.");
+            return close_prompt(130);
+        }
+        match sanitize_key(&line) {
+            Some(valid) => { key = Some(valid); break; }
+            None => println!("    That does not look like a Soloist key. Copy it again from Spotify's page."),
+        }
+    }
+    let Some(key) = key else { return close_prompt(1) };
+    println!("\n  {} Setting up Soloist on this computer.", bold("3"));
+    let result = link(&key, &|step| println!("    {step}"));
+    drop(key);
+    let message = match result {
+        Ok(message) => message,
+        Err(error) => {
+            println!("\n  {error}");
+            return close_prompt(1);
+        }
+    };
+    if state().logged_in {
+        println!("\n  {message}. Play something: it comes through OurEQ.");
+        return close_prompt(0);
+    }
+    let device = device();
+    println!("\n  {} In Spotify on your phone or computer, open Devices and choose “{}”.",
+        bold("4"), bold(&device));
+    println!("    {}", dim("Any device on this network works. Waiting up to five minutes…"));
+    for _ in 0..300 {
+        if state().logged_in {
+            println!("\n  Connected. Play something: it comes through OurEQ.");
+            return close_prompt(0);
+        }
+        std::thread::sleep(Duration::from_secs(1));
+    }
+    println!("\n  Soloist is running and waiting. Choose “{device}” in Spotify whenever you are ready.");
+    close_prompt(0)
+}
+
+fn close_prompt(code: i32) -> i32 {
+    ask("\n  Press Enter to close. ");
+    code
 }
 
 /// Forget the key and stop the headless player. Playback hands back to whatever
@@ -939,14 +1508,33 @@ pub fn unlink() -> Result<(), String> {
     if env_path().exists() {
         std::fs::write(env_path(), "").map_err(|error| error.to_string())?;
     }
+    match std::fs::remove_file(stored_key_path()) {
+        Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error.to_string()),
+        _ => {}
+    }
     let _ = systemctl(&["stop", "soloist.service"]);
     let _ = systemctl(&["disable", "soloist.service"]);
     Ok(())
 }
 
+/// The monitor reconnect deadline only exists while the monitor is needed:
+/// the loop advances `next_monitor` only then. Waking on it at any other time
+/// (an active but paused receiver) means a deadline already in the past, a
+/// zero-timeout poll, and one core spinning for as long as Spotify stays paused.
+fn monitor_deadline(monitor_needed: bool, next_monitor: Instant) -> Option<Instant> {
+    monitor_needed.then_some(next_monitor)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_paused_receiver_never_wakes_on_a_stale_monitor_deadline() {
+        let stale = Instant::now() - Duration::from_secs(60);
+        assert_eq!(monitor_deadline(false, stale), None, "paused: block on the socket, not a past deadline");
+        assert_eq!(monitor_deadline(true, stale), Some(stale), "playing: the loop advances it on wake");
+    }
 
     #[test]
     fn account_replies_require_success_exact_identity_and_confirmed_state() {
@@ -1041,7 +1629,8 @@ mod tests {
         let unit = service_unit("ouros-pro");
         assert!(unit.contains("-n ouros-pro"));
         assert!(!unit.contains(" -i "), "linking must not force a source level: {unit}");
-        assert!(unit.contains("SOLOIST_API_KEY"));
+        assert!(!unit.contains("SOLOIST_API_KEY") && !unit.contains(" -k "),
+            "the key stays in Soloist's store, never on a command line: {unit}");
         assert!(unit.contains("Restart=on-failure"));
         assert!(unit.contains("WantedBy=default.target"));
     }
@@ -1055,6 +1644,7 @@ mod tests {
         directory: PathBuf,
         events: mpsc::Sender<PeerAction>,
         commands: mpsc::Receiver<String>,
+        payloads: mpsc::Receiver<Value>,
         stop: Arc<AtomicBool>,
         thread: Option<std::thread::JoinHandle<()>>,
     }
@@ -1072,6 +1662,7 @@ mod tests {
             std::fs::write(directory.join("ws.port"), listener.local_addr().unwrap().port().to_string()).unwrap();
             let (events, incoming) = mpsc::channel();
             let (outgoing, commands) = mpsc::channel();
+            let (payload_out, payloads) = mpsc::channel();
             let stop = Arc::new(AtomicBool::new(false));
             let stopped = Arc::clone(&stop);
             let thread = std::thread::spawn(move || {
@@ -1106,9 +1697,10 @@ mod tests {
                             assert_eq!(event["type"], "command");
                             let name = event["command"].as_str().unwrap();
                             assert!(matches!(name, "get_auth_state" | "get_state" | "activate"
-                                | "play" | "pause" | "skip_prev" | "skip_next"),
+                                | "play" | "pause" | "skip_prev" | "skip_next" | "seek" | "get_queue"),
                                 "unexpected command (especially volume): {name}");
                             let _ = outgoing.send(name.to_string());
+                            let _ = payload_out.send(event);
                         }
                         Ok(Message::Close(_)) => return,
                         Ok(_) => {}
@@ -1118,7 +1710,7 @@ mod tests {
                     }
                 }
             });
-            Self { directory, events, commands, stop, thread: Some(thread) }
+            Self { directory, events, commands, payloads, stop, thread: Some(thread) }
         }
 
         fn emit(&self, event: Value) {
@@ -1353,5 +1945,168 @@ mod tests {
         drop(client);
         drop(peer);
         std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn queue_failures_are_separate_from_transport_and_offline_requests_finish() {
+        let peer = Peer::new(None);
+        let directory = peer.directory.clone();
+        let client = Client::start(Some(directory.clone()));
+        peer.login(true);
+        observed(&client, |update| update.state.volume == Some(37));
+        client.refresh_queue();
+        peer.command("get_queue");
+        client.send(Transport::Play).unwrap();
+        peer.emit(serde_json::json!({"type":"error","message":"Queue is unavailable"}));
+        peer.command("play");
+        let update = observed(&client, |update|
+            update.state.queue_error.as_deref() == Some("Queue is unavailable"));
+        assert!(update.error.is_none());
+        peer.emit(serde_json::json!({"type":"error","message":"Playback refused"}));
+        observed(&client, |update| !update.pending && update.error.is_some());
+        peer.events.send(PeerAction::Close).unwrap();
+        observed(&client, |update| !update.state.running);
+        client.refresh_queue();
+        observed(&client, |update|
+            update.state.queue_error.as_deref() == Some("Spotify queue is unavailable while offline."));
+        drop(client);
+        drop(peer);
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    fn queue_event(title: &str) -> Value {
+        serde_json::json!({"type":"queue_changed", "previous":[{"item":{
+            "decorations":{"identity":{"name":"History must not appear"}}
+        }}], "upcoming":[{"item":{
+            "uri":"spotify:track:0VjIjW4GlUZAMYd2vXMi3b",
+            "decorations":{"identity":{"name":title},
+                "visual_identity":{"cover":[{"url":"https://i.scdn.co/image/queue","size":"large"}]}}
+        }}]})
+    }
+
+    #[test]
+    fn queue_parsing_distinguishes_missing_empty_and_stale_data() {
+        let mut state = State { logged_in: true, ..State::default() };
+        apply_queue(&mut state, &queue_event("Upcoming"), false);
+        assert_eq!(state.queue.iter().map(|song| song.title.as_str()).collect::<Vec<_>>(), ["Upcoming"]);
+        assert_eq!(state.queue[0].artwork(), Some("https://i.scdn.co/image/queue"));
+        apply_queue(&mut state, &serde_json::json!({"upcoming":[]}), false);
+        assert!(state.queue.is_empty() && state.queue_error.is_none());
+        apply_queue(&mut state, &serde_json::json!({"previous":[]}), false);
+        assert!(state.queue_error.is_some());
+        apply_queue(&mut state, &serde_json::json!({"upcoming":[{"item":{}}]}), false);
+        assert!(state.queue.is_empty() && state.queue_error.is_some());
+        let entry = queue_event("Repeated")["upcoming"][0].clone();
+        apply_queue(&mut state, &serde_json::json!({"upcoming":vec![entry; QUEUE_LIMIT + 1]}), false);
+        assert_eq!(state.queue.len(), QUEUE_LIMIT);
+        assert!(state.queue.iter().all(|song| song.title == "Repeated"));
+        apply_queue(&mut state, &queue_event("Stale"), true);
+        assert!(state.queue.is_empty() && state.queue_error.is_some());
+        state.logged_in = false;
+        apply_queue(&mut state, &queue_event("Offline"), false);
+        assert!(state.queue.is_empty() && state.queue_error.is_some());
+    }
+
+    #[test]
+    fn the_device_name_comes_from_the_owners_unit() {
+        let unit = "[Service]\nEnvironmentFile=%h/.config/soloist/env\n\
+            ExecStart=%h/.local/bin/soloist -n ouros-pro -k ${SOLOIST_API_KEY} -i 70\n";
+        assert_eq!(unit_device(unit).as_deref(), Some("ouros-pro"));
+        assert_eq!(unit_device("ExecStart=soloist --device-name \"Den\" -k x").as_deref(), Some("Den"));
+        assert_eq!(unit_device("ExecStart=soloist -n ${NAME} -k x"), None, "an unexpanded variable is no name");
+        assert_eq!(unit_device("ExecStart=soloist -k x"), None);
+    }
+
+    #[test]
+    fn the_updater_drop_in_quotes_and_escapes_its_path() {
+        let unit = dropin(Path::new("/home/a b/50%/soloist-update"));
+        assert!(unit.contains("ExecStartPre=-\"/home/a b/50%%/soloist-update\"\n"), "{unit}");
+        assert!(unit.starts_with("# Managed by OurEQ") && unit.contains("\n[Service]\n"));
+    }
+
+    #[test]
+    fn keys_are_refused_before_they_reach_a_service_file() {
+        assert_eq!(sanitize_key("  spak_Example0123456789\n").as_deref(), Some("spak_Example0123456789"));
+        for bad in ["short", "spak_abc def ghi jkl mno", "spak_abcdefghijklmnop\nEvil=1", "spak_abcdefghijk$HOME"] {
+            assert_eq!(sanitize_key(bad), None, "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn queue_refresh_is_explicit_and_discards_responses_after_track_changes() {
+        let peer = Peer::new(None);
+        let client = Client::start(Some(peer.directory.clone()));
+        peer.login(true);
+        observed(&client, |update| update.state.volume == Some(37));
+        assert!(peer.commands.try_recv().is_err());
+        client.refresh_queue();
+        peer.command("get_queue");
+        peer.emit(queue_event("Upcoming"));
+        observed(&client, |update| update.state.queue.first().is_some_and(|song| song.title == "Upcoming"));
+        client.refresh_queue();
+        peer.command("get_queue");
+        peer.snapshot(true, "playing", "spotify:track:0VjIjW4GlUZAMYd2vXMi3b", "Two", 38);
+        peer.emit(queue_event("Outdated"));
+        peer.emit(serde_json::json!({"type":"volume_changed","volume":39}));
+        let update = observed(&client, |update| update.state.volume == Some(39));
+        assert!(update.state.queue.is_empty() && update.state.queue_error.is_some());
+        peer.emit(serde_json::json!({"type":"context_changed","context":{
+            "decorations":{"identity":{"name":"Actual playlist"}}
+        }}));
+        observed(&client, |update| update.state.context_name.as_deref() == Some("Actual playlist"));
+        drop(client);
+        std::fs::remove_dir_all(&peer.directory).unwrap();
+        drop(peer);
+    }
+
+    #[test]
+    fn selected_track_and_restart_require_matching_observed_state() {
+        let peer = Peer::new(None);
+        let client = Client::start(Some(peer.directory.clone()));
+        peer.login(true);
+        observed(&client, |update| update.state.volume == Some(37));
+        for invalid in ["", "spotify:album:4uLU6hMCjMI75M1A2tKUQC",
+            "spotify:track:4uLU6hMCjMI75M1A2tKUQC\n", "spotify:track:short"]
+        {
+            assert!(client.play_uri(invalid).is_err());
+        }
+        assert!(!client.pending());
+        let uri = "spotify:track:0VjIjW4GlUZAMYd2vXMi3b";
+        client.play_uri(uri).unwrap();
+        peer.command("play");
+        let payload = peer.payloads.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert_eq!(payload["uri"], uri);
+        assert!(client.restart().is_err());
+        peer.emit(serde_json::json!({"type":"command_result","command":"play"}));
+        peer.command("get_state");
+        peer.snapshot(true, "playing", "spotify:track:4uLU6hMCjMI75M1A2tKUQC", "Wrong", 38);
+        let update = observed(&client, |update| update.state.volume == Some(38));
+        assert!(update.pending);
+        // Loading may finish after get_state returns: the later track event
+        // must confirm the selected identity without waiting for another poll.
+        peer.emit(serde_json::json!({"type":"track_changed","item":{
+            "uri":uri, "decorations":{"identity":{"name":"Selected"}}
+        }}));
+        observed(&client, |update| !update.pending
+            && update.state.song.as_ref().and_then(Song::uri) == Some(uri));
+        client.restart().unwrap();
+        peer.command("seek");
+        loop {
+            let payload = peer.payloads.recv_timeout(Duration::from_secs(2)).unwrap();
+            if payload["command"] == "seek" {
+                assert_eq!(payload["position_ms"], 0);
+                break;
+            }
+        }
+        peer.emit(serde_json::json!({"type":"position_sync","position":{"position_ms":0}}));
+        peer.emit(serde_json::json!({"type":"volume_changed","volume":40}));
+        assert!(observed(&client, |update| update.state.volume == Some(40)).pending);
+        peer.emit(serde_json::json!({"type":"command_result","command":"seek"}));
+        peer.command("get_state");
+        peer.emit(serde_json::json!({"type":"position_sync","position":{"position_ms":0}}));
+        observed(&client, |update| !update.pending);
+        drop(client);
+        std::fs::remove_dir_all(&peer.directory).unwrap();
+        drop(peer);
     }
 }

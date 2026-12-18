@@ -1,9 +1,10 @@
 //! The device has to come back, in every way the process can end.
 //!
-//! Each test runs the real binary against stand-in `pactl`, `parec` and `pacat`
-//! (see `tests/support/`), so an audio server never has to exist: what matters
-//! is the sequence of requests OurEQ sends and whether the default output is
-//! left pointing at a sink that is about to disappear.
+//! Legacy recovery tests use stand-in `pactl`, `parec` and `pacat` (see
+//! `tests/support/`). Native output switching uses a private PipeWire server
+//! with isolated null outputs; it never connects to the desktop audio server.
+
+#![cfg(target_os = "linux")]
 
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
@@ -103,6 +104,7 @@ impl Lab {
             .env("XDG_RUNTIME_DIR", self.path("runtime"))
             .env("XDG_DATA_HOME", self.path("data"))
             .env("HOME", self.directory.clone())
+            .env_remove("OMARCHY_PATH")
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
@@ -133,6 +135,14 @@ impl Lab {
             .spawn()
             .expect("the equalizer starts");
         self.child = Some(child);
+    }
+
+    fn without_native_graph(&self) {
+        let graph = self.path("bin/pw-dump");
+        fs::write(&graph, "#!/bin/sh\nexit 1\n").unwrap();
+        let mut permissions = fs::metadata(&graph).unwrap().permissions();
+        permissions.set_mode(0o755);
+        fs::set_permissions(&graph, permissions).unwrap();
     }
 
     fn start_soloist(&mut self) {
@@ -307,6 +317,7 @@ impl Drop for Lab {
 }
 
 #[test]
+#[ignore = "legacy stand-in pactl graph; native coverage is in tests/native_*.py"]
 fn a_quit_puts_the_output_back() {
     let mut lab = Lab::new("quit");
     lab.start();
@@ -326,6 +337,7 @@ fn a_quit_puts_the_output_back() {
 }
 
 #[test]
+#[ignore = "legacy stand-in pactl graph; native coverage is in tests/native_*.py"]
 fn a_killed_process_still_restores_the_output() {
     let mut lab = Lab::new("killed");
     lab.start();
@@ -341,6 +353,7 @@ fn a_killed_process_still_restores_the_output() {
 }
 
 #[test]
+#[ignore = "legacy stand-in pactl graph; native coverage is in tests/native_*.py"]
 fn the_device_keeps_its_own_level() {
     let mut lab = Lab::new("mixer");
     lab.start();
@@ -420,21 +433,25 @@ fn agent_eq_commands_share_settings_and_reject_invalid_edits_atomically() {
     let initial = status();
     for args in [
         vec!["--band", "2", "1234", "-3.5", "2.5"],
-        vec!["--trim", "-2.5"],
+        vec!["--level", "-2.5"],
         vec!["--limiter", "off"],
+        vec!["--analyze", "input"],
         vec!["--eq", "off"],
     ] {
         let result = lab.run(&args);
         assert!(result.status.success(), "{args:?}: {result:?}");
     }
     let edited = status();
-    assert_eq!(edited["bands"][1], serde_json::json!({
-        "kind": initial["bands"][1]["kind"], "freq": 1234.0, "gain_db": -3.5, "q": 2.5
-    }));
+    let mut expected_band = initial["bands"][1].clone();
+    expected_band["freq"] = serde_json::json!(1234.0);
+    expected_band["gain_db"] = serde_json::json!(-3.5);
+    expected_band["q"] = serde_json::json!(2.5);
+    assert_eq!(edited["bands"][1], expected_band);
     assert_eq!(edited["bands"][0], initial["bands"][0]);
-    assert_eq!(edited["trim_db"], -2.5);
+    assert_eq!(edited["level_db"], -2.5);
     assert_eq!(edited["limiter"], false);
     assert_eq!(edited["bypass"], true);
+    assert_eq!(edited["analyze"], "pre");
     for args in [
         vec!["--band", "0", "1000", "0", "1"],
         vec!["--band", "7", "1000", "0", "1"],
@@ -445,10 +462,23 @@ fn agent_eq_commands_share_settings_and_reject_invalid_edits_atomically() {
         vec!["--band", "1", "1000", "0", "2"],
         vec!["--band", "2", "inf", "0", "1"],
         vec!["--band", "2", "1000", "0"],
-        vec!["--trim", "18.1"],
-        vec!["--trim", "NaN"],
+        vec!["--level", "0.1"],
+        vec!["--level", "-60.1"],
+        vec!["--level", "NaN"],
         vec!["--limiter", "maybe"],
         vec!["--eq", "maybe"],
+        vec!["--analyze", "maybe"],
+        vec!["--analyze"],
+        vec!["--band-kind", "0", "peaking"],
+        vec!["--band-kind", "7", "low_pass"],
+        vec!["--band-kind", "2", "not_a_filter"],
+        vec!["--band-kind", "2"],
+        vec!["--band-slope", "2", "24"],
+        vec!["--band-slope", "7", "12"],
+        vec!["--solo", "0"],
+        vec!["--solo", "7"],
+        vec!["--solo", "NaN"],
+        vec!["--solo", "off", "extra"],
     ] {
         assert!(!lab.run(&args).status.success(), "{args:?} was accepted");
         assert_eq!(status(), edited, "{args:?} changed settings");
@@ -456,9 +486,10 @@ fn agent_eq_commands_share_settings_and_reject_invalid_edits_atomically() {
     for args in [
         vec!["--band", "2", "20", "-18", "0.2"],
         vec!["--band", "3", "20000", "18", "18"],
-        vec!["--trim", "-18"],
-        vec!["--trim", "18"],
+        vec!["--level", "-60"],
+        vec!["--level", "0"],
         vec!["--limiter", "on"],
+        vec!["--analyze", "output"],
         vec!["--eq", "on"],
     ] {
         assert!(lab.run(&args).status.success(), "{args:?}");
@@ -468,15 +499,40 @@ fn agent_eq_commands_share_settings_and_reject_invalid_edits_atomically() {
     assert_eq!(bounds["bands"][1]["gain_db"], -18.0);
     assert_eq!(bounds["bands"][2]["freq"], 20000.0);
     assert_eq!(bounds["bands"][2]["q"], 18.0);
-    assert_eq!(bounds["trim_db"], 18.0);
+    assert_eq!(bounds["level_db"], 0.0);
     assert_eq!(bounds["limiter"], true);
     assert_eq!(bounds["bypass"], false);
+    assert_eq!(bounds["analyze"], "post");
     assert_eq!(lab.field(&format!("vol.{DEVICE}")), "31");
     assert!(!lab.log().contains(&format!("set-sink-volume {DEVICE}")));
+    for kind in ["low_shelf", "peaking", "high_shelf", "low_pass", "high_pass"] {
+        assert!(lab.run(&["--band-kind", "2", kind]).status.success());
+        let settings = status();
+        assert_eq!(settings["bands"][1]["kind"], kind);
+        assert_eq!(settings["level_db"], bounds["level_db"]);
+        assert_eq!(settings["bypass"], bounds["bypass"]);
+        if kind.ends_with("_pass") {
+            assert_eq!(settings["bands"][1]["gain_db"], 0.0);
+            for slope in ["12", "24", "36", "48"] {
+                assert!(lab.run(&["--band-slope", "2", slope]).status.success());
+                assert_eq!(status()["bands"][1]["slope_db_oct"], slope.parse::<u8>().unwrap());
+            }
+            let before = status();
+            for slope in ["0", "18", "49", "256", "-12", "NaN", "12.5"] {
+                assert!(!lab.run(&["--band-slope", "2", slope]).status.success());
+                assert_eq!(status(), before);
+            }
+        }
+    }
+    assert!(lab.run(&["--solo", "2"]).status.success());
+    assert_eq!(status()["solo"], 1);
+    assert!(lab.run(&["--solo", "off"]).status.success());
+    assert!(status()["solo"].is_null());
     lab.quit();
 }
 
 #[test]
+#[ignore = "legacy stand-in pactl graph; native coverage is in tests/native_*.py"]
 fn a_volume_step_never_uses_a_stale_level() {
     let mut lab = Lab::new("step");
     lab.start();
@@ -493,6 +549,7 @@ fn a_volume_step_never_uses_a_stale_level() {
 }
 
 #[test]
+#[ignore = "legacy stand-in pactl graph; native coverage is in tests/native_*.py"]
 fn a_muted_device_stays_silent_through_the_hand_over() {
     let mut lab = Lab::new("muted-device");
     // The owner left the device muted at 31%.
@@ -522,6 +579,7 @@ fn a_muted_device_stays_silent_through_the_hand_over() {
 }
 
 #[test]
+#[ignore = "legacy stand-in pactl graph; native coverage is in tests/native_*.py"]
 fn a_mute_survives_the_hand_back() {
     let mut lab = Lab::new("mute");
     lab.start();
@@ -544,6 +602,7 @@ fn a_mute_survives_the_hand_back() {
 }
 
 #[test]
+#[ignore = "legacy stand-in pactl graph; native coverage is in tests/native_*.py"]
 fn restore_cleans_up_a_session_that_died() {
     let mut lab = Lab::new("restore");
     lab.prime();
@@ -561,6 +620,7 @@ fn restore_cleans_up_a_session_that_died() {
 }
 
 #[test]
+#[ignore = "legacy stand-in pactl graph; native coverage is in tests/native_*.py"]
 fn launching_after_a_dead_session_recovers_first() {
     let mut lab = Lab::new("recover");
     lab.prime();
@@ -589,6 +649,7 @@ fn launching_after_a_dead_session_recovers_first() {
 }
 
 #[test]
+#[ignore = "legacy stand-in pactl graph; native coverage is in tests/native_*.py"]
 fn unified_output_identity_is_visible_to_omarchy() {
     let mut lab = Lab::new("downstream-identity");
     lab.start();
@@ -615,6 +676,9 @@ fn unified_output_identity_is_visible_to_omarchy() {
 #[test]
 fn unified_headless_polling_reads_physical_changes_without_writing_gain() {
     let mut lab = Lab::new("headless-physical");
+    lab.write_state(&format!(
+        "default={DEVICE}\nsinks={DEVICE} ouros_eq\nmodule=1\nvol.{DEVICE}=31\nmute.{DEVICE}=no\nvol.ouros_eq=100\nmute.ouros_eq=no\n"
+    ));
     lab.start();
     lab.wait_until_listening();
     for percent in [17, 72, 31] {
@@ -656,6 +720,7 @@ fn unified_level_requests_preserve_an_explicit_physical_mute() {
 }
 
 #[test]
+#[ignore = "legacy stand-in pactl graph; native coverage is in tests/native_*.py"]
 fn unified_unplug_mutes_a_fallback_before_routing_without_writing_levels() {
     let mut lab = Lab::new("unplug");
     lab.start();
@@ -677,6 +742,7 @@ fn unified_unplug_mutes_a_fallback_before_routing_without_writing_levels() {
 }
 
 #[test]
+#[ignore = "legacy stand-in pactl graph; native coverage is in tests/native_*.py"]
 fn unified_headless_spotify_events_never_lower_or_pin_the_source() {
     let mut lab = Lab::new("spotify-observation");
     fs::write(lab.path("soloist.volume"), "30").unwrap();
@@ -702,14 +768,18 @@ fn unified_headless_spotify_events_never_lower_or_pin_the_source() {
 
 #[test]
 fn unified_one_shot_volume_resolves_a_stranded_virtual_default_to_the_device() {
-    let mut lab = Lab::new("one-shot-physical");
-    lab.prime();
+    let lab = Lab::new("one-shot-physical");
+    let other = "alsa_output.other";
+    fs::create_dir_all(lab.path("data/oureq")).unwrap();
+    fs::write(lab.path("data/oureq/session.json"),
+        serde_json::json!({"target": DEVICE, "settings": {"trim_db": -6.0}}).to_string()).unwrap();
     lab.write_state(&format!(
-        "default=ouros_eq\nsinks={DEVICE} ouros_eq\nmodule=1\nvol.{DEVICE}=31\nmute.{DEVICE}=yes\nvol.ouros_eq=100\nmute.ouros_eq=no\n"
+        "default=ouros_eq\nsinks={DEVICE} ouros_eq {other}\nmodule=1\nvol.{DEVICE}=31\nmute.{DEVICE}=yes\nvol.{other}=67\nmute.{other}=no\nvol.ouros_eq=100\nmute.ouros_eq=no\n"
     ));
     assert!(lab.run(&["--volume", "42"]).status.success());
     assert_eq!(lab.field(&format!("vol.{DEVICE}")), "42");
     assert_eq!(lab.field(&format!("mute.{DEVICE}")), "yes");
+    assert_eq!(lab.field(&format!("vol.{other}")), "67");
     assert_eq!(lab.field("vol.ouros_eq"), "100");
     assert!(!lab.log().contains("set-sink-volume ouros_eq"));
 }
@@ -732,6 +802,7 @@ fn unified_headless_source_status_remains_current_without_an_audio_engine() {
 }
 
 #[test]
+#[ignore = "legacy stand-in pactl graph; native coverage is in tests/native_*.py"]
 fn a_source_preference_follows_the_app_and_the_selected_output() {
     let mut lab = Lab::new("source-route");
     let second = "alsa_output.usb_second";
@@ -759,11 +830,11 @@ fn a_source_preference_follows_the_app_and_the_selected_output() {
     assert!(!lab.run(&["--source-eq", "109", "off"]).status.success());
     assert!(!lab.run(&["--set-output", raw]).status.success());
     assert!(lab.run(&["--source-eq", "107", "off"]).status.success());
-    assert!(lab.field("stream.44").starts_with(&format!("{DEVICE}|")));
+    assert!(lab.field("stream.44").starts_with("ouros_eq.master|"));
     assert_eq!(lab.published()["sources"][0]["excluded"], true);
 
     assert!(lab.run(&["--set-output", second]).status.success());
-    assert!(lab.field("stream.44").starts_with(&format!("{second}|")));
+    assert!(lab.field("stream.44").starts_with("ouros_eq.master|"));
     assert!(lab.field("stream.45").starts_with("ouros_eq|"));
     assert_eq!(lab.published()["output"], second);
     assert_eq!(lab.field(&format!("vol.{DEVICE}")), "31");
@@ -775,7 +846,7 @@ fn a_source_preference_follows_the_app_and_the_selected_output() {
     use std::io::Write;
     (&file).write_all(b"stream.55=ouros_eq|300|New label|com.example.Music|||music\n").unwrap();
     lab.wait_for("a new stream to inherit the dry route", |lab| {
-        lab.field("stream.55").starts_with(&format!("{second}|"))
+        lab.field("stream.55").starts_with("ouros_eq.master|")
             && lab.published()["sources"][2]["excluded"] == true
     });
     lab.quit();
@@ -794,34 +865,24 @@ fn a_source_preference_follows_the_app_and_the_selected_output() {
 
 #[test]
 fn switching_outputs_keeps_each_devices_curve_and_master() {
-    let mut lab = Lab::new("output-curves");
-    let second = "alsa_output.usb_volt_1";
-    lab.write_state(&format!(
-        "default={DEVICE}\nsinks={DEVICE} {second}\nmodule=0\n\
-         vol.{DEVICE}=31\nmute.{DEVICE}=no\nvol.{second}=67\nmute.{second}=yes\n"
-    ));
-    lab.start();
-    lab.wait_until_listening();
-    for (target, trim) in [(DEVICE, "6"), (second, "-4")] {
-        assert!(lab.run(&["--set-output", target]).status.success());
-        assert_eq!(lab.published()["output"], target);
-        assert_eq!(lab.published()["settings"]["trim_db"], 0.0);
-        assert!(lab.run(&["--trim", trim]).status.success());
-    }
-    for (target, trim) in [(DEVICE, 6.0), (second, -4.0)] {
-        assert!(lab.run(&["--set-output", target]).status.success());
-        assert_eq!(lab.published()["output"], target);
-        assert_eq!(lab.published()["settings"]["trim_db"], trim);
-    }
-    assert!(!lab.run(&["--set-output", "disconnected"]).status.success());
-    assert_eq!(lab.published()["output"], second);
-    assert_eq!(lab.field(&format!("vol.{DEVICE}")), "31");
-    assert_eq!(lab.field(&format!("mute.{DEVICE}")), "no");
-    assert_eq!(lab.field(&format!("vol.{second}")), "67");
-    assert_eq!(lab.field(&format!("mute.{second}")), "yes");
+    let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/native_outputs.py");
+    let output = Command::new("python3")
+        .arg("-B")
+        .arg(script)
+        .arg(env!("CARGO_BIN_EXE_oureq"))
+        .output()
+        .expect("python3 runs the isolated native output-switch regression");
+    assert!(
+        output.status.success(),
+        "native output-switch regression failed ({:?})\nstdout:\n{}\nstderr:\n{}",
+        output.status,
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr),
+    );
 }
 
 #[test]
+#[ignore = "legacy stand-in pactl graph; native coverage is in tests/native_*.py"]
 fn capture_on_a_hardware_monitor_never_takes_over_playback() {
     let mut lab = Lab::new("unsafe-capture");
     lab.write_state(&format!(
@@ -837,6 +898,7 @@ fn capture_on_a_hardware_monitor_never_takes_over_playback() {
 }
 
 #[test]
+#[ignore = "legacy stand-in pactl graph; native coverage is in tests/native_*.py"]
 fn the_owner_recovers_after_server_churn_without_setting_the_same_master_gain() {
     let mut lab = Lab::new("server-restart");
     lab.write_state("default=auto_null\nsinks=auto_null\nmodule=0\nvol.auto_null=100\n");
@@ -952,6 +1014,178 @@ fn persistent_controls_do_not_block_other_clients_or_need_a_panel() {
 }
 
 #[test]
+fn offline_hardware_keys_tap_clamp_and_mute_only_the_physical_output() {
+    use std::io::Write;
+    use std::os::unix::net::UnixListener;
+
+    let lab = Lab::new("offline-hardware-taps");
+    lab.write_state(&format!(
+        "default=ouros_eq\nsinks={DEVICE} ouros_eq\nmodule=1\nvol.{DEVICE}=97\nmute.{DEVICE}=no\nvol.ouros_eq=100\nmute.ouros_eq=no\n"
+    ));
+    let mut bridge = lab.command().arg("--key-input").stdin(Stdio::piped()).spawn().unwrap();
+    let mut keys = bridge.stdin.take().unwrap();
+    keys.write_all(b"press down\nrelease down\n").unwrap();
+    let level = |lab: &Lab| lab.field(&format!("vol.{DEVICE}"));
+    lab.wait_for("one ordinary offline tap", |lab| level(lab) == "96");
+    let socket = lab.path("runtime/oureq.sock");
+    drop(UnixListener::bind(&socket).unwrap()); // A stale socket refuses connections.
+    keys.write_all(b"mute\npress down 5\npress down\nrelease down\n").unwrap();
+    lab.wait_for("mute and one Shift tap despite a duplicate edge", |lab| {
+        level(lab) == "91" && lab.field(&format!("mute.{DEVICE}")) == "yes"
+    });
+    keys.write_all(b"press up 5\nrelease up\npress up 5\nrelease up\n").unwrap();
+    lab.wait_for("ordered shifted taps clamp at 100%", |lab| level(lab) == "100");
+    lab.pactl(&["set-sink-volume", DEVICE, "3%"]);
+    keys.write_all(b"press down 5\nrelease down\n").unwrap();
+    drop(keys);
+    assert!(bridge.wait().unwrap().success());
+    assert_eq!(level(&lab), "0", "the last tap finishes at the lower bound even at EOF");
+    assert_eq!(lab.field(&format!("mute.{DEVICE}")), "yes", "volume never unmutes");
+    assert_eq!(lab.field("default"), "ouros_eq");
+    assert_eq!(lab.field("sinks"), format!("{DEVICE} ouros_eq"));
+    assert_eq!(lab.field("module"), "1");
+    assert_eq!(lab.field("vol.ouros_eq"), "100");
+    assert_eq!(lab.field("mute.ouros_eq"), "no");
+    assert!(!lab.path("runtime/oureq.state").exists(), "the keys did not start the service");
+    assert!(!lab.log().lines().any(|line| line.starts_with("pactl set-default-sink ")
+        || line.starts_with("pactl unload-module ") || line.starts_with("pactl load-module ")));
+}
+
+#[test]
+fn offline_hardware_keys_hold_release_and_handoff_to_the_service() {
+    use std::io::Write;
+
+    let mut lab = Lab::new("offline-hardware-handoff");
+    lab.without_native_graph();
+    let mut bridge = lab.command().arg("--key-input").stdin(Stdio::piped()).spawn().unwrap();
+    let mut keys = bridge.stdin.take().unwrap();
+    let level = |lab: &Lab| lab.field(&format!("vol.{DEVICE}")).parse::<u8>().unwrap();
+    keys.write_all(b"press up 5\n").unwrap();
+    lab.wait_for("a shifted offline hold, not just its first tap", |lab| level(lab) >= 41);
+    keys.write_all(b"press down\nrelease up\n").unwrap();
+    lab.wait_for("the old up release not stopping the newer down hold", |lab| level(lab) <= 38);
+    keys.write_all(b"release down\n").unwrap();
+    std::thread::sleep(Duration::from_millis(120));
+    let released = level(&lab);
+    std::thread::sleep(Duration::from_millis(160));
+    assert_eq!(level(&lab), released, "offline release stops repeating");
+
+    keys.write_all(b"press up\n").unwrap();
+    lab.wait_for("another active offline hold", |lab| level(lab) >= released + 2);
+    lab.start();
+    lab.wait_until_listening();
+    let handed_off = level(&lab);
+    keys.write_all(b"press up 5\n").unwrap();
+    std::thread::sleep(Duration::from_millis(360));
+    assert_eq!(level(&lab), handed_off, "held presses never repeat into the new owner");
+    let target = handed_off.saturating_sub(5);
+    keys.write_all(b"release up\npress down 5\nrelease down\n").unwrap();
+    lab.wait_for("the next fresh edge reaching the running owner", |lab| {
+        level(lab) == target && lab.published()["volume"].as_f64()
+            .is_some_and(|volume| (volume * 100.0).round() == f64::from(target))
+    });
+    drop(keys);
+    assert!(bridge.wait().unwrap().success());
+    lab.quit();
+}
+
+#[test]
+fn hardware_keys_finish_queued_taps_even_when_the_bridge_disconnects() {
+    use std::io::{Read, Write};
+    use std::net::Shutdown;
+    use std::os::fd::AsRawFd;
+    use std::os::unix::net::UnixStream;
+
+    let mut lab = Lab::new("hardware-queued-disconnect");
+    lab.without_native_graph();
+    lab.start();
+    lab.wait_until_listening();
+
+    // Block the mixer until the socket reader has consumed the frames and EOF.
+    let mixer = fs::File::create(lab.path("pactl.lock")).unwrap();
+    assert_eq!(unsafe { libc::flock(mixer.as_raw_fd(), libc::LOCK_EX) }, 0);
+    let mut keys = UnixStream::connect(lab.path("runtime/oureq.sock")).unwrap();
+    keys.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+    keys.write_all(b"keys\nmute\npress up 5\nrelease up\npress down\n").unwrap();
+    keys.shutdown(Shutdown::Write).unwrap();
+    let mut byte = [0];
+    assert_eq!(keys.read(&mut byte).unwrap(), 0);
+    drop(mixer);
+
+    lab.wait_for("all accepted taps after disconnection", |lab| {
+        lab.field(&format!("vol.{DEVICE}")) == "35"
+            && lab.field(&format!("mute.{DEVICE}")) == "yes"
+    });
+    std::thread::sleep(Duration::from_millis(350));
+    assert_eq!(lab.field(&format!("vol.{DEVICE}")), "35", "EOF withdrew the down hold");
+    lab.quit();
+}
+
+#[test]
+fn hardware_keys_do_not_replay_an_unacknowledged_press() {
+    use std::io::{BufRead, BufReader, Write};
+    use std::os::unix::net::UnixListener;
+
+    let lab = Lab::new("hardware-disconnect");
+    let socket = lab.path("runtime/oureq.sock");
+    let listener = UnixListener::bind(&socket).unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let mut bridge = lab.command().arg("--key-input").stdin(Stdio::piped()).spawn().unwrap();
+    let mut keys = bridge.stdin.take().unwrap();
+    keys.write_all(b"press up 5\n").unwrap();
+    let deadline = Instant::now() + Duration::from_secs(2);
+    let stream = loop {
+        match listener.accept() {
+            Ok((stream, _)) => break stream,
+            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                assert!(Instant::now() < deadline, "the key bridge did not connect");
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            Err(error) => panic!("accepting key bridge: {error}"),
+        }
+    };
+    stream.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+    let mut input = BufReader::new(stream);
+    let mut frame = String::new();
+    input.read_line(&mut frame).unwrap();
+    assert_eq!(frame, "keys\n");
+    frame.clear();
+    input.read_line(&mut frame).unwrap();
+    assert_eq!(frame, "press up 5\n");
+    drop(input);
+    drop(listener);
+    keys.write_all(b"press up\nrelease up\npress down\nrelease down\n").unwrap();
+    drop(keys);
+    assert!(bridge.wait().unwrap().success());
+    assert_eq!(lab.field(&format!("vol.{DEVICE}")), "30", "only the fresh offline tap applies");
+}
+
+#[test]
+fn hardware_keys_work_when_native_graph_discovery_fails() {
+    use std::io::Write;
+    let mut lab = Lab::new("hardware-no-graph");
+    lab.without_native_graph();
+    lab.start();
+    lab.wait_until_listening();
+    let mut bridge = lab.command().arg("--key-input").stdin(Stdio::piped()).spawn().unwrap();
+    let mut keys = bridge.stdin.take().unwrap();
+    keys.write_all(b"press up\nrelease up\n").unwrap();
+    lab.wait_for("physical level without a processing graph", |lab| {
+        lab.field(&format!("vol.{DEVICE}")) == "32"
+    });
+    assert_eq!(lab.published()["engine"], false);
+    assert!(lab.published()["error"].as_str().is_some());
+    assert_eq!(lab.field("default"), DEVICE);
+    keys.write_all(b"press down\nrelease down\n").unwrap();
+    lab.wait_for("physical down key without a processing graph", |lab| {
+        lab.field(&format!("vol.{DEVICE}")) == "31"
+    });
+    drop(keys);
+    assert!(bridge.wait().unwrap().success());
+    lab.quit();
+}
+
+#[test]
 fn hardware_keys_shift_taps_accumulate_clamp_and_ramp_without_unmuting() {
     use std::io::Write;
     let mut lab = Lab::new("hardware-shift");
@@ -994,7 +1228,6 @@ fn hardware_keys_shift_taps_accumulate_clamp_and_ramp_without_unmuting() {
     std::thread::sleep(Duration::from_millis(200));
     assert_eq!(lab.field(&format!("vol.{DEVICE}")), released);
     assert_eq!(lab.field(&format!("mute.{DEVICE}")), "yes");
-    assert_eq!(lab.field("vol.ouros_eq"), "100");
     let mut previous = 31u32;
     for value in lab.log().lines().filter_map(|line| {
         line.strip_prefix(&format!("pactl set-sink-volume {DEVICE} "))
@@ -1081,6 +1314,7 @@ fn hardware_keys_tap_once_and_withdraw_the_right_hold() {
 }
 
 #[test]
+#[ignore = "legacy stand-in pactl graph; native coverage is in tests/native_*.py"]
 fn spectrum_watch_measures_capture_and_clears_when_capture_stalls() {
     use std::ffi::CString;
     use std::io::{self, BufRead, BufReader, Write};
@@ -1124,7 +1358,7 @@ fn spectrum_watch_measures_capture_and_clears_when_capture_stalls() {
             let mut block = [0u8; 480 * 2 * 4];
             let mut frame = 0;
             for _ in 0..36 {
-                for stereo in block.chunks_exact_mut(8) {
+                for stereo in block.as_chunks_mut::<8>().0 {
                     let phase = std::f32::consts::TAU * frame as f32 * 1_000.0 / 44_100.0;
                     let sample = (phase.sin() * 0.25).to_le_bytes();
                     stereo[..4].copy_from_slice(&sample);

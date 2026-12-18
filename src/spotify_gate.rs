@@ -1,4 +1,4 @@
-//! Cut Soloist at its own playback node, after OurEQ's queued PCM.
+//! Stop queued Soloist input without cutting native effect tails.
 
 use crate::soloist::Transport;
 use serde::{Deserialize, Serialize};
@@ -24,6 +24,17 @@ static RESUME_EPOCH: AtomicU64 = AtomicU64::new(0);
 pub(crate) fn resumed() { RESUME_EPOCH.fetch_add(1, Ordering::Relaxed); }
 pub(crate) fn resume_epoch() -> u64 { RESUME_EPOCH.load(Ordering::Relaxed) }
 
+// A serial-scoped cut cannot mute a replacement filter after an output change.
+static NATIVE_CUT: AtomicU64 = AtomicU64::new(0);
+
+pub(crate) fn native_muted(serial: u64) -> bool {
+    serial != 0 && NATIVE_CUT.load(Ordering::Relaxed) == serial
+}
+
+pub(crate) fn is_gated() -> bool {
+    NATIVE_CUT.load(Ordering::Relaxed) != 0
+}
+
 #[derive(Clone, Copy, Deserialize, Serialize)]
 struct Node {
     id: u32,
@@ -33,6 +44,8 @@ struct Node {
     volume: f32,
     #[serde(default)]
     output: bool,
+    #[serde(default)]
+    native: bool,
 }
 
 fn journal() -> PathBuf {
@@ -125,27 +138,34 @@ fn find_node(graph: &[impl std::borrow::Borrow<Value>], pid: Option<u32>, serial
     let name = if output { crate::audio::SPOTIFY_OUTPUT } else { "spotify" };
     let mut eligible = graph.clone().filter_map(|item| {
         let props = item.pointer("/info/props")?;
-        if item["type"] != "PipeWire:Interface:Node"
-            || props["media.class"] != "Stream/Output/Audio" || props["node.name"] != name
+        let native = output && props["media.class"] == "Audio/Filter";
+        if item["type"] != "PipeWire:Interface:Node" || props["node.name"] != name
+            || (!native && props["media.class"] != "Stream/Output/Audio")
         { return None; }
         let object_serial = props["object.serial"].as_u64()?;
         if serial.is_some_and(|serial| serial != object_serial) { return None; }
-        let pid_observed = if output {
+        let client_pid = || graph.clone().find(|client| client["type"] == "PipeWire:Interface:Client"
+            && client["id"] == props["client.id"])?
+            .pointer("/info/props/pipewire.sec.pid")?.as_u64()?.try_into().ok();
+        let pid_observed = if output && !native {
             if props["application.id"] != "md.ouros.oureq"
                 || props["application.process.binary"] != "pacat" { return None; }
             props["application.process.id"].as_u64()?.try_into().ok()?
         } else {
-            let client = graph.clone().find(|client| client["type"] == "PipeWire:Interface:Client"
-                && client["id"] == props["client.id"])?;
-            client.pointer("/info/props/pipewire.sec.pid")?.as_u64()?.try_into().ok()?
+            let owner = client_pid()?;
+            if native && (props["application.id"] != "md.ouros.oureq" || owner != std::process::id()) {
+                return None;
+            }
+            owner
         };
         if pid.is_some_and(|pid| pid != pid_observed) { return None; }
-        let volume = item.pointer("/info/params/Props/0/volume")?.as_f64()? as f32;
+        let volume = if native { if native_muted(object_serial) { 0.0 } else { 1.0 } }
+            else { item.pointer("/info/params/Props/0/volume")?.as_f64()? as f32 };
         if !volume.is_finite() || volume < 0.0 { return None; }
         Some(Node {
             id: item["id"].as_u64()?.try_into().ok()?,
             serial: object_serial,
-            cookie, pid: pid_observed, volume, output,
+            cookie, pid: pid_observed, volume, output, native,
         })
     });
     let node = eligible.next()?;
@@ -170,6 +190,14 @@ pub(crate) fn source_serial() -> Option<u64> {
 }
 
 fn ramp(node: Node, volume: f32) -> bool {
+    if node.native {
+        if volume == 0.0 {
+            NATIVE_CUT.store(node.serial, Ordering::Relaxed);
+        } else {
+            let _ = NATIVE_CUT.compare_exchange(node.serial, 0, Ordering::Relaxed, Ordering::Relaxed);
+        }
+        return true;
+    }
     // This is the adapter's scalar, independent of the user's channel gain
     // and mute. PipeWire applies the ramp within its audio processing.
     let fade_ms = if volume == 0.0 { 5 } else { 12 };
@@ -179,6 +207,11 @@ fn ramp(node: Node, volume: f32) -> bool {
 }
 
 fn restore(path: &Path, node: Node, monitor: Option<&Monitor>) -> bool {
+    if node.native {
+        ramp(node, node.volume);
+        let _ = fs::remove_file(path);
+        return true;
+    }
     let same_node = |current: Node| current.id == node.id && current.serial == node.serial
         && current.cookie == node.cookie && current.pid == node.pid;
     if monitor.and_then(Monitor::output).is_some_and(|current| {
@@ -221,13 +254,17 @@ impl Gate {
         let path = journal();
         // If a previous restore could not reach PipeWire, do not overwrite it.
         if path.exists() { return None; }
-        let node = monitor.and_then(Monitor::output).filter(|node| node.volume > 0.0).or_else(|| {
-            let pid = crate::soloist::receiver_pid(directory)?;
-            let graph = graph()?;
-            let source = find_node(&graph, Some(pid), None, false)?;
-            Some(output_node(&graph, source).unwrap_or(source))
-        })?;
-        if node.volume <= 0.0 { return None; }
+        // Only gate our own post-sink output stage. Never mutate Soloist's input stream.
+        let node = monitor
+            .and_then(Monitor::output)
+            .filter(|node| node.output && node.volume > 0.0)
+            .or_else(|| {
+                let pid = crate::soloist::receiver_pid(directory)?;
+                let graph = graph()?;
+                let source = find_node(&graph, Some(pid), None, false)?;
+                output_node(&graph, source)
+            })?;
+        if !node.output || node.volume <= 0.0 { return None; }
         let temporary = path.with_file_name("oureq.spotify-gate.tmp");
         fs::write(&temporary, serde_json::to_vec(&node).ok()?).ok()?;
         fs::rename(&temporary, &path).ok()?;
@@ -250,8 +287,8 @@ impl Gate {
         } else if playing && pending.is_none() {
             Some(if self.node.output { now.max(self.drain) } else { now })
         } else if pending.is_none() {
-            // The dedicated final node stays quiet for the paused track, even
-            // when its queued PCM arrives after Spotify confirms the pause.
+            // Keep queued source PCM blocked after Spotify confirms pause.
+            // The native gate precedes effects so their existing tails decay.
             (!self.node.output).then_some(self.settle)
         } else {
             Some(self.expires)
@@ -297,8 +334,19 @@ mod tests {
     }
 
     #[test]
+    fn output_cut_never_falls_back_to_soloist_input_stream() {
+        let source = Node { id: 10, serial: 100, cookie: 42, pid: 7, volume: 1.0, output: false, native: false };
+        let graph = vec![
+            json!({"type":"PipeWire:Interface:Core","info":{"cookie":42}}),
+            json!({"type":"PipeWire:Interface:Node","id":20,"info":{"props":{"node.name":"ouros_eq.spotify"}}}),
+            json!({"type":"PipeWire:Interface:Link","info":{"input-node-id":20,"output-node-id":10}}),
+        ];
+        assert!(output_node(&graph, source).is_none(), "missing output filter must not gate Soloist input");
+    }
+
+    #[test]
     fn output_cut_requires_the_dedicated_sink_to_carry_only_soloist() {
-        let source = Node { id: 10, serial: 100, cookie: 42, pid: 7, volume: 1.0, output: false };
+        let source = Node { id: 10, serial: 100, cookie: 42, pid: 7, volume: 1.0, output: false, native: false };
         let mut graph = vec![
             json!({"type":"PipeWire:Interface:Core","info":{"cookie":42}}),
             json!({"type":"PipeWire:Interface:Node","id":20,"info":{"props":{"node.name":"ouros_eq.spotify"}}}),
@@ -318,7 +366,7 @@ mod tests {
     fn queued_output_stays_cut_until_playback_resumes_or_disconnects() {
         let now = Instant::now();
         let gate = Gate {
-            node: Node { id: 0, serial: 0, cookie: 0, pid: 0, volume: 1.0, output: true },
+            node: Node { id: 0, serial: 0, cookie: 42, pid: 7, volume: 1.0, output: true, native: false },
             drain: now + DRAIN, settle: now + SETTLE, expires: now + MAX_HOLD,
             retry: None, armed: false,
         };

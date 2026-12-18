@@ -1,22 +1,21 @@
 //! The audio side of OurEQ.
 //!
-//! The private sink and its monitor form a single wet path to the system
-//! output. Excluded sources go straight to that same output. Neither route
-//! owns a hardware gain; the device is the one master.
+//! EQ and Spotify branches meet in a private summing sink. Excluded sources
+//! skip the texture but join that same bus. One final Level and linked limiter
+//! feed the physical output without changing its gain or mute.
 //!
-//! Folding the panel does not touch any of this: the thread and the children
-//! keep running, so the shape stays in the signal while the panel is up.
+//! Folding the panel leaves the realtime PipeWire paths alone.
 
 use crate::dsp::{Analysis, Analyzer, BAND_BINS, EqProcessor, EqSettings, FLOOR_DB};
+use crate::native_graph::{Filter, Graph};
+#[path = "native_render.rs"]
+mod native_render;
+use native_render::{Render, Stage};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
-use std::io::{BufReader, Read, Write};
-use std::os::fd::{AsRawFd, OwnedFd};
-use std::os::unix::net::UnixStream;
-use std::os::unix::process::CommandExt;
 use std::path::PathBuf;
-use std::process::{Child, Command, Stdio};
+use std::process::Command;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -28,32 +27,24 @@ pub const SINK: &str = "ouros_eq";
 pub const DEFAULT_RATE: u32 = 48_000;
 pub const DEFAULT_CHANNELS: usize = 2;
 const DESCRIPTION: &str = "OurEQ";
-const MONITOR: &str = "ouros_eq.monitor";
-const CAPTURE_NODE: &str = "ouros_eq.capture";
 const PLAYBACK_NODE: &str = "ouros_eq.output";
 pub(crate) const SPOTIFY_SINK: &str = "ouros_eq.spotify";
-const SPOTIFY_MONITOR: &str = "ouros_eq.spotify.monitor";
-const SPOTIFY_CAPTURE: &str = "ouros_eq.spotify.capture";
 pub(crate) const SPOTIFY_OUTPUT: &str = "ouros_eq.spotify.output";
+pub(crate) const MASTER_SINK: &str = "ouros_eq.master";
+const MASTER_OUTPUT: &str = "ouros_eq.master.output";
+const HANDOFF_SINK: &str = "ouros_eq.handoff";
 
 #[derive(Clone, Copy)]
 struct Route {
     sink: &'static str,
-    monitor: &'static str,
-    capture: &'static str,
     playback: &'static str,
 }
 
-const MIX: Route = Route { sink: SINK, monitor: MONITOR, capture: CAPTURE_NODE, playback: PLAYBACK_NODE };
-const MUSIC: Route = Route {
-    sink: SPOTIFY_SINK, monitor: SPOTIFY_MONITOR, capture: SPOTIFY_CAPTURE, playback: SPOTIFY_OUTPUT,
-};
+const MIX: Route = Route { sink: SINK, playback: PLAYBACK_NODE };
+const MUSIC: Route = Route { sink: SPOTIFY_SINK, playback: SPOTIFY_OUTPUT };
+const MASTER: Route = Route { sink: MASTER_SINK, playback: MASTER_OUTPUT };
+const HANDOFF: Route = Route { sink: HANDOFF_SINK, playback: "" };
 const APP_ID: &str = "md.ouros.oureq";
-const CAPTURE_LATENCY_MS: u32 = 8;
-const PLAYBACK_LATENCY_MS: u32 = 12;
-const BLOCK_MS: usize = 4;
-// Independent of block size: normal scheduler jitter is not a dropout.
-const STALL_BUDGET: Duration = Duration::from_millis(40);
 /// The UI reads a fresh analyzer and meter frame at about 60 Hz; without this
 /// the panel would draw the same spectrum twice or three times.
 const PUBLISH: Duration = Duration::from_millis(12);
@@ -115,6 +106,61 @@ impl Default for Frame {
             signal_at: None,
         }
     }
+}
+
+
+/// Explicit stateful view of OurEQ's output-only gain-staging chain.
+/// Inputs (including Soloist) remain untouched at their source; processing
+/// happens strictly in the output chain and physical level stays device-owned.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct AudioChain {
+    pub input: InputStage,
+    pub music_gate: GateStage,
+    pub eq: EqStage,
+    pub master: MasterStage,
+    pub output: OutputStage,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct InputStage {
+    pub soloist_untouched: bool,
+    pub wet_sources: usize,
+    pub dry_sources: usize,
+    pub rate: u32,
+    pub channels: usize,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct GateStage {
+    pub connected: bool,
+    pub gated: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct EqStage {
+    pub active: bool,
+    pub bypassed: bool,
+    pub solo_band: Option<usize>,
+    pub reverb_mix: f32,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct MasterStage {
+    pub trim_db: f32,
+    pub limiter: bool,
+    pub limiting_db: f32,
+    pub peak: f32,
+    pub clipping: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct OutputStage {
+    pub sink: Option<String>,
+    pub rate: u32,
+    pub channels: usize,
+    pub volume: f32,
+    pub muted: bool,
+    pub owner: &'static str,
 }
 
 pub struct Session {
@@ -327,7 +373,7 @@ fn mixing_available() -> bool {
 ///
 /// The engine and panel address the physical output. The private equalizer
 /// sink is routing only; it must never become a second volume authority.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Mixer {
     sink: String,
 }
@@ -339,12 +385,12 @@ impl Mixer {
 
     pub fn default_sink() -> Option<Self> {
         let sink = default_sink()?;
-        let live = sinks();
-        physical_output(&sink).then_some(sink)
-            .filter(|name| live.contains(name))
-            .or_else(|| load_session().map(|session| session.target)
-                .filter(|name| physical_output(name) && live.contains(name)))
-            .or_else(|| live.into_iter().find(|name| physical_output(name)))
+        let outputs = OutputSink::read().ok()?;
+        let available = |name: &str| outputs.iter().any(|output| output.name == name && output.available());
+        available(&sink).then_some(sink)
+            .or_else(|| load_session().map(|session| session.target).filter(|name| available(name)))
+            .or_else(|| outputs.into_iter().filter(OutputSink::available).max_by_key(OutputSink::priority)
+                .map(|output| output.name))
             .map(Self::named)
     }
 
@@ -525,7 +571,15 @@ fn device_format(name: &str) -> Option<OutputFormat> {
     None
 }
 
-fn install_sink(route: Route, format: OutputFormat) -> Result<(), String> {
+fn device_channel_map(name: &str) -> Result<String, String> {
+    let sinks: Vec<serde_json::Value> = serde_json::from_str(&pactl(&["--format=json", "list", "sinks"])?)
+        .map_err(|error| error.to_string())?;
+    sinks.into_iter().find(|sink| sink["name"] == name)
+        .and_then(|sink| sink["channel_map"].as_str().map(str::to_owned))
+        .ok_or_else(|| "The selected output did not report its channel map.".into())
+}
+
+fn install_sink(route: Route, format: OutputFormat, channel_map: &str) -> Result<(), String> {
     if sinks_with_index()?.contains_key(route.sink) {
         return Ok(());
     }
@@ -533,10 +587,14 @@ fn install_sink(route: Route, format: OutputFormat) -> Result<(), String> {
         "load-module",
         "module-null-sink",
         &format!("sink_name={}", route.sink),
-        &format!("sink_properties=device.description={}", if route.sink == SINK { DESCRIPTION } else { "OurEQ-Spotify" }),
+        &format!("sink_properties=device.description={}", match route.sink {
+            SINK => DESCRIPTION, MASTER_SINK => "OurEQ-Master",
+            HANDOFF_SINK => "OurEQ-Handoff", _ => "OurEQ-Spotify",
+        }),
         "format=float32le",
         &format!("rate={}", format.rate),
         &format!("channels={}", format.channels),
+        &format!("channel_map={channel_map}"),
     ])?;
     for _ in 0..40 {
         if sinks_with_index()?.contains_key(route.sink) {
@@ -573,10 +631,48 @@ fn physical_output(name: &str) -> bool {
 }
 
 #[derive(Deserialize)]
+struct SinkPort {
+    availability: String,
+}
+
+#[derive(Deserialize)]
+struct OutputSink {
+    name: String,
+    index: u32,
+    description: Option<String>,
+    sample_specification: Option<String>,
+    #[serde(default)]
+    ports: Vec<SinkPort>,
+    #[serde(default)]
+    properties: SinkProperties,
+}
+
+#[derive(Default, Deserialize)]
+struct SinkProperties {
+    #[serde(rename = "priority.session")]
+    priority: Option<String>,
+}
+
+impl OutputSink {
+    fn read() -> Result<Vec<Self>, String> {
+        serde_json::from_str(&pactl(&["--format=json", "list", "sinks"])?)
+            .map_err(|error| error.to_string())
+    }
+
+    fn available(&self) -> bool {
+        physical_output(&self.name)
+            && (self.ports.is_empty() || self.ports.iter().any(|port| port.availability != "not available"))
+    }
+
+    fn priority(&self) -> (i32, u32) {
+        (self.properties.priority.as_deref().and_then(|value| value.parse().ok()).unwrap_or(0), self.index)
+    }
+}
+
+#[derive(Deserialize)]
 struct Stream {
     index: u32,
     sink: Option<u32>,
-    source: Option<u32>,
     #[serde(default)]
     properties: BTreeMap<String, String>,
 }
@@ -591,13 +687,6 @@ impl Stream {
         self.properties.get(key).map(String::as_str).filter(|value| !value.is_empty())
     }
 
-    fn at(&self, endpoint: Option<u32>, expected: u32) -> Link {
-        match endpoint {
-            None | Some(u32::MAX) => Link::Pending,
-            Some(actual) if actual == expected => Link::Ready,
-            Some(_) => Link::Wrong,
-        }
-    }
 
     fn display_name(&self) -> Option<&str> {
         self.prop("application.name")
@@ -646,12 +735,6 @@ impl Stream {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Link {
-    Pending,
-    Ready,
-    Wrong,
-}
 
 #[derive(Serialize)]
 pub struct Source {
@@ -677,12 +760,14 @@ fn save_exclusions(exclusions: &BTreeSet<String>) -> Result<(), String> {
 pub struct AudioEngine {
     target: String,
     output: Option<String>,
+    available_outputs: BTreeSet<String>,
     shared: Arc<Mutex<(u64, EqSettings)>>,
     revision: Arc<AtomicU64>,
     frame: Arc<Mutex<Frame>>,
-    music_frame: Arc<Mutex<Frame>>,
+    master_silent: Arc<AtomicBool>,
     pipeline: Option<Pipeline>,
     music: Option<Pipeline>,
+    master: Option<Pipeline>,
     spotify_serial: Option<u64>,
     exclusions: BTreeSet<String>,
     sources: Vec<Source>,
@@ -698,188 +783,8 @@ pub struct AudioEngine {
 }
 
 struct Pipeline {
-    route: Route,
-    capture: Child,
-    playback: Child,
-    pcm: Option<(UnixStream, UnixStream)>,
-    stop: Arc<AtomicBool>,
-    renderer: Option<std::thread::JoinHandle<()>>,
-    monitor: u32,
+    filter: Filter<Render>,
     output: u32,
-}
-
-impl Pipeline {
-    fn linked(streams: &[Stream], node: &str, expected: u32, capture: bool) -> Link {
-        streams.iter()
-            .find(|stream| stream.prop("node.name") == Some(node)
-                && stream.prop("application.id") == Some(APP_ID))
-            .map_or(Link::Pending, |stream| {
-                stream.at(if capture { stream.source } else { stream.sink }, expected)
-            })
-    }
-
-    fn links(&self, inputs: &[Stream]) -> Result<(Link, Link), String> {
-        let captures = Stream::read("source-outputs")?;
-        Ok((
-            Self::linked(&captures, self.route.capture, self.monitor, true),
-            Self::linked(inputs, self.route.playback, self.output, false),
-        ))
-    }
-}
-
-impl Drop for Pipeline {
-    fn drop(&mut self) {
-        self.stop.store(true, Ordering::Relaxed);
-        let _ = self.playback.kill();
-        let _ = self.capture.kill();
-        let _ = self.playback.wait();
-        let _ = self.capture.wait();
-        if let Some(renderer) = self.renderer.take() {
-            let _ = renderer.join();
-        }
-    }
-}
-
-fn audio_child(binary: &str, node: &str, device: &str, format: OutputFormat) -> Command {
-    let mut command = Command::new(binary);
-    let latency = if binary == "parec" { CAPTURE_LATENCY_MS } else { PLAYBACK_LATENCY_MS };
-    command.args([
-        &format!("--property=node.name={node}"),
-        &format!("--property=application.id={APP_ID}"),
-        "--property=application.name=OurEQ",
-        "--property=node.dont-reconnect=true",
-        "--property=node.dont-move=true",
-        "--property=node.dont-fallback=true",
-        "--property=state.restore-target=false",
-        "--property=state.restore-props=false",
-        "--volume=65536",
-        &format!("--device={device}"),
-        "--format=float32le",
-        &format!("--rate={}", format.rate),
-        &format!("--channels={}", format.channels),
-        &format!("--latency-msec={latency}"),
-        "--raw",
-    ]).stderr(Stdio::null());
-    let owner = std::process::id() as libc::pid_t;
-    // Do not leave a capture or playback client around after a hard kill.
-    // Check the owner after registering, to cover a death during fork/exec.
-    unsafe {
-        command.pre_exec(move || {
-            if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL) != 0 {
-                return Err(std::io::Error::last_os_error());
-            }
-            if libc::getppid() != owner {
-                return Err(std::io::Error::from_raw_os_error(libc::ESRCH));
-            }
-            Ok(())
-        });
-    }
-    command
-}
-
-fn block_frames(format: OutputFormat) -> usize {
-    format.rate as usize * BLOCK_MS / 1000
-}
-
-fn pcm_handoff(format: OutputFormat) -> std::io::Result<(UnixStream, UnixStream)> {
-    let (send, receive) = UnixStream::pair()?;
-    // Bound the userspace bridge by audio time. A single Asahi pipe page
-    // alone can queue over 40 ms of 48 kHz stereo PCM.
-    let bytes = (block_frames(format) * format.channels * size_of::<f32>()) as libc::c_int;
-    // SAFETY: send is live and bytes is an initialized socket option.
-    if unsafe { libc::setsockopt(send.as_raw_fd(), libc::SOL_SOCKET, libc::SO_SNDBUF,
-        (&bytes as *const libc::c_int).cast(), size_of::<libc::c_int>() as libc::socklen_t) } < 0
-    {
-        return Err(std::io::Error::last_os_error());
-    }
-    Ok((send, receive))
-}
-
-fn spawn_pipeline(route: Route, target: &str, output: u32, format: OutputFormat) -> Result<Pipeline, String> {
-    let monitor = *short_devices("sources")?.get(route.monitor)
-        .ok_or("The OurEQ capture monitor did not appear.")?;
-    let (capture_send, capture_recv) = pcm_handoff(format)
-        .map_err(|error| format!("capture buffer: {error}"))?;
-    let (playback_send, playback_recv) = pcm_handoff(format)
-        .map_err(|error| format!("playback buffer: {error}"))?;
-    let mut capture = audio_child("parec", route.capture, route.monitor, format)
-        .stdout(Stdio::from(OwnedFd::from(capture_send)))
-        .spawn()
-        .map_err(|error| format!("start OurEQ capture: {error}"))?;
-    let playback = match audio_child("pacat", route.playback, target, format)
-        .arg("--playback")
-        .stdin(Stdio::from(OwnedFd::from(playback_recv)))
-        .spawn()
-    {
-        Ok(playback) => playback,
-        Err(error) => {
-            let _ = capture.kill();
-            let _ = capture.wait();
-            return Err(format!("start OurEQ playback: {error}"));
-        }
-    };
-    let mut pipeline = Pipeline {
-        route,
-        capture,
-        playback,
-        pcm: Some((capture_recv, playback_send)),
-        stop: Arc::new(AtomicBool::new(false)),
-        renderer: None,
-        monitor,
-        output,
-    };
-    // Never let a single sample through until the Pulse links (not merely
-    // the requested devices) have been observed at both ends.
-    let deadline = Instant::now() + Duration::from_secs(1);
-    loop {
-        match pipeline.links(&Stream::read("sink-inputs")?)? {
-            (Link::Ready, Link::Ready) => return Ok(pipeline),
-            (Link::Wrong, _) | (_, Link::Wrong) => {
-                return Err("OurEQ refused an unexpected audio link.".into());
-            }
-            _ if pipeline.capture.try_wait().ok().flatten().is_some()
-                || pipeline.playback.try_wait().ok().flatten().is_some()
-                || Instant::now() >= deadline =>
-            {
-                return Err("OurEQ could not link both audio endpoints.".into());
-            }
-            _ => std::thread::sleep(Duration::from_millis(25)),
-        }
-    }
-}
-
-impl Pipeline {
-    fn render_with(&mut self, engine: &AudioEngine, format: OutputFormat) -> Result<(), String> {
-        let (capture, playback) = self.pcm.take().expect("connected audio streams");
-        let shared = Arc::clone(&engine.shared);
-        let revision = Arc::clone(&engine.revision);
-        let music = self.route.sink == SPOTIFY_SINK;
-        let frame = Arc::clone(if music { &engine.music_frame } else { &engine.frame });
-        let stop = Arc::clone(&self.stop);
-        let settings = engine.settings;
-        self.renderer = Some(std::thread::Builder::new().name("oureq-dsp".into())
-            .spawn(move || render(capture, playback, shared, revision, frame, stop, settings, format, music))
-            .map_err(|error| format!("audio thread: {error}"))?);
-        Ok(())
-    }
-}
-
-
-// Discard only whole PCM blocks already available. Waiting for future blocks
-// in a catch-up loop would just extend the interruption.
-fn discard_capture_backlog<R: Read + AsRawFd>(
-    input: &mut BufReader<R>,
-    block: &mut [u8],
-) -> std::io::Result<()> {
-    let mut queued: libc::c_int = 0;
-    // SAFETY: FIONREAD writes one c_int; input owns the pipe read end.
-    if unsafe { libc::ioctl(input.get_ref().as_raw_fd(), libc::FIONREAD, &mut queued) } == 0 {
-        let blocks = (input.buffer().len() + queued.max(0) as usize) / block.len();
-        for _ in 0..blocks {
-            input.read_exact(block)?;
-        }
-    }
-    Ok(())
 }
 
 fn fade_recovery(block: &mut [f32], channels: usize, frames: usize, remaining: &mut usize) {
@@ -899,117 +804,14 @@ fn fade_recovery(block: &mut [f32], channels: usize, frames: usize, remaining: &
     *remaining -= extent;
 }
 
-// Allow one short zero block from the receiver to be skipped at startup.
-// Retain the remaining delay after the splice rather than adding a new gap.
-struct ResumeBuffer {
-    queue: std::collections::VecDeque<f32>,
-    overlap: std::collections::VecDeque<f32>,
-    channels: usize,
-    frames_per_ms: usize,
-    lookahead: usize,
-    hold: usize,
-    window: usize,
-    quiet: usize,
-    flatline: usize,
-    longest_flatline: usize,
-    startup_signal: usize,
-}
-
-impl ResumeBuffer {
-    fn new(format: OutputFormat) -> Self {
-        let frames_per_ms = format.rate as usize / 1000;
-        let channels = format.channels;
-        let lookahead = frames_per_ms * channels * 68;
-        Self {
-            queue: std::collections::VecDeque::with_capacity(lookahead + channels),
-            overlap: std::collections::VecDeque::with_capacity(frames_per_ms * channels * 2),
-            channels, frames_per_ms, lookahead, hold: 0, window: 0, quiet: 0,
-            flatline: 0, longest_flatline: 0, startup_signal: 0,
-        }
-    }
-
-    fn resume(&mut self) {
-        self.hold = self.lookahead;
-        self.window = self.frames_per_ms * 1000;
-        self.clear_gap();
-        self.startup_signal = 0;
-        self.overlap.clear();
-    }
-
-    fn clear_gap(&mut self) {
-        self.quiet = 0;
-        self.flatline = 0;
-        self.longest_flatline = 0;
-    }
-
-    fn discard(&mut self) {
-        self.queue.clear();
-        self.overlap.clear();
-        self.clear_gap();
-        self.hold = if self.window != 0 { self.lookahead } else { 0 };
-    }
-
-    fn apply(&mut self, block: &mut [f32]) {
-        if self.hold == 0 && self.window == 0 && self.queue.is_empty() { return; }
-        for frame in block.chunks_exact_mut(self.channels) {
-            if self.window != 0 {
-                let peak = frame.iter().fold(0.0_f32, |peak, sample| peak.max(sample.abs()));
-                if peak > 0.0006 {
-                    let count = self.quiet * self.channels;
-                    let overlap = self.frames_per_ms * self.channels * 2;
-                    if self.startup_signal < self.frames_per_ms * 4 {
-                        self.startup_signal += 1;
-                        if self.startup_signal == self.frames_per_ms * 4 {
-                            self.window = self.frames_per_ms * 350;
-                        }
-                    }
-                    // Include faint resampler tails only around a true
-                    // flatline. A naturally quiet passage has no such core.
-                    if self.longest_flatline >= 16 * self.frames_per_ms
-                        && self.quiet <= 62 * self.frames_per_ms
-                        && self.queue.len() >= count + overlap
-                    {
-                        self.queue.truncate(self.queue.len() - count);
-                        self.overlap.extend(self.queue.drain(self.queue.len() - overlap..));
-                        self.hold -= count + overlap;
-                        self.window = 0;
-                    }
-                    self.clear_gap();
-                } else if self.startup_signal >= self.frames_per_ms * 4 {
-                    self.quiet += 1;
-                    if peak <= 0.000_01 {
-                        self.flatline += 1;
-                        self.longest_flatline = self.longest_flatline.max(self.flatline);
-                    } else {
-                        self.flatline = 0;
-                    }
-                }
-                self.window = self.window.saturating_sub(1);
-            }
-            if self.overlap.is_empty() {
-                self.queue.extend(frame.iter().copied());
-            } else {
-                let gain = 1.0 - self.overlap.len() as f32 / (2 * self.frames_per_ms * self.channels) as f32;
-                self.queue.extend(frame.iter().map(|sample| {
-                    self.overlap.pop_front().unwrap() * (1.0 - gain) + sample * gain
-                }));
-            }
-            if self.queue.len() > self.hold {
-                for sample in frame { *sample = self.queue.pop_front().unwrap(); }
-            } else {
-                frame.fill(0.0);
-            }
-        }
-    }
-}
-
-/// Unlike a transport notification, silence and the first returning sample
-/// are on the same clock. Do not spend the ramp while the receiver is silent.
+/// Fade only transport starts, before effects. A musical rest is not a
+/// transport event, and a late notification must not cut an already-live signal.
 struct MusicAttack {
     silence: usize,
     quiet_frames: usize,
     attack_frames: usize,
     remaining: usize,
+    waiting: bool,
 }
 
 impl MusicAttack {
@@ -1018,8 +820,18 @@ impl MusicAttack {
             silence: 0,
             quiet_frames: rate as usize * 60 / 1000,
             attack_frames: rate as usize * 12 / 1000,
-            remaining: 0,
+            remaining: rate as usize * 12 / 1000,
+            waiting: true,
         }
+    }
+
+    fn arm(&mut self) {
+        self.remaining = self.attack_frames;
+        self.waiting = true;
+    }
+
+    fn resume(&mut self) {
+        if self.silence == self.quiet_frames { self.arm(); }
     }
 
     fn apply(&mut self, block: &mut [f32], channels: usize) {
@@ -1027,10 +839,11 @@ impl MusicAttack {
             if frame.iter().all(|sample| sample.abs() <= 0.000_01) {
                 self.silence = (self.silence + 1).min(self.quiet_frames);
             } else {
-                if self.silence == self.quiet_frames {
-                    self.remaining = self.attack_frames;
-                }
                 self.silence = 0;
+            }
+            if self.waiting {
+                if self.silence != 0 { continue; }
+                self.waiting = false;
             }
             if self.remaining != 0 {
                 let step = 1.0 - self.remaining as f32 / self.attack_frames as f32;
@@ -1047,134 +860,30 @@ fn refresh_settings(
     shared: &Mutex<(u64, EqSettings)>,
     revision: &AtomicU64,
     seen: &mut u64,
+    stage: Stage,
 ) {
     let current = revision.load(Ordering::Relaxed);
     if current != *seen && let Ok(settings) = shared.try_lock() {
-        processor.set_settings(settings.1);
+        processor.set_settings(stage.settings(settings.1));
         *seen = current;
     }
 }
 
-fn render(
-    capture_out: UnixStream,
-    mut playback_in: UnixStream,
-    shared: Arc<Mutex<(u64, EqSettings)>>,
-    revision: Arc<AtomicU64>,
-    frame: Arc<Mutex<Frame>>,
-    stop: Arc<AtomicBool>,
-    settings: EqSettings,
+fn spawn_pipeline(engine: &AudioEngine, route: Route, target: &str, output: u32,
     format: OutputFormat,
-    music: bool,
-) {
-    let channels = format.channels;
-    let mut capture_out = BufReader::new(capture_out);
-    let mut processor = EqProcessor::new(settings, channels, format.rate as f32);
-    let mut analyzer = Analyzer::with_channels(format.rate as f32, channels);
-    let mut seen = 0u64;
-    // Keep both DSP cadence and the stall threshold in milliseconds. At
-    // 192 kHz a fixed 480-frame block made an ordinary capture burst look late.
-    let block_frames = block_frames(format);
-    let mut bytes = vec![0u8; block_frames * channels * 4];
-    let mut block = vec![0f32; block_frames * channels];
-    let mut published = Instant::now();
-    let mut clip_until: Option<Instant> = None;
-    let mut signal_at = None;
-    let mut hold_until: Option<Instant> = None;
-    let mut held = 0.0f32;
-    let recovery_frames = (format.rate as usize * 3) / 1000;
-    let mut last_capture = None;
-    let mut fade_remaining = recovery_frames;
-    let mut music_attack = music.then(|| MusicAttack::new(format.rate));
-    let mut resume = music.then(|| ResumeBuffer::new(format));
-    let mut resume_epoch = crate::spotify_gate::resume_epoch();
-    while !stop.load(Ordering::Relaxed) {
-        if capture_out.read_exact(&mut bytes).is_err() {
-            break;
-        }
-        let captured_at = Instant::now();
-        if last_capture.replace(captured_at).is_some_and(|last| captured_at - last > STALL_BUDGET) {
-            if discard_capture_backlog(&mut capture_out, &mut bytes).is_err() {
-                break;
-            }
-            // The sink supplies silence while underrunning. Do not restart it
-            // with a burst of old samples held in the capture bridge.
-            bytes.fill(0);
-            if playback_in.write_all(&bytes).is_err() { break; }
-            processor.reset_signal();
-            if let Some(resume) = &mut resume { resume.discard(); }
-            fade_remaining = recovery_frames;
-            continue;
-        }
-        for (index, chunk) in bytes.chunks_exact(4).enumerate() {
-            block[index] = f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
-        }
-        if let Some(resume) = &mut resume {
-            let epoch = crate::spotify_gate::resume_epoch();
-            if epoch != resume_epoch {
-                resume_epoch = epoch;
-                resume.resume();
-            }
-            resume.apply(&mut block);
-        }
-        refresh_settings(&mut processor, &shared, &revision, &mut seen);
-        let analysis = processor.settings().analyze;
-        let input_active = analysis == Analysis::Pre
-            && block.iter().any(|sample| sample.abs() >= SIGNAL_THRESHOLD);
-        if analysis == Analysis::Pre {
-            analyzer.push(&block);
-        }
-        processor.process_interleaved(&mut block);
-        if analysis == Analysis::Post {
-            analyzer.push(&block);
-        }
-        if captured_at.elapsed() > STALL_BUDGET {
-            bytes.fill(0);
-            if playback_in.write_all(&bytes).is_err() { break; }
-            processor.reset_signal();
-            if let Some(resume) = &mut resume { resume.discard(); }
-            fade_remaining = recovery_frames;
-            continue;
-        }
-        // Leading silence during link setup must not consume the fade. Start
-        // the first non-silent block at zero on a new or recovered route.
-        if fade_remaining != 0 {
-            fade_recovery(&mut block, channels, recovery_frames, &mut fade_remaining);
-        }
-        if let Some(attack) = &mut music_attack {
-            attack.apply(&mut block, channels);
-        }
-        let report = processor.take_report();
-        for (index, sample) in block.iter().enumerate() {
-            bytes[index * 4..index * 4 + 4].copy_from_slice(&sample.to_le_bytes());
-        }
-        if playback_in.write_all(&bytes).is_err() {
-            break;
-        }
-        let now = Instant::now();
-        if input_active || (analysis == Analysis::Post && report.peak >= SIGNAL_THRESHOLD) {
-            signal_at = Some(now);
-        }
-        if report.peak >= 0.999 {
-            clip_until = Some(now + CLIP_HOLD);
-        }
-        if report.peak >= held || hold_until.is_none_or(|until| now > until) {
-            held = report.peak;
-            hold_until = Some(now + CLIP_HOLD);
-        }
-        if published.elapsed() >= PUBLISH {
-            published = now;
-            if let Ok(mut frame) = frame.try_lock() {
-                frame.update_spectrum(&analyzer);
-                frame.spectrum_at = Some(now);
-                frame.signal_at = signal_at;
-                frame.level = report.peak.min(1.2);
-                frame.peak_hold = held.min(1.2);
-                frame.clipping = clip_until.is_some_and(|until| now < until);
-                frame.limiting = report.reduction_db;
-            }
-        }
-    }
-    stop.store(true, Ordering::Relaxed);
+) -> Result<Pipeline, String> {
+    let channels = Graph::read()?.channels(target, format.channels)?;
+    let stage = match route.sink {
+        MASTER_SINK => Stage::Master, SPOTIFY_SINK => Stage::Music, _ => Stage::Effects,
+    };
+    let data = Box::new(Render::new(engine, format, stage));
+    let serial = Arc::clone(&data.serial);
+    // Render lives until the filter is disconnected and its callback stops.
+    let filter = unsafe {
+        Filter::connect(route.playback, route.sink, target, format.rate, &channels, data,
+            native_render::process, |id| serial.store(id, Ordering::Relaxed))?
+    };
+    Ok(Pipeline { filter, output })
 }
 
 impl AudioEngine {
@@ -1186,12 +895,14 @@ impl AudioEngine {
         let mut engine = Self {
             target: String::new(),
             output: None,
+            available_outputs: BTreeSet::new(),
             shared: Arc::new(Mutex::new((1, settings))),
             revision: Arc::new(AtomicU64::new(1)),
             frame: Arc::new(Mutex::new(Frame::default())),
-            music_frame: Arc::new(Mutex::new(Frame::default())),
+            master_silent: Arc::new(AtomicBool::new(false)),
             pipeline: None,
             music: None,
+            master: None,
             spotify_serial: None,
             exclusions,
             sources: Vec::new(),
@@ -1219,7 +930,7 @@ impl AudioEngine {
             let saved = profile_for(target);
             let session = self.target.is_empty().then(load_session).flatten()
                 .filter(|session| session.target == target);
-            let mut settings = session.as_ref().map(|session| session.settings)
+            let settings = session.as_ref().map(|session| session.settings)
                 .or_else(|| saved.as_ref().map(|profile| profile.settings))
                 .unwrap_or_default().sanitized();
             // Older editors wrote manual changes only to the session.
@@ -1227,42 +938,43 @@ impl AudioEngine {
                 && saved.as_ref().is_none_or(|profile| profile.settings != settings);
             let preset = saved.filter(|profile| profile.settings == settings)
                 .and_then(|profile| profile.preset);
-            if self.target.is_empty() { settings.bypass = false; }
             Profile { settings, preset }
         });
         let previous_settings = self.settings;
-        // Acquire the private sink only after the master is known. If setup
-        // fails, drop our children before unloading that sink.
+        // Do not change the default before the native route is verified.
         self.owns_route = true;
         let result = (|| {
-            install_sink(MIX, format)?;
-            // The routing sink must not multiply the selected output's master
-            // level by a stale, restored software gain. Do not touch app gains.
-            let private_level = sink_percent(SINK)
-                .ok_or("Could not read the private audio path's level.")?;
-            if private_level != 100 {
-                set_sink_volume(SINK, 100)
-                    .ok_or("Could not restore unity gain on the private audio path.")?;
+            let channel_map = device_channel_map(target)?;
+            for route in [MIX, MASTER] {
+                install_sink(route, format, &channel_map)?;
+                let private_level = sink_percent(route.sink)
+                    .ok_or("Could not read the private audio path's level.")?;
+                if private_level != 100 {
+                    set_sink_volume(route.sink, 100)
+                        .ok_or("Could not restore unity gain on the private audio path.")?;
+                }
             }
-            let mut pipeline = spawn_pipeline(MIX, target, index, format)?;
+            if let Some(profile) = &profile {
+                self.update(profile.settings);
+            }
+            let master = spawn_pipeline(self, MASTER, target, index, format)?;
+            let bus = *sinks_with_index()?.get(MASTER_SINK).ok_or("The master bus disappeared.")?;
+            let pipeline = spawn_pipeline(self, MIX, MASTER_SINK, bus, format)?;
             // Journal the physical destination outside the settings directory
             // before committing the default, for the lock-holding watchdog.
             fs::write(runtime_directory().join("oureq.output"), target)
                 .map_err(|error| format!("Could not record the physical output: {error}"))?;
             pactl(&["set-default-sink", SINK])?;
-            if pipeline.links(&Stream::read("sink-inputs")?)? != (Link::Ready, Link::Ready) {
+            let graph = Graph::read()?;
+            if !pipeline.filter.healthy(&graph) || !master.filter.healthy(&graph) {
                 return Err("OurEQ refused an unexpected audio link after changing the default.".into());
             }
-            if let Some(profile) = &profile {
-                self.update(profile.settings);
-            }
-            pipeline.render_with(self, format)?;
             self.pipeline = Some(pipeline);
+            self.master = Some(master);
             Ok(())
         })();
         if let Err(error) = result {
             self.update(previous_settings);
-            self.detach(target, false);
             return Err(error);
         }
         if migrate_session && let Some(profile) = &profile {
@@ -1278,18 +990,36 @@ impl AudioEngine {
         Ok(())
     }
 
+    fn disconnect(&mut self) {
+        self.route_revision += 1;
+        self.music = None;
+        self.spotify_serial = None;
+        self.pipeline = None;
+        self.master = None;
+        if let Ok(mut frame) = self.frame.lock() { *frame = Frame::default(); }
+    }
+
+    fn quiet_for_handoff(&mut self) -> Result<(), String> {
+        if !self.alive() { return Ok(()); }
+        let original = self.settings;
+        self.master_silent.store(false, Ordering::Relaxed);
+        let mut quiet = original;
+        quiet.level_db = crate::dsp::eq::LEVEL_MIN_DB;
+        self.update(quiet);
+        let deadline = Instant::now() + Duration::from_millis(500);
+        while !self.master_silent.load(Ordering::Relaxed) {
+            if Instant::now() >= deadline {
+                self.update(original);
+                return Err("The audio path did not finish fading out; the output was left connected.".into());
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        Ok(())
+    }
+
     fn detach(&mut self, target: &str, inherit_mute: bool) {
         if self.owns_route {
-            self.route_revision += 1;
-            self.music = None;
-            self.spotify_serial = None;
-            if let Ok(mut frame) = self.music_frame.lock() {
-                *frame = Frame::default();
-            }
-            self.pipeline = None;
-            if let Ok(mut frame) = self.frame.lock() {
-                *frame = Frame::default();
-            }
+            self.disconnect();
             restore_output(target, inherit_mute);
             self.owns_route = false;
         }
@@ -1298,100 +1028,175 @@ impl AudioEngine {
     /// Re-check the graph, even when folded. New application streams and
     /// WirePlumber's asynchronously restored routes use the same policy.
     pub fn reconcile(&mut self) -> Result<(), String> {
-        let result = self.reconcile_graph();
-        if result.is_err() && self.owns_route {
-            let target = self.target.clone();
-            self.detach(&target, false);
+        let outputs = OutputSink::read()?;
+        let live = outputs.iter().map(|sink| (sink.name.clone(), sink.index)).collect::<BTreeMap<_, _>>();
+        let available = |name: &str| outputs.iter().find(|sink| sink.name == name && sink.available());
+        self.available_outputs.retain(|name| available(name).is_some());
+        let default = default_sink();
+        let external = default.as_deref().and_then(available).filter(|sink| {
+            self.output.as_deref() != Some(sink.name.as_str())
+                && (!self.owns_route || live.contains_key(SINK))
+        });
+        let recovery = (self.target.is_empty() && live.contains_key(SINK)).then(recovery_target);
+        let available_outputs = || outputs.iter().filter(|sink| sink.available());
+        let connected = (!self.target.is_empty()).then(|| {
+            available_outputs().filter(|sink| !self.available_outputs.contains(&sink.name))
+                .max_by_key(|sink| sink.priority())
+        }).flatten();
+        let preferred = external.or(connected).or_else(|| available(&self.target))
+            .or_else(|| recovery.as_deref().and_then(available))
+            .or_else(|| available_outputs().max_by_key(|sink| sink.priority()));
+        let result = if let Some(sink) = preferred.filter(|sink| {
+            self.owns_route && self.target != sink.name && external.is_none()
+        }) {
+            // Keep applications on the silent handoff bus until DSP is linked
+            // to the new device. Never transfer hardware gain or mute.
+            self.handoff_target(sink, available(&self.target))
+        } else {
+            self.reconcile_target(preferred, &live, default.as_deref())
+        };
+        if result.is_ok() {
+            self.available_outputs.extend(outputs.into_iter().filter(OutputSink::available).map(|sink| sink.name));
         }
         result
     }
 
-    fn reconcile_graph(&mut self) -> Result<(), String> {
-        let live = match sinks_with_index() {
-            Ok(live) => live,
-            Err(error) => {
-                self.output = None;
-                self.sources.clear();
-                return Err(error);
-            }
-        };
-        let default = default_sink().filter(|name| live.contains_key(name));
-        let physical_default = default.as_deref().filter(|name| physical_output(name));
-        let fallback = || physical_default.or_else(|| {
-            live.keys().find(|name| physical_output(name)).map(String::as_str)
-        });
-        // If PipeWire itself lost the private sink, the temporary physical
-        // default is policy's fallback, not necessarily a new user choice.
-        let external = physical_default.filter(|name| {
-            Some(*name) != self.output.as_deref()
-                && (!self.owns_route || live.contains_key(SINK))
-        });
-        let remembered = (self.target.is_empty() && live.contains_key(SINK))
-            .then(recovery_target).filter(|name| physical_output(name) && live.contains_key(name));
-        let target = external.or_else(|| {
-            live.contains_key(&self.target).then_some(self.target.as_str())
-        }).or(remembered.as_deref())
-          .or_else(|| self.target.is_empty().then(fallback).flatten()).map(str::to_owned);
-
-        if let Some(target) = target {
-            let inputs = Stream::read("sink-inputs")?;
-            let index = live[&target];
-            let healthy = self.pipeline.as_ref().is_some_and(|pipeline| {
-                self.target == target
-                    && pipeline.output == index
-                    && default.as_deref() == Some(SINK)
-                    && live.contains_key(SINK)
-                    && !pipeline.stop.load(Ordering::Relaxed)
-                    && pipeline.links(&inputs).is_ok_and(|links| links == (Link::Ready, Link::Ready))
-            });
-            if healthy {
-                let music = self.reconcile_music(&inputs, &live, &target, index);
-                self.reconcile_sources(&inputs, Some(live[SINK]), music, Some((&target, index)));
-                return Ok(());
-            }
-            // An explicit external default already represents the owner's
-            // choice. Don't briefly restore the old hardware before adopting it.
-            self.detach(&target, false);
-            self.reconcile_sources(&inputs, None, None, None);
-            self.output = Some(target.clone());
-            self.engage(&target, index)?;
-            let live = sinks_with_index()?;
-            let inputs = Stream::read("sink-inputs")?;
-            let music = self.reconcile_music(&inputs, &live, &target, index);
-            self.reconcile_sources(&inputs, live.get(SINK).copied(), music, Some((&target, index)));
-        } else {
+    fn reconcile_target(
+        &mut self, target: Option<&OutputSink>, live: &BTreeMap<String, u32>, default: Option<&str>,
+    ) -> Result<(), String> {
+        let Some(sink) = target else {
             let previous = self.target.clone();
             self.detach(&previous, false);
-            self.output = fallback().map(str::to_owned);
+            self.output = None;
             let inputs = Stream::read("sink-inputs")?;
             self.reconcile_sources(&inputs, None, None, None);
+            return Ok(());
+        };
+        // The mixer must remain available even without DSP. A failed inspection
+        // is not evidence that the existing graph needs to be dismantled.
+        self.output = Some(sink.name.clone());
+        let graph = Graph::read()?;
+        let result = self.reconcile_graph(sink, live, default, &graph);
+        if result.is_err() && self.pipeline.is_none() {
+            self.detach(&sink.name, false);
         }
+        result
+    }
+
+    fn reconcile_graph(
+        &mut self, sink: &OutputSink, live: &BTreeMap<String, u32>, default: Option<&str>, graph: &Graph,
+    ) -> Result<(), String> {
+        let target = &sink.name;
+        let index = sink.index;
+        let same_route = self.target == sink.name && default == Some(SINK) && live.contains_key(SINK)
+            && self.master.as_ref().is_some_and(|master| master.output == index);
+        if same_route && self.pipeline.as_ref().is_some_and(|pipeline| {
+            live.get(MASTER_SINK) == Some(&pipeline.output) && pipeline.filter.healthy(graph)
+        }) && self.master.as_ref().is_some_and(|master| master.filter.healthy(graph)) {
+            let inputs = Stream::read("sink-inputs")?;
+            let music = self.reconcile_music(&inputs, live, graph, target, index);
+            self.reconcile_sources(&inputs, Some(live[SINK]), music, live.get(MASTER_SINK).map(|index| (MASTER_SINK, *index)));
+            return Ok(());
+        }
+        if same_route {
+            // Rebuild the failed links with applications still on the private
+            // buses. Restoring the output first would bypass Level and EQ.
+            self.disconnect();
+        } else {
+            // An explicit external default already represents the owner's
+            // choice. Don't briefly restore the old hardware before adopting it.
+            self.detach(target, false);
+        }
+        self.engage(target, index)?;
+        let live = sinks_with_index()?;
+        let inputs = Stream::read("sink-inputs")?;
+        let music = self.reconcile_music(&inputs, &live, &Graph::read()?, target, index);
+        self.reconcile_sources(&inputs, live.get(SINK).copied(), music, live.get(MASTER_SINK).map(|index| (MASTER_SINK, *index)));
         Ok(())
     }
 
     pub fn switch_target(&mut self, target: &str) -> Result<(), String> {
-        let live = sinks_with_index()?;
-        let index = live.get(target).copied().filter(|_| physical_output(target))
-            .ok_or("That output is not connected.")?;
+        let outputs = OutputSink::read()?;
+        let available = |name: &str| outputs.iter().find(|sink| sink.name == name && sink.available());
+        let sink = available(target).ok_or("That output is not connected.")?;
         if self.target == target && self.alive() {
-            return self.reconcile();
+            return self.recheck_target(sink);
         }
+        self.handoff_target(sink, available(&self.target))
+    }
+
+    fn recheck_target(&mut self, sink: &OutputSink) -> Result<(), String> {
+        self.reconcile_graph(sink, &sinks_with_index()?, default_sink().as_deref(), &Graph::read()?)
+    }
+
+    fn handoff_target(&mut self, sink: &OutputSink, previous: Option<&OutputSink>) -> Result<(), String> {
+        let target = &sink.name;
         if sink_volume(target).is_none() {
             return Err("Could not read that output's level.".into());
         }
-        let release_to = if live.contains_key(&self.target) { self.target.clone() }
-                         else { target.to_owned() };
-        self.detach(&release_to, false);
-        self.output = Some(target.to_owned());
-        if let Err(error) = self.engage(target, index) {
-            let _ = self.reconcile();
+        let previous_target = self.target.clone();
+        let previous_output = self.output.clone();
+        let previous_settings = self.settings;
+        let previous_default = default_sink();
+        if previous.is_some() { self.quiet_for_handoff()?; }
+        // Hold applications on a silent private sink, never on unattenuated
+        // hardware. Recreating all buses also supports a new channel layout.
+        let parking = (|| -> Result<(), String> {
+            let source = &previous.unwrap_or(sink).name;
+            let format = device_format(source).unwrap_or_default();
+            install_sink(HANDOFF, format, &device_channel_map(source)?)?;
+            let live = sinks_with_index()?;
+            let park = *live.get(HANDOFF_SINK).ok_or("The handoff sink disappeared.")?;
+            pactl(&["set-default-sink", HANDOFF_SINK])?;
+            for stream in Stream::read("sink-inputs")? {
+                if stream.app_key().is_some() && stream.sink.is_some()
+                    && [SINK, SPOTIFY_SINK, MASTER_SINK].iter()
+                        .any(|sink| live.get(*sink).copied() == stream.sink)
+                {
+                    stream.move_to(HANDOFF_SINK, park)?;
+                }
+            }
+            Ok(())
+        })();
+        if let Err(error) = parking {
+            self.update(previous_settings);
+            if let Some(default) = previous_default { let _ = pactl(&["set-default-sink", &default]); }
+            if let Some(previous) = previous { let _ = self.recheck_target(previous); }
+            unload_sink(HANDOFF_SINK);
             return Err(error);
         }
-        self.reconcile()
+        let previous_profile = self.selected_profile.take();
+        self.disconnect();
+        for sink in [SPOTIFY_SINK, SINK, MASTER_SINK] { unload_sink(sink); }
+        self.update(previous_settings);
+        let result = self.engage(target, sink.index).and_then(|()| self.recheck_target(sink));
+        if let Err(error) = result {
+            self.disconnect();
+            for sink in [SPOTIFY_SINK, SINK, MASTER_SINK] { unload_sink(sink); }
+            self.target = previous_target.clone();
+            self.output = previous_output;
+            self.update(previous_settings);
+            let rollback = OutputSink::read().and_then(|outputs| {
+                let previous = outputs.iter().find(|sink| sink.name == previous_target && sink.available())
+                    .ok_or("The previous output disconnected during the switch.")?;
+                self.engage(&previous.name, previous.index)?;
+                self.recheck_target(previous)
+            });
+            self.selected_profile = previous_profile;
+            if let Err(rollback) = rollback {
+                self.detach(&previous_target, false);
+                return Err(format!("{error} Could not restore the previous path: {rollback}"));
+            }
+            unload_sink(HANDOFF_SINK);
+            return Err(error);
+        }
+        unload_sink(HANDOFF_SINK);
+        Ok(())
     }
 
     fn reconcile_music(&mut self, inputs: &[Stream], live: &BTreeMap<String, u32>,
-                       target: &str, output: u32) -> Option<u32> {
+                       graph: &Graph, target: &str, _output: u32) -> Option<u32> {
+        let bus = live.get(MASTER_SINK).copied()?;
         let candidates = inputs.iter().filter(|stream| stream.prop("node.name") == Some("spotify"));
         let serial = self.spotify_serial.filter(|serial| candidates.clone().any(|stream| stream.serial() == *serial))
             .or_else(|| candidates.clone().next().and_then(|_| crate::spotify_gate::source_serial()));
@@ -1403,8 +1208,7 @@ impl AudioEngine {
         }
         if let Some(index) = live.get(SPOTIFY_SINK).copied()
             && self.music.as_ref().is_some_and(|path| {
-                path.output == output && !path.stop.load(Ordering::Relaxed)
-                    && path.links(inputs).is_ok_and(|links| links == (Link::Ready, Link::Ready))
+                path.output == bus && path.filter.healthy(graph)
             })
         {
             return Some(index);
@@ -1412,13 +1216,12 @@ impl AudioEngine {
         self.music = None;
         let format = OutputFormat { rate: self.rate, channels: self.channels };
         let create = || -> Result<_, String> {
-            install_sink(MUSIC, format)?;
+            install_sink(MUSIC, format, &device_channel_map(target)?)?;
             if sink_percent(SPOTIFY_SINK) != Some(100) {
                 set_sink_volume(SPOTIFY_SINK, 100).ok_or("The Spotify path level could not be initialized.")?;
             }
             let index = *sinks_with_index()?.get(SPOTIFY_SINK).ok_or("The Spotify path disappeared.")?;
-            let mut pipeline = spawn_pipeline(MUSIC, target, output, format)?;
-            pipeline.render_with(self, format)?;
+            let pipeline = spawn_pipeline(self, MUSIC, MASTER_SINK, bus, format)?;
             Ok((index, pipeline))
         };
         match create() {
@@ -1466,7 +1269,7 @@ impl AudioEngine {
             let live = sinks_with_index()?;
             for stream in &inputs {
                 if stream.app_key().as_ref() == Some(&app) {
-                    let target = if !enabled { self.target.as_str() }
+                    let target = if !enabled { MASTER_SINK }
                         else if Some(stream.serial()) == self.spotify_serial
                             && self.music.is_some() && live.contains_key(SPOTIFY_SINK) { SPOTIFY_SINK }
                         else { SINK };
@@ -1513,7 +1316,7 @@ impl AudioEngine {
     }
 
     pub fn frame_reader(&self) -> FrameReader {
-        FrameReader(Arc::clone(&self.frame), Arc::clone(&self.music_frame))
+        FrameReader(Arc::clone(&self.frame))
     }
 
     pub fn route_revision(&self) -> u64 {
@@ -1521,7 +1324,8 @@ impl AudioEngine {
     }
 
     pub fn alive(&self) -> bool {
-        self.pipeline.as_ref().is_some_and(|pipeline| !pipeline.stop.load(Ordering::Relaxed))
+        self.pipeline.as_ref().is_some_and(|pipeline| pipeline.filter.alive())
+            && self.master.as_ref().is_some_and(|master| master.filter.alive())
     }
 
     pub fn target_name(&self) -> &str {
@@ -1540,6 +1344,47 @@ impl AudioEngine {
         self.output.as_ref().map(Mixer::named)
     }
 
+    /// Snapshot the full stateful audio chain without touching hardware or inputs.
+    pub fn chain_state(&self, frame: &Frame, volume: f32, muted: bool) -> AudioChain {
+        let dry_sources = self.sources.iter().filter(|source| source.excluded).count();
+        let wet_sources = self.sources.len().saturating_sub(dry_sources);
+        let alive = self.alive();
+        AudioChain {
+            input: InputStage {
+                soloist_untouched: true,
+                wet_sources,
+                dry_sources,
+                rate: self.rate,
+                channels: self.channels,
+            },
+            music_gate: GateStage {
+                connected: self.music.is_some(),
+                gated: crate::spotify_gate::is_gated(),
+            },
+            eq: EqStage {
+                active: alive && !self.settings.bypass,
+                bypassed: self.settings.bypass,
+                solo_band: self.settings.solo,
+                reverb_mix: self.settings.reverb.mix,
+            },
+            master: MasterStage {
+                trim_db: self.settings.level_db,
+                limiter: self.settings.limiter,
+                limiting_db: frame.limiting,
+                peak: frame.peak_hold,
+                clipping: frame.clipping,
+            },
+            output: OutputStage {
+                sink: self.output.clone(),
+                rate: self.rate,
+                channels: self.channels,
+                volume,
+                muted,
+                owner: "device",
+            },
+        }
+    }
+
     fn shutdown(&mut self) {
         let target = self.target.clone();
         self.detach(&target, true);
@@ -1547,19 +1392,11 @@ impl AudioEngine {
 }
 
 #[derive(Clone)]
-pub struct FrameReader(Arc<Mutex<Frame>>, Arc<Mutex<Frame>>);
+pub struct FrameReader(Arc<Mutex<Frame>>);
 
 impl FrameReader {
     fn with_frame<T>(&self, read: impl FnOnce(&Frame) -> T) -> Option<T> {
-        let mix = self.0.try_lock().ok();
-        let music = self.1.try_lock().ok();
-        let active = |frame: &Frame| frame.signal_at.is_some_and(|at| at.elapsed() < SIGNAL_GRACE);
-        match (mix.as_deref(), music.as_deref()) {
-            (Some(mix), Some(music)) => {
-                Some(read(if active(music) && (!active(mix) || music.level > mix.level) { music } else { mix }))
-            }
-            (mix, music) => mix.or(music).filter(|frame| active(frame)).map(read),
-        }
+        self.0.try_lock().ok().as_deref().map(read)
     }
 
     /// Downsample the existing RTA only when a compact client asks for it.
@@ -1592,7 +1429,22 @@ impl FrameReader {
             destination.peak_hold = frame.peak_hold;
             destination.clipping = frame.clipping;
             destination.limiting = frame.limiting;
+            destination.spectrum_at = frame.spectrum_at;
+            destination.signal_at = frame.signal_at;
         });
+        if destination.spectrum_at.is_none_or(|at| at.elapsed() > SPECTRUM_FRESH) {
+            destination.bands.fill(FLOOR_DB);
+            destination.peaks.fill(FLOOR_DB);
+            destination.left.fill(FLOOR_DB);
+            destination.right.fill(FLOOR_DB);
+            destination.mid.fill(FLOOR_DB);
+            destination.side.fill(FLOOR_DB);
+            destination.correlation = None;
+            destination.level = 0.0;
+            destination.peak_hold = 0.0;
+            destination.clipping = false;
+            destination.limiting = 0.0;
+        }
     }
 }
 
@@ -1604,16 +1456,21 @@ impl Drop for AudioEngine {
 
 
 fn restore_output(target: &str, inherit_mute: bool) {
-    let Ok(live) = sinks_with_index() else { return };
-    let wet = live.get(SINK).copied();
-    let music = live.get(SPOTIFY_SINK).copied();
-    if wet.is_none() && music.is_none() { return; }
+    let Ok(outputs) = OutputSink::read() else { return };
+    let index_of = |name| outputs.iter().find(|sink| sink.name == name).map(|sink| sink.index);
+    let wet = index_of(SINK);
+    let music = index_of(SPOTIFY_SINK);
+    let master = index_of(MASTER_SINK);
+    let handoff = index_of(HANDOFF_SINK);
+    if wet.is_none() && music.is_none() && master.is_none() && handoff.is_none() { return; }
     let default = default_sink();
-    let taking_back_default = default.as_deref() == Some(SINK);
+    let taking_back_default = matches!(default.as_deref(), Some(SINK | HANDOFF_SINK));
     let candidate = if taking_back_default { target } else { default.as_deref().unwrap_or(target) };
-    let destination = live.get_key_value(candidate).filter(|(name, _)| physical_output(name))
-        .or_else(|| live.iter().find(|(name, _)| physical_output(name)));
-    if let Some((name, index)) = destination {
+    let available = || outputs.iter().filter(|sink| sink.available());
+    let destination = available().find(|sink| sink.name == candidate)
+        .or_else(|| available().max_by_key(|sink| sink.priority()));
+    if let Some(sink) = destination {
+        let name = &sink.name;
         // An implicit unplug fallback must not suddenly play at the fallback's
         // old level. A same-device recovery or explicit selection never writes
         // the physical gain or clears a mute.
@@ -1628,16 +1485,19 @@ fn restore_output(target: &str, inherit_mute: bool) {
         }
         if let Ok(streams) = Stream::read("sink-inputs") {
             for stream in streams {
-                if stream.sink.is_some() && (stream.sink == wet || stream.sink == music)
+                if stream.sink.is_some()
+                    && [wet, music, master, handoff].contains(&stream.sink)
                     && stream.app_key().is_some()
                 {
-                    let _ = stream.move_to(name, *index);
+                    let _ = stream.move_to(name, sink.index);
                 }
             }
         }
     }
     unload_sink(SPOTIFY_SINK);
     unload_sink(SINK);
+    unload_sink(MASTER_SINK);
+    unload_sink(HANDOFF_SINK);
 }
 
 /// Put the system back if a previous run ended without restoring it.
@@ -1660,17 +1520,17 @@ pub fn force_restore() -> String {
 }
 
 pub fn set_default_output(target: &str) -> Result<(), String> {
-    let live = sinks_with_index()?;
-    let index = live.get(target).copied().filter(|_| physical_output(target))
+    let live = OutputSink::read()?;
+    let sink = live.iter().find(|sink| sink.name == target && sink.available())
         .ok_or("That output is not connected.")?;
     pactl(&["set-default-sink", target])?;
     for stream in Stream::read("sink-inputs")? {
         if stream.app_key().is_some() {
-            let _ = stream.move_to(target, index);
+            let _ = stream.move_to(target, sink.index);
         }
     }
-    for sink in [SPOTIFY_SINK, SINK] {
-        if live.contains_key(sink) { unload_sink(sink); }
+    for sink in [SPOTIFY_SINK, SINK, MASTER_SINK] {
+        if live.iter().any(|output| output.name == sink) { unload_sink(sink); }
     }
     Ok(())
 }
@@ -1717,29 +1577,13 @@ pub fn ask_running_instance(message: &str) -> Result<(), String> {
 }
 
 pub fn output_devices() -> Option<Vec<Device>> {
-    let text = pactl(&["list", "sinks"]).ok()?;
-    let mut devices = Vec::new();
-    for sink in text.split("\nSink #").map(str::lines) {
-        let mut name = "";
-        let mut description = None;
-        let mut format = None;
-        for line in sink.map(str::trim) {
-            if let Some(value) = line.strip_prefix("Name:") {
-                name = value.trim();
-            } else if let Some(value) = line.strip_prefix("Description:") {
-                description = Some(value.trim());
-            } else if let Some(value) = line.strip_prefix("Sample Specification:") {
-                format = parse_sample_spec(value);
-            }
-        }
-        if physical_output(name) {
-            devices.push(Device {
-                name: name.to_owned(),
-                label: description.map(str::to_owned).unwrap_or_else(|| short_name(name)),
-                format: format.map(|format| format.label()).unwrap_or_else(|| "—".into()),
-            });
-        }
-    }
+    let mut devices: Vec<_> = OutputSink::read().ok()?.into_iter().filter(OutputSink::available)
+        .map(|sink| Device {
+            label: sink.description.unwrap_or_else(|| short_name(&sink.name)),
+            format: sink.sample_specification.as_deref().and_then(parse_sample_spec)
+                .map(|format| format.label()).unwrap_or_else(|| "—".into()),
+            name: sink.name,
+        }).collect();
     devices.sort_unstable_by(|a, b| a.name.cmp(&b.name));
     Some(devices)
 }
@@ -1759,47 +1603,31 @@ mod tests {
     use super::*;
 
     #[test]
-    fn spotify_play_fades_the_first_signal_after_silence_without_touching_steady_audio() {
-        let rate = 48_000;
-        let mut attack = MusicAttack::new(rate);
-        let mut playing = [0.5, -0.5, 0.5, -0.5];
-        attack.apply(&mut playing, 2);
-        assert_eq!(playing, [0.5, -0.5, 0.5, -0.5]);
-        let mut silent = [0.0; 384];
-        for _ in 0..25 { attack.apply(&mut silent, 2); }
-        let mut first = [0.0, 0.0, 0.5, -0.5];
-        attack.apply(&mut first, 2);
-        assert_eq!(first, [0.0; 4]);
-        let mut continuation = [0.5; 2_304];
-        for block in continuation.chunks_mut(384) { attack.apply(block, 2); }
-        assert!(continuation[0] > 0.0 && continuation[0] < 0.001);
-        assert!(continuation.windows(2).all(|pair| pair[0] <= pair[1]));
-        assert_eq!(continuation[1_152], 0.5);
-        attack.apply(&mut silent, 2);
-        attack.apply(&mut playing, 2);
-        assert_eq!(playing, [0.5, -0.5, 0.5, -0.5], "a brief rest must not rearm the fade");
-    }
-
-    #[test]
-    fn resume_splices_a_short_flatline_but_leaves_silence_in_steady_music() {
-        for rate in [48_000, 192_000] {
-            let mut resume = ResumeBuffer::new(OutputFormat { rate, channels: 2 });
-            let samples = |ms| rate as usize / 1000 * 2 * ms;
-            let mut buffer = Vec::new();
-            buffer.extend(std::iter::repeat_n(0.0, samples(450)));
-            buffer.extend(std::iter::repeat_n(0.3, samples(82)));
-            buffer.extend(std::iter::repeat_n(0.0002, samples(12)));
-            buffer.extend(std::iter::repeat_n(0.0, samples(28)));
-            buffer.extend(std::iter::repeat_n(0.0002, samples(13)));
-            buffer.extend(std::iter::repeat_n(0.4, samples(395)));
-            buffer.extend(std::iter::repeat_n(0.0, samples(28)));
-            buffer.extend(std::iter::repeat_n(0.4, samples(50)));
-            resume.resume();
-            for block in buffer.chunks_mut(samples(4)) { resume.apply(block); }
-            let first = buffer.iter().position(|sample| *sample > 0.1).unwrap();
-            assert_eq!(first, samples(518));
-            assert!(buffer[first..first + samples(400)].iter().all(|sample| *sample >= 0.299));
-            assert!(buffer[samples(993)..samples(1021)].iter().all(|sample| *sample == 0.0));
+    fn transport_attack_preserves_rests_and_ignores_late_resume_notifications() {
+        for rate in [44_100, 48_000, 192_000] {
+            let mut attack = MusicAttack::new(rate);
+            let mut silent = vec![0.0; rate as usize / 5 * 2];
+            attack.apply(&mut silent, 2);
+            let mut onset = [0.5, -0.5];
+            attack.apply(&mut onset, 2);
+            assert_eq!(onset, [0.0; 2]);
+            let mut continuation = vec![0.5; rate as usize / 20 * 2];
+            attack.apply(&mut continuation, 2);
+            assert!(continuation[0] > 0.0 && continuation[0] < 0.001);
+            assert!(continuation.windows(2).all(|pair| pair[0] <= pair[1]));
+            assert_eq!(*continuation.last().unwrap(), 0.5);
+            attack.apply(&mut silent, 2);
+            let mut rest_return = [0.5, -0.5];
+            attack.apply(&mut rest_return, 2);
+            assert_eq!(rest_return, [0.5, -0.5], "a real musical rest must remain untouched");
+            attack.resume();
+            attack.apply(&mut rest_return, 2);
+            assert_eq!(rest_return, [0.5, -0.5], "a late notification must not introduce a dropout");
+            attack.apply(&mut silent, 2);
+            attack.resume();
+            let mut resumed = [0.5, -0.5];
+            attack.apply(&mut resumed, 2);
+            assert_eq!(resumed, [0.0; 2]);
         }
     }
 
@@ -1807,14 +1635,14 @@ mod tests {
     fn contended_initial_settings_are_retried_instead_of_lost() {
         let mut processor = EqProcessor::new(EqSettings::flat(), 2, 48_000.0);
         let mut latest = EqSettings::flat();
-        latest.trim_db = -6.0;
+        latest.level_db = -6.0;
         let shared = Mutex::new((1, latest));
         let revision = AtomicU64::new(2);
         let mut seen = 0;
         let held = shared.lock().unwrap();
-        refresh_settings(&mut processor, &shared, &revision, &mut seen);
+        refresh_settings(&mut processor, &shared, &revision, &mut seen, Stage::Master);
         drop(held);
-        refresh_settings(&mut processor, &shared, &revision, &mut seen);
+        refresh_settings(&mut processor, &shared, &revision, &mut seen, Stage::Master);
         let mut samples = [0.25; 2_000];
         processor.process_interleaved(&mut samples);
         let expected = 0.25 * 10f32.powf(-6.0 / 20.0);
@@ -1831,22 +1659,6 @@ mod tests {
         directory
     }
 
-    #[test]
-    fn stalled_capture_drops_whole_queued_blocks_and_leaves_a_partial_frame_block() {
-        use std::os::unix::net::UnixStream;
-        let (reader, mut producer) = UnixStream::pair().unwrap();
-        producer.write_all(b"1111222233").unwrap();
-        let mut reader = BufReader::with_capacity(6, reader);
-        let mut block = [0; 4];
-        reader.read_exact(&mut block).unwrap();
-        assert_eq!(&block, b"1111");
-        discard_capture_backlog(&mut reader, &mut block).unwrap();
-        producer.write_all(b"334444").unwrap();
-        reader.read_exact(&mut block).unwrap();
-        assert_eq!(&block, b"3333");
-        reader.read_exact(&mut block).unwrap();
-        assert_eq!(&block, b"4444");
-    }
 
     #[test]
     fn recovery_fades_from_the_first_signal_even_across_blocks() {
@@ -1876,10 +1688,10 @@ mod tests {
             peak_hold: 0.6,
             clipping: true,
             limiting: 2.0,
-            spectrum_at: None,
+            spectrum_at: Some(Instant::now()),
             signal_at: None,
         }));
-        let reader = FrameReader(Arc::clone(&shared_frame), Arc::new(Mutex::new(Frame::default())));
+        let reader = FrameReader(Arc::clone(&shared_frame));
         let mut destination = Frame::default();
         let bands_storage = destination.bands.as_ptr();
         let peaks_storage = destination.peaks.as_ptr();
@@ -1904,6 +1716,18 @@ mod tests {
         assert_eq!(destination.level, 0.9);
         assert_eq!(destination.bands.as_ptr(), bands_storage);
         assert_eq!(destination.peaks.as_ptr(), peaks_storage);
+        shared_frame.lock().unwrap().spectrum_at = Some(Instant::now() - SPECTRUM_FRESH - Duration::from_millis(1));
+        reader.read(&mut destination);
+        assert!(destination.bands.iter().all(|value| *value == FLOOR_DB));
+        assert_eq!(destination.left, [FLOOR_DB; BAND_BINS]);
+        assert_eq!(destination.right, [FLOOR_DB; BAND_BINS]);
+        assert_eq!(destination.level, 0.0);
+        assert!(!destination.clipping);
+        assert_eq!(destination.correlation, None);
+        shared_frame.lock().unwrap().spectrum_at = Some(Instant::now());
+        reader.read(&mut destination);
+        assert_eq!(destination.bands, vec![-12.0; BAND_BINS]);
+        assert_eq!(destination.bands.as_ptr(), bands_storage);
     }
 
     #[test]

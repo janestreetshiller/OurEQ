@@ -1,5 +1,0 @@
-#!/usr/bin/env bash
-# Open the editor through the retained audio engine, or launch standalone.
-set -euo pipefail
-if (( $# == 0 )); then set -- --show; fi
-exec oureq "$@"

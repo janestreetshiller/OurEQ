@@ -111,7 +111,17 @@ fn flatten(path: &Path) -> HashMap<String, String> {
 
 fn parse_color(text: &str) -> Option<Color32> {
     let text = text.trim();
-    let hex = text.strip_prefix('#')?;
+    // Hyprland gradients like `rgba(8a8588ee) rgba(e2dddcee)` — take the first stop.
+    let first = text.split_whitespace().next().unwrap_or(text);
+    let hex = if let Some(h) = first.strip_prefix('#') {
+        h
+    } else if let Some(inner) = first.strip_prefix("rgba(").and_then(|s| s.strip_suffix(')')) {
+        inner
+    } else if let Some(inner) = first.strip_prefix("rgb(").and_then(|s| s.strip_suffix(')')) {
+        inner
+    } else {
+        return None;
+    };
     let digits: String = hex.chars().filter(|character| *character != '_').collect();
     let channel = |range: std::ops::Range<usize>| -> Option<u8> {
         u8::from_str_radix(digits.get(range)?, 16).ok()
@@ -134,6 +144,39 @@ fn parse_color(text: &str) -> Option<Color32> {
         }
         _ => None,
     }
+}
+
+fn relative_luminance(color: Color32) -> f32 {
+    let linear = |c: u8| {
+        let s = c as f32 / 255.0;
+        if s <= 0.03928 { s / 12.92 } else { ((s + 0.055) / 1.055).powf(2.4) }
+    };
+    0.2126 * linear(color.r()) + 0.7152 * linear(color.g()) + 0.0722 * linear(color.b())
+}
+
+fn contrast_ratio(a: Color32, b: Color32) -> f32 {
+    let la = relative_luminance(a);
+    let lb = relative_luminance(b);
+    let (hi, lo) = if la >= lb { (la, lb) } else { (lb, la) };
+    (hi + 0.05) / (lo + 0.05)
+}
+
+fn blend_rgb(from: Color32, to: Color32, t: f32) -> Color32 {
+    let mix = |a: u8, b: u8| (a as f32 + (b as f32 - a as f32) * t).round().clamp(0.0, 255.0) as u8;
+    Color32::from_rgb(mix(from.r(), to.r()), mix(from.g(), to.g()), mix(from.b(), to.b()))
+}
+
+fn ensure_contrast(color: Color32, background: Color32, towards: Color32, min_ratio: f32) -> Color32 {
+    if contrast_ratio(color, background) >= min_ratio {
+        return color;
+    }
+    for step in 1..=20 {
+        let candidate = blend_rgb(color, towards, step as f32 / 20.0);
+        if contrast_ratio(candidate, background) >= min_ratio {
+            return candidate;
+        }
+    }
+    towards
 }
 
 /// Resolve one value, following role references like `hyprland.active-border`
@@ -206,12 +249,18 @@ impl Theme {
 
         let foreground = parse_color(colors.get("foreground").map(String::as_str).unwrap_or(""))
             .unwrap_or(FALLBACK_FOREGROUND);
-        let muted = parse_color(colors.get("muted").map(String::as_str).unwrap_or(""))
+        let raw_muted = parse_color(colors.get("muted").map(String::as_str).unwrap_or(""))
             .unwrap_or(FALLBACK_MUTED);
         let accent = parse_color(colors.get("accent").map(String::as_str).unwrap_or(""))
             .unwrap_or(FALLBACK_ACCENT);
         let urgent = resolve(&shell, "bar.active", FALLBACK_URGENT);
-        let background = resolve(&shell, "popups.background", FALLBACK_BACKGROUND);
+        let background = resolve(
+            &shell,
+            "popups.background",
+            parse_color(colors.get("background").map(String::as_str).unwrap_or(""))
+                .unwrap_or(FALLBACK_BACKGROUND),
+        );
+        let muted = ensure_contrast(raw_muted, background, foreground, 3.8);
         let border = resolve(&shell, "popups.border", accent);
         let border_alpha = number(&shell, "popups.border-alpha", 1.0);
         // Omarchy popups use per-edge widths like "2 1 1 1": the top edge is
@@ -255,14 +304,35 @@ impl Theme {
         self.font_sizes[index] / self.font_scale()
     }
 
-    /// The card background: the theme's popup surface, lifted very slightly at
-    /// the top so the panel reads as a surface rather than a flat rectangle.
+    /// True when the active theme is a light surface (e.g. Latte, Flexoki Light, White).
+    pub fn is_light(&self) -> bool {
+        relative_luminance(self.background) > 0.42
+    }
+
+    /// Best-contrast ink color for glyphs drawn on top of an accent fill.
+    pub fn on_accent(&self) -> Color32 {
+        if contrast_ratio(self.background, self.accent) >= contrast_ratio(self.foreground, self.accent) {
+            self.background
+        } else {
+            self.foreground
+        }
+    }
+
+    /// The card background: subtle machined surface gradient adapted for both dark and light themes.
     pub fn card_top(&self) -> Color32 {
-        lift(self.background, 0.028)
+        if self.is_light() {
+            self.background
+        } else {
+            lift(self.background, 0.032)
+        }
     }
 
     pub fn card_bottom(&self) -> Color32 {
-        self.background
+        if self.is_light() {
+            blend_rgb(self.background, self.foreground, 0.035)
+        } else {
+            self.background
+        }
     }
 }
 

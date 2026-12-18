@@ -56,6 +56,14 @@ case "${1:-}" in
   --format=json)
     printf '['
     case "${3:-}" in
+      sinks)
+        separator=
+        for sink in $sinks; do
+          printf '%s{"index":%s,"name":"%s","description":"Fake %s","sample_specification":"s32le 2ch 44100Hz","channel_map":"front-left,front-right"}' \
+            "$separator" "$(sink_index "$sink")" "$sink" "$sink"
+          separator=,
+        done
+        ;;
       sink-inputs)
         separator=
         while IFS='=' read -r key fields; do

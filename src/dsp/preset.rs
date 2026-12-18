@@ -340,11 +340,13 @@ mod tests {
         let store = PresetStore::new(directory.clone());
         let mut settings = EqSettings::flat();
         settings.bands[1].gain_db = 2.5;
+        settings.reverb = super::super::eq::ReverbSettings { mix: 0.4, decay_seconds: 2.5, tone: 0.3 };
         assert_eq!(store.save("Warm Room", &settings).unwrap(), "Warm Room");
         let saved = store.list();
         assert_eq!(saved.len(), 1);
         assert_eq!(saved[0].name, "Warm Room");
         assert_eq!(saved[0].settings.bands[1].gain_db, 2.5);
+        assert_eq!(saved[0].settings.reverb, settings.reverb);
         store.delete("Warm Room").unwrap();
         assert!(store.list().is_empty());
         fs::remove_dir_all(&directory).ok();
@@ -409,10 +411,13 @@ mod tests {
         let legacy = directory.join("Legacy.json");
         let mut settings = EqSettings::flat();
         settings.bands[0].gain_db = 6.0;
-        fs::write(&legacy, serde_json::to_vec(&settings).unwrap()).unwrap();
+        let mut document = serde_json::to_value(settings).unwrap();
+        document.as_object_mut().unwrap().remove("reverb");
+        fs::write(&legacy, serde_json::to_vec(&document).unwrap()).unwrap();
         let imported = store.import(&legacy).unwrap();
         assert_eq!(imported.name, "Legacy");
         assert_eq!(imported.settings.bands[0].gain_db, 6.0);
+        assert_eq!(imported.settings.reverb, super::super::eq::ReverbSettings::default());
         fs::remove_dir_all(&directory).ok();
     }
 
@@ -444,9 +449,10 @@ mod tests {
             assert_eq!(imported.settings.bands[4], bands[8]);
             assert_eq!(imported.settings.bands[5], bands[9]);
             assert_eq!(imported.settings.solo, Some(5));
-            assert_eq!(imported.settings.trim_db, -3.0);
+            assert_eq!(imported.settings.level_db, -3.0);
             assert!(!imported.settings.limiter);
             assert_eq!(imported.settings.analyze, super::super::eq::Analysis::Post);
+            assert_eq!(imported.settings.reverb, super::super::eq::ReverbSettings::default());
         }
         assert_eq!(store.list().len(), 3);
         fs::remove_dir_all(&directory).ok();

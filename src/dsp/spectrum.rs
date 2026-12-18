@@ -124,37 +124,43 @@ impl Resolution {
         channels: usize,
         bands: std::ops::Range<usize>,
     ) -> Self {
-        let edges: Vec<f32> = ISO_THIRD_OCTAVE
-            .windows(2)
-            .map(|pair| (pair[0] * pair[1]).sqrt())
-            .collect();
-        let mut first_bin = 0;
-        let mut bin_band = Vec::new();
-        for bin in 0..=size / 2 {
-            let freq = bin as f32 * sample_rate / size as f32;
-            let band = edges.partition_point(|edge| *edge <= freq);
-            if bands.contains(&band) {
-                if bin_band.is_empty() {
-                    first_bin = bin;
-                }
-                bin_band.push(band);
-            }
-        }
-        let seconds = hop as f32 / sample_rate;
-        Self {
+        let mut resolution = Self {
             window: (0..size).map(|index| hann(index, size)).collect(),
             re: vec![0.0; size],
             im: vec![0.0; size],
             twiddles: fft_twiddles(size),
-            first_bin,
-            bin_band,
+            first_bin: 0,
+            bin_band: Vec::with_capacity(size / 2 + 1),
             // One-sided Hann power, averaged across channels. DC and Nyquist
             // get half this factor below because they have no mirrored bin.
             calibration: 2.0 / (size as f32 * size as f32 * 0.375 * channels as f32),
-            attack: 1.0 - (-seconds / ATTACK_SECONDS).exp(),
-            release: 1.0 - (-seconds / RELEASE_SECONDS).exp(),
-            peak_decay: PEAK_DECAY_DB_PER_SECOND * seconds,
+            attack: 0.0,
+            release: 0.0,
+            peak_decay: 0.0,
+        };
+        resolution.retune(hop, sample_rate, bands);
+        resolution
+    }
+
+    fn retune(&mut self, hop: usize, sample_rate: f32, bands: std::ops::Range<usize>) {
+        let edges: [f32; BAND_BINS - 1] = std::array::from_fn(|i| {
+            (ISO_THIRD_OCTAVE[i] * ISO_THIRD_OCTAVE[i + 1]).sqrt()
+        });
+        let size = self.window.len();
+        self.first_bin = 0;
+        self.bin_band.clear();
+        for bin in 0..=size / 2 {
+            let freq = bin as f32 * sample_rate / size as f32;
+            let band = edges.partition_point(|edge| *edge <= freq);
+            if bands.contains(&band) {
+                if self.bin_band.is_empty() { self.first_bin = bin; }
+                self.bin_band.push(band);
+            }
         }
+        let seconds = hop as f32 / sample_rate;
+        self.attack = 1.0 - (-seconds / ATTACK_SECONDS).exp();
+        self.release = 1.0 - (-seconds / RELEASE_SECONDS).exp();
+        self.peak_decay = PEAK_DECAY_DB_PER_SECOND * seconds;
     }
 
     fn measure(&mut self, history: &[f32], position: usize, channels: usize) -> MeasuredPower {
@@ -289,8 +295,28 @@ impl Analyzer {
     #[allow(dead_code)]
     pub fn set_sample_rate(&mut self, sample_rate: f32) {
         if sample_rate.is_finite() && sample_rate > 0.0 && sample_rate != self.sample_rate {
-            *self = Self::with_channels(sample_rate, self.channels);
+            self.sample_rate = sample_rate;
+            self.short.retune(SHORT_HOP, sample_rate, FIRST_SHORT_BAND..BAND_BINS);
+            self.low.retune(LOW_HOP, sample_rate, 0..FIRST_SHORT_BAND);
+            self.reset();
         }
+    }
+
+    /// Discard the previous measurement when switching between input and output.
+    pub fn reset(&mut self) {
+        self.history.fill(0.0);
+        self.position = 0;
+        self.since_short = 0;
+        self.since_low = 0;
+        self.energy = [0.0; BAND_BINS];
+        self.bands = [FLOOR_DB; BAND_BINS];
+        self.peaks = [FLOOR_DB; BAND_BINS];
+        self.stereo_energy = [[0.0; BAND_BINS]; 4];
+        self.stereo_bands = [[FLOOR_DB; BAND_BINS]; 4];
+        self.correlation_sums = [0.0; 5];
+        self.correlation_frames = 0;
+        self.correlation = None;
+        self.frames = 0;
     }
 
     /// Accept complete interleaved frames in the constructor's channel format.

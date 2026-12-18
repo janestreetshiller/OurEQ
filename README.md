@@ -5,6 +5,46 @@ per-application EQ bypass, and a six-band equalizer with a 31-band analyzer
 and per-output presets. It replaces the standalone OurEQ bar icon and the
 stock Audio entry with one control in the same place.
 
+## Install
+
+On an Omarchy desktop, paste this into a terminal:
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/janestreetshiller/OurEQ/master/install.sh -o /tmp/oureq-install.sh
+bash /tmp/oureq-install.sh
+```
+
+Or download the archive for your architecture from
+[Releases](https://github.com/janestreetshiller/OurEQ/releases/latest), unpack
+it, and run `bash install.sh`. The installer verifies the release checksum,
+installs under `~/.local` (override with `PREFIX=`), seats OurEQ in Omarchy's
+existing Audio slot, wires the media keys, and starts the user service. It
+needs no root password, only an Omarchy/Hyprland session with PipeWire, Python 3,
+systemd-user, and `curl`/`tar`.
+
+Remove it with `bash uninstall.sh` from the unpacked release, or
+`bash ~/.local/share/ouros/audio/uninstall.sh` after removing the archive.
+Omarchy's stock Audio control returns to its original place. Saved presets and
+output profiles under `~/.local/share/oureq` are kept.
+
+The repository root is also a valid Omarchy plugin folder
+(`omarchy plugin validate .`); the release installer installs the engine and
+the `oureq.bar` widget together so neither is left half-configured.
+
+## What changed in 1.9.0
+
+- The audio path runs through a native PipeWire filter graph with a private
+  session-recovery guard; the bar self-heals and retries the enabled engine
+  instead of leaving the stock slider in place.
+- Passive pass filters gain 12, 24, 36 and 48 dB/oct slopes, and an optional
+  convolution reverb adds mix, decay and tone controls.
+- **Set up Spotify** walks through the owner's Soloist key in a temporary
+  terminal, keeping the key off command lines and in the private env file.
+- The bar speaker icon draws live output level in three waves and drops the
+  unreachable card that never shipped.
+- One-command installation and removal now configure the Audio slot, bindings,
+  service and plugin atomically with rollback.
+
 ## Shape
 
 Open **Audio** from the Omarchy bar to open OurEQ's own sound card at the
@@ -229,6 +269,15 @@ either device's volume or mute. An output without a saved curve starts flat.
     oureq --mute-toggle       toggle the output's mute
     oureq --set-output SINK   select an output without changing its level
     oureq --source-eq ID off  bypass EQ for a source listed by --status
+    oureq --band-kind 2 low_pass
+    oureq --band-slope 2 48   set a pass filter's slope in dB/oct
+    oureq --level -6          set the manual output trim in dB
+    oureq --reverb 0.2 1.8 0.5
+    oureq --solo 2 | off      audition one band
+    oureq --limiter on | off
+    oureq --analyze input | output
+    oureq --media play-pause  control the active media source
+    oureq --setup-spotify     connect Spotify with your own Soloist key
     oureq --bypass            flip bypass without opening the panel
     oureq --quit              stop and restore the output
     oureq --restore           put the output back after a run that was killed
@@ -252,7 +301,7 @@ the complete EQ settings; these commands update the open card and saved
 output profile without changing the physical master:
 
     oureq --band 4 1000 3 1   # band 4: 1 kHz, +3 dB, Q 1; keep its filter type
-    oureq --trim -2
+    oureq --level -2          # manual output trim, independent of master volume
     oureq --eq off
     oureq --limiter on
 
@@ -281,63 +330,31 @@ an extra decorative display.
 
 ## OurMixer
 
-OurMixer is the next expansion: reverb, FX and broader sound shaping, composed
-around this same master volume and output path. OurEQ remains the working EQ;
-reverb and FX remain the expansion direction, not features claimed in this release.
-
-## Install
-
-From an unpacked release directory:
-
-    ./install.sh                # install and enable the Omarchy Audio integration
-    ./install.sh --no-bar       # standalone binary and desktop entry
-
-    tools/package.sh            # build dist/oureq-<version>-<arch>.tar.gz
-
-Verify the archive with `sha256sum -c` against its `.sha256` file. The
-integration starts OurEQ with the graphical session; `systemctl --user
-start oureq.service` activates it in an already running session. Quit a
-manually launched older copy first.
+OurEQ remains the working equalizer and output master. The optional convolution
+reverb in 1.9.0 is the first stage of OurMixer, sharing the same native PipeWire
+path, limiter and per-output profiles.
 
 ## Build
 
-    cargo build --release
+Requirements are a Rust 2024 toolchain, Python 3, the `libpipewire-0.3`
+development package, and the usual GPUI/Wayland build libraries.
+
+    cargo build --locked --release
     cargo test --release
+    python3 packaging/test_setup.py
+    tools/package.sh          # native x86_64 or aarch64 archive + SHA-256
 
-Cross build for the station (aarch64) from the hub:
+Run the native audio acceptance suites against a private PipeWire server when
+the PipeWire, WirePlumber and D-Bus tools are installed:
 
-    CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER=clang \
-    RUSTFLAGS="-Clink-arg=--target=aarch64-linux-gnu \
-      -Clink-arg=--sysroot=$HOME/Dependencies/aarch64-sysroot \
-      -Clink-arg=-fuse-ld=lld \
-      -Clink-arg=-B$(dirname "$(rustc --print target-libdir)")/bin/gcc-ld" \
-    cargo build --release --target aarch64-unknown-linux-gnu
+    python3 tests/native_audio.py "$PWD/target/release/oureq"
 
-`clang` must drive the link; passing `ld.lld` directly produces a binary that
-segfaults at startup on the station.
-
-## Seeing and proving it
-
-    tools/preview.sh /tmp/oureq-shots
-
-renders the panel offscreen (`oureq --snapshot <file.ppm> --view
-panel|shaped|presets|more|spotify|stereo|mid-side|keys`) and then, on a private headless
-wlroots compositor, captures it as a drop-down over a window and folded again.
-
-    tools/measure.sh
-
-plays a 1 kHz tone into the equalizer sink, captures what reaches a private
-probe sink with the panel folded, and prints the level for a flat shape, a
-+6 dB node, a −6 dB node and bypass. It puts the machine's output back when it
-finishes.
-
-`cargo test` covers the snapping grid, Q ranges per node type, the peak width
-formula, solo, bypass, direct band gain, the limiter, undo/redo, reordering, presets,
-per-output profiles, the ISO RTA bands and their dBFS calibration, the panel's
-layout and interactions (menu, drag, wheel, double-click, keys, faders, mute),
-and — against stand-in audio tools, so no audio server is needed — the mixer
-carrying the device level, quitting, `SIGKILL`, `--restore` and the recovery that
-runs before a launch installs its sink.
+`cargo test --release` covers DSP behavior, snapping, Q rules, pass slopes,
+reverb, limiting, presets, per-output profiles, panel interactions, the mixer,
+process lifetime and watchdog recovery against stand-in audio tools. The
+`tests/native_*.py` suites exercise real PCM and control commands on a private
+PipeWire server. `packaging/test_setup.py` covers one-click activation,
+rollback and the stock-Audio restoration path.
 
 ## Layout
 
@@ -347,13 +364,15 @@ runs before a launch installs its sink.
     src/ui.rs          the panel: layout, interaction, menus, snapshot
     src/theme.rs       the Omarchy palette and the shell typeface
     src/soloist.rs     Spotify Soloist: detection, linking and playback
-    src/audio.rs       private sink, pipeline, sessions, mixer, profiles, recovery
-    src/dsp/           biquads, cascade, limiter, RTA analyzer, snapping, history
-    plugin/oureq.bar/  the native Omarchy Audio replacement
-    packaging/        installer, launcher, keys, Spotify transport and user service
+    src/audio.rs       native PipeWire graph, sessions, mixer, profiles, recovery
+    src/dsp/           biquads, cascade, limiter, reverb, RTA analyzer, presets
+    src/linux.rs       Omarchy commands, control socket, watchdog, lifetime
+    Bar.qml            the native Omarchy Audio replacement (repo root is the plugin)
+    packaging/         activation, launcher, keys, Spotify transport and user service
+    install.sh         one-step installer; uninstall.sh restores stock Audio
     tools/             preview, measurement, packaging
 
 ## License
 
-IBM Plex Sans is bundled under the SIL Open Font License (`assets/`) for machines
-that have no fontconfig match.
+OurEQ is MIT licensed (`LICENSE`). IBM Plex Sans is bundled under the SIL Open
+Font License (`assets/`) for machines that have no fontconfig match.

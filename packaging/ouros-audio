@@ -1,0 +1,122 @@
+#!/usr/bin/env bash
+# One entrypoint for the bundled desktop audio plugin and its host integrations.
+set -euo pipefail
+
+here=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -L)
+bin="$here/../../../bin"
+
+music_profile() {
+  local unit
+  unit=$(busctl --user --timeout=2 --json=short call org.freedesktop.systemd1 \
+    /org/freedesktop/systemd1 org.freedesktop.systemd1.Manager LoadUnit s ouros.service \
+    2>/dev/null | jq -er '.data[0]') || return 0
+  busctl --user --timeout=2 --json=short get-property org.freedesktop.systemd1 \
+    "$unit" org.freedesktop.systemd1.Service ExecStart 2>/dev/null |
+    jq -r '.data[0][1] as $args | ($args | index("--state-directory")) as $i |
+      if $i == null then empty else $args[$i+1] // empty end' || true
+}
+
+case ${1-} in
+  enable|disable) exec python3 "$here/setup.py" "$@" ;;
+  status) exec "$bin/oureq" --status ;;
+  editor)
+    shift
+    if (( $# == 0 )); then set -- --show; fi
+    if (( $# == 1 )); then
+      case $1 in
+        --show) panel_action=summon ;;
+        --toggle) panel_action=toggle ;;
+        --hide) panel_action=hide ;;
+        *) panel_action= ;;
+      esac
+      if [[ -n $panel_action ]]; then
+        exec omarchy-shell shell "$panel_action" oureq.bar
+      fi
+    fi
+    exec "$bin/oureq" "$@"
+    ;;
+  music|spotify)
+    if [[ $1 == music ]]; then
+      args=("$bin/ouros" --music-player)
+    else
+      case ${2-} in saved-status|like|unlike) ;; *) exit 2 ;; esac
+      [[ $# == 3 && $3 =~ ^spotify:track:[A-Za-z0-9]{22}$ ]] || exit 2
+      args=("$bin/ouros-display" "spotify-$2" --uri "$3")
+    fi
+    profile=$(music_profile)
+    if [[ -n $profile ]]; then args+=(--state-directory "$profile"); fi
+    exec "${args[@]}"
+    ;;
+  media) shift ;;
+  *) printf 'Usage: ouros audio {enable|disable|status|editor|music|media COMMAND}\n' >&2; exit 2 ;;
+esac
+
+verb=${1:-}
+case "$verb" in
+  play) method=Play ;;
+  pause) method=Pause ;;
+  play-pause) method=PlayPause ;;
+  next) method=Next ;;
+  previous) method=Previous ;;
+  forward) method=Next; seek_us=10000000 ;;
+  rewind) method=Previous; seek_us=-10000000 ;;
+  *) printf 'Usage: ouros audio media {play|pause|play-pause|next|previous|forward|rewind}\n' >&2; exit 2 ;;
+esac
+
+# One owner orders active Soloist commands and applies the same output cut as
+# the Audio card. A command whose delivery is uncertain must not be repeated.
+fallback_soloist=true
+if [[ -x "$bin/oureq" ]]; then
+  if "$bin/oureq" --media "$verb"; then
+    exit 0
+  else
+    case $? in
+      3) ;;                           # controller absent: keep old handoff
+      4) fallback_soloist=false ;;     # controller confirms Soloist is inactive
+      *) exit 1 ;;
+    esac
+  fi
+fi
+
+# Serialize slow fallback queries and commands only when a controller is not
+# handling the active Spotify receiver.
+if [[ -n ${XDG_RUNTIME_DIR:-} ]]; then
+  exec 9>"$XDG_RUNTIME_DIR/oureq-media.lock"
+  flock -w 3 9
+fi
+
+if $fallback_soloist && command -v soloist >/dev/null; then
+  state=$(timeout 3 soloist ctl now --json 2>/dev/null || true)
+  if jq -e '.is_active == true' >/dev/null 2>&1 <<<"$state"; then
+    case "$verb" in
+      play-pause)
+        if jq -e '.status == "playing"' >/dev/null <<<"$state"; then
+          verb=pause
+        else
+          verb=play
+        fi ;;
+      previous) verb=prev ;;
+      forward) verb=next ;;
+      rewind) verb=prev ;;
+    esac
+    # Do not retry on a different player after a command has been sent.
+    exec timeout 3 soloist ctl "$verb"
+  fi
+fi
+
+# Keep Spotify Desktop's priority while it is playing, but let the shell
+# select the player when Spotify is idle or absent. Use the unique owner
+# for both the state read and the command so neither can start Spotify.
+owner=$(busctl --user --timeout=3 --json=short call org.freedesktop.DBus \
+  /org/freedesktop/DBus org.freedesktop.DBus GetNameOwner s org.mpris.MediaPlayer2.spotify 2>/dev/null |
+  jq -er '.data[0]' || true)
+if [[ -n $owner ]] && busctl --user --timeout=3 --json=short get-property \
+  "$owner" /org/mpris/MediaPlayer2 org.mpris.MediaPlayer2.Player PlaybackStatus 2>/dev/null |
+  jq -e '.data == "Playing"' >/dev/null; then
+  # Once sent, even a failed command may have taken effect. Do not fall through.
+  if [[ -n ${seek_us:-} ]]; then
+    exec busctl --user --timeout=3 call "$owner" /org/mpris/MediaPlayer2 org.mpris.MediaPlayer2.Player Seek x "$seek_us"
+  fi
+  exec busctl --user --timeout=3 call "$owner" /org/mpris/MediaPlayer2 org.mpris.MediaPlayer2.Player "$method"
+fi
+exec omarchy-shell media "${method,}"

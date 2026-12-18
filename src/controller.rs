@@ -7,11 +7,15 @@ use crate::{shell, soloist};
 use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Condvar, Mutex, mpsc};
+use std::sync::{Arc, Condvar, Mutex, Weak, mpsc};
 use std::time::{Duration, Instant};
 
+/// Cheap in-process tick: Spotify state, snapshot, state file. Spawns nothing.
 const REFRESH: Duration = Duration::from_millis(400);
-const DEVICES: Duration = Duration::from_secs(3);
+/// Graph inspection (pactl/pw-dump) runs on PipeWire events; this is only the safety net.
+const HEARTBEAT: Duration = Duration::from_secs(30);
+/// Coalesce an event burst (hotplug, stream start) into one inspection.
+const SETTLE: Duration = Duration::from_millis(120);
 const QUEUE: usize = 64;
 const HOLD_DELAY: Duration = Duration::from_millis(240);
 const HOLD_STEP: Duration = Duration::from_micros(62_500);
@@ -36,7 +40,6 @@ pub struct KeyPress {
     pub step: u8,
     pub started: Instant,
     pub held: Arc<AtomicBool>,
-    pub connected: Arc<AtomicBool>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -74,13 +77,18 @@ pub enum Action {
     VolumeStep(f32),
     MuteToggle,
     KeyPress(KeyPress),
-    KeyMute(Arc<AtomicBool>),
+    KeyMute,
     Output(String),
     SourceEq(u64, bool),
     Bypass(Option<bool>),
     Band(usize, f32, f32, f32),
-    Trim(f32),
+    BandKind(usize, crate::dsp::eq::BandKind),
+    BandSlope(usize, u8),
+    Solo(Option<usize>),
+    LevelDb(f32),
+    Reverb(crate::dsp::eq::ReverbSettings),
     Limiter(bool),
+    Analyze(crate::dsp::Analysis),
     Edit(Edit),
     Preset(PresetAction, u64, mpsc::SyncSender<Result<PresetResult, String>>),
 }
@@ -89,6 +97,12 @@ pub enum Action {
 pub struct Level {
     pub percent: u8,
     pub muted: bool,
+}
+
+#[derive(Clone)]
+pub struct MediaOsd {
+    pub icon: &'static str,
+    pub message: String,
 }
 
 pub type ResultReply = Result<Option<Level>, String>;
@@ -148,8 +162,11 @@ struct Pending {
 struct Shared {
     pending: Mutex<Pending>,
     ready: Condvar,
+    /// Set by the PipeWire event watcher; cleared just before the graph is inspected.
+    graph_dirty: AtomicBool,
     snapshot: Mutex<Arc<Snapshot>>,
     key_level: Mutex<Option<(u64, Level)>>,
+    key_media: Mutex<Option<(u64, MediaOsd)>>,
 }
 
 #[derive(Clone)]
@@ -168,6 +185,16 @@ impl Controller {
         *self.shared.key_level.lock().unwrap()
     }
 
+    pub fn key_media(&self) -> Option<(u64, MediaOsd)> {
+        self.shared.key_media.lock().unwrap().clone()
+    }
+
+    pub fn record_key_media(&self, icon: &'static str, message: String) {
+        let mut slot = self.shared.key_media.lock().unwrap();
+        let next = slot.as_ref().map_or(1, |(seq, _)| seq.wrapping_add(1));
+        *slot = Some((next, MediaOsd { icon, message }));
+    }
+
     pub fn spotify_command(&self, command: soloist::Transport) -> Result<(), String> {
         self.spotify.send(command)
     }
@@ -179,7 +206,8 @@ impl Controller {
         }
         let coalesce = pending.actions.back().is_some_and(|previous| {
             match (&previous.action, &action) {
-                (Action::Volume(_), Action::Volume(_)) => true,
+                (Action::Volume(_), Action::Volume(_))
+                | (Action::LevelDb(_), Action::LevelDb(_)) => true,
                 (Action::Edit(old), Action::Edit(new)) => old.generation == new.generation
                     && old.save == Save::Live && !old.set_bypass,
                 _ => false,
@@ -209,39 +237,102 @@ impl Controller {
     }
 }
 
+/// Does a `pactl subscribe` line describe a change OurEQ has to reconcile?
+/// Client/module churn (including OurEQ's own pactl calls) and capture
+/// streams are ignored, so inspecting the graph never re-triggers itself.
+fn graph_event(line: &str) -> bool {
+    let Some(rest) = line.strip_prefix("Event '") else { return false };
+    let Some((_, facility)) = rest.split_once("' on ") else { return false };
+    let facility = facility.split(" #").next().unwrap_or(facility).trim();
+    matches!(facility, "sink" | "sink-input" | "server" | "card")
+}
+
+/// One long-lived PipeWire event stream replaces polling. If the stream ends
+/// (PipeWire restarted), the graph is marked dirty and the stream is reopened.
+fn watch_graph(shared: Weak<Shared>) {
+    use std::io::{BufRead, BufReader};
+    use std::os::unix::process::CommandExt;
+    use std::process::{Command, Stdio};
+    let mark = |shared: &Shared| {
+        shared.graph_dirty.store(true, Ordering::Release);
+        // Take the queue lock so the wake cannot fall between the worker's
+        // predicate check and its wait.
+        drop(shared.pending.lock().unwrap());
+        shared.ready.notify_one();
+    };
+    let spawned = std::thread::Builder::new().name("oureq-graph-events".into()).spawn(move || loop {
+        let mut command = Command::new("pactl");
+        command.arg("subscribe").stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null());
+        // The subscriber must not outlive OurEQ.
+        unsafe { command.pre_exec(|| { libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGTERM); Ok(()) }); }
+        if let Ok(mut child) = command.spawn() {
+            if let Some(stdout) = child.stdout.take() {
+                for line in BufReader::new(stdout).lines() {
+                    let Ok(line) = line else { break };
+                    let Some(shared) = shared.upgrade() else { let _ = child.kill(); return };
+                    if graph_event(&line) { mark(&shared); }
+                }
+            }
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+        let Some(alive) = shared.upgrade() else { return };
+        mark(&alive);
+        drop(alive);
+        std::thread::sleep(Duration::from_secs(1));
+    });
+    if let Err(error) = spawned { eprintln!("oureq: graph event watcher did not start: {error}"); }
+}
+
 struct ActiveRamp {
     walk: VolumeRamp,
     error_reply: Option<Reply>,
     sequence: u64,
 }
 
-struct KeyHold {
-    press: KeyPress,
-    sequence: u64,
+pub(super) struct KeyRepeat {
+    pub(super) key: VolumeKey,
+    step: u8,
+    started: Instant,
     first: u8,
-    current: u8,
-    next: Instant,
+    pub(super) current: u8,
+    pub(super) next: Instant,
 }
 
-impl KeyHold {
-    fn new(press: KeyPress, sequence: u64, first: u8) -> Self {
-        let next = press.started + HOLD_DELAY;
-        Self { press, sequence, first, current: first, next }
+impl KeyRepeat {
+    pub(super) fn new(key: VolumeKey, step: u8, started: Instant, first: u8) -> Self {
+        Self { key, step, started, first, current: first, next: started + HOLD_DELAY }
     }
 
-    fn target(&self, now: Instant) -> (u8, Instant) {
-        let extra = now.saturating_duration_since(self.press.started + HOLD_DELAY);
+    pub(super) fn target(&self, now: Instant) -> (u8, Instant) {
+        let extra = now.saturating_duration_since(self.started + HOLD_DELAY);
         let phase = extra.as_micros() % HOLD_STEP.as_micros();
         let steps = (extra.as_micros() / HOLD_STEP.as_micros() + 1).min(100) as u8;
-        let catch_up = self.press.step.max(2);
-        let target = self.press.key.offset(self.first, steps.saturating_mul(self.press.step))
+        let catch_up = self.step.max(2);
+        let target = self.key.offset(self.first, steps.saturating_mul(self.step))
             .clamp(self.current.saturating_sub(catch_up), self.current.saturating_add(catch_up));
         (target, now + HOLD_STEP - Duration::from_micros(phase as u64))
     }
 
+    pub(super) fn at_bound(&self) -> bool {
+        self.key.offset(self.current, 1) == self.current
+    }
+}
+
+struct KeyHold {
+    press: KeyPress,
+    sequence: u64,
+    repeat: KeyRepeat,
+}
+
+impl KeyHold {
+    fn new(press: KeyPress, sequence: u64, first: u8) -> Self {
+        let repeat = KeyRepeat::new(press.key, press.step, press.started, first);
+        Self { press, sequence, repeat }
+    }
+
     fn active(&self) -> bool {
-        self.press.held.load(Ordering::Acquire) && self.press.connected.load(Ordering::Acquire)
-            && self.press.key.offset(self.current, 1) != self.current
+        self.press.held.load(Ordering::Acquire) && !self.repeat.at_bound()
     }
 }
 
@@ -257,7 +348,8 @@ pub struct Worker {
     next_tick: Instant,
     frame: Frame,
     next_refresh: Instant,
-    next_devices: Instant,
+    next_inspect: Instant,
+    earliest_inspect: Instant,
     active: bool,
     route_revision: u64,
     runtime: PathBuf,
@@ -292,19 +384,23 @@ impl Worker {
         let controller = Controller {
             shared: Arc::new(Shared {
                 pending: Mutex::default(), ready: Condvar::new(),
+                graph_dirty: AtomicBool::new(false),
                 snapshot: Mutex::new(Arc::new(state.clone())),
                 key_level: Mutex::default(),
+                key_media: Mutex::default(),
             }),
             frame: engine.frame_reader(),
             spotify: Arc::new(soloist::Client::new()),
         };
+        watch_graph(Arc::downgrade(&controller.shared));
         let now = Instant::now();
         let mixer = engine.mixer();
         let route_revision = engine.route_revision();
         let mut worker = Self {
             controller, engine, store, state, mixer, ramp: None, next_tick: now,
             key_hold: None, key_sequence: 0,
-            frame: Frame::default(), next_refresh: now + REFRESH, next_devices: now,
+            frame: Frame::default(), next_refresh: now + REFRESH,
+            next_inspect: now + HEARTBEAT, earliest_inspect: now,
             active, route_revision, runtime: audio::runtime_directory(),
         };
         worker.refresh_devices();
@@ -326,9 +422,8 @@ impl Worker {
             if let Some(hold) = &self.key_hold
                 && !hold.active()
             {
-                let cancel_repeat = hold.current != hold.first
-                    && (!hold.press.held.load(Ordering::Acquire)
-                        || !hold.press.connected.load(Ordering::Acquire))
+                let cancel_repeat = hold.repeat.current != hold.repeat.first
+                    && !hold.press.held.load(Ordering::Acquire)
                     && self.ramp.as_ref().is_some_and(|ramp| ramp.sequence == hold.sequence);
                 self.key_hold = None;
                 // A released tap must finish its 1/5% move. A released hold
@@ -346,20 +441,32 @@ impl Worker {
             if self.ramp.is_some() && now >= self.next_tick {
                 self.tick_ramp();
             }
-            if now >= self.next_refresh {
+            let shared = Arc::clone(&self.controller.shared);
+            let dirty = shared.graph_dirty.load(Ordering::Acquire);
+            // A dead route is repaired every tick, as before; a live one waits for events.
+            let inspect = now >= self.next_inspect || !self.active
+                || (dirty && now >= self.earliest_inspect);
+            if inspect || now >= self.next_refresh {
                 self.next_refresh = now + REFRESH;
-                let result = self.engine.reconcile();
-                self.sync_output();
-                self.update_error(result);
-                self.read_mixer();
-                if now >= self.next_devices { self.refresh_devices(); }
+                if inspect {
+                    shared.graph_dirty.store(false, Ordering::Release);
+                    self.next_inspect = now + HEARTBEAT;
+                    self.earliest_inspect = now + SETTLE;
+                    let result = self.engine.reconcile();
+                    self.sync_output();
+                    self.update_error(result);
+                    self.read_mixer();
+                    self.refresh_devices();
+                } else {
+                    self.sync_output();
+                }
                 if let Some(update) = self.controller.spotify.latest() {
                     self.state.spotify = update;
                 }
                 self.publish_snapshot();
                 self.write_state(visual);
             }
-            if self.key_hold.as_ref().is_some_and(|hold| Instant::now() >= hold.next) {
+            if self.key_hold.as_ref().is_some_and(|hold| Instant::now() >= hold.repeat.next) {
                 self.tick_key();
             }
             let request = {
@@ -369,10 +476,13 @@ impl Worker {
                 if pending.actions.is_empty() {
                     let next = if self.ramp.is_some() { self.next_tick.min(self.next_refresh) }
                                else { self.next_refresh };
-                    let next = self.key_hold.as_ref().map_or(next, |hold| next.min(hold.next));
+                    let next = self.key_hold.as_ref().map_or(next, |hold| next.min(hold.repeat.next));
+                    let was_dirty = shared.graph_dirty.load(Ordering::Acquire);
+                    let next = if was_dirty { next.min(self.earliest_inspect) } else { next };
                     let delay = next.saturating_duration_since(Instant::now());
                     pending = shared.ready.wait_timeout_while(pending, delay, |pending| {
                         !pending.quit && pending.actions.is_empty()
+                            && (was_dirty || !shared.graph_dirty.load(Ordering::Acquire))
                     }).unwrap().0;
                     if pending.quit { break; }
                 }
@@ -391,9 +501,10 @@ impl Worker {
         // A dropped stream is not a source of new commands on reconnect.
         if reply.as_ref().is_some_and(|reply| !reply.connected()) { return; }
         let readout = reply.as_ref().is_some_and(|reply| reply.connected.is_some());
-        let urgent = matches!(&action, Action::VolumeStep(_) | Action::MuteToggle | Action::KeyMute(_)
+        let urgent = matches!(&action, Action::VolumeStep(_) | Action::MuteToggle | Action::KeyMute
             | Action::SourceEq(..) | Action::Output(_) | Action::Bypass(_)
-            | Action::Band(..) | Action::Trim(_) | Action::Limiter(_));
+            | Action::Band(..) | Action::BandKind(..) | Action::BandSlope(..) | Action::Solo(_)
+            | Action::LevelDb(_) | Action::Reverb(_) | Action::Limiter(_) | Action::Analyze(_));
         if matches!(&action, Action::Volume(_) | Action::VolumeStep(_) | Action::Output(_)) {
             self.key_hold = None;
         }
@@ -402,12 +513,10 @@ impl Worker {
             Action::Volume(target) => self.volume(target, sequence, &mut reply).map(|()| None),
             Action::VolumeStep(step) => self.step(step, sequence, readout).map(Some),
             Action::MuteToggle => self.toggle_mute(readout).map(Some),
-            Action::KeyPress(press) => {
-                if !press.connected.load(Ordering::Acquire) { return; }
-                self.press_key(press, sequence).map(|()| None)
-            }
-            Action::KeyMute(connected) => {
-                if !connected.load(Ordering::Acquire) { return; }
+            // An accepted edge is a tap even if the bridge has released the
+            // hold or disconnected by the time the mixer processes it.
+            Action::KeyPress(press) => self.press_key(press, sequence).map(|()| None),
+            Action::KeyMute => {
                 self.toggle_mute(true).map(|level| {
                     self.publish_key_level(level);
                     None
@@ -439,14 +548,64 @@ impl Worker {
             Action::Band(index, freq, gain, q) => {
                 self.edit_band(index, freq, gain, q).map(|()| None)
             }
-            Action::Trim(db) => {
-                if db.is_finite() && (-crate::dsp::TRIM_LIMIT..=crate::dsp::TRIM_LIMIT).contains(&db) {
-                    self.state.settings.trim_db = db;
+            Action::BandKind(index, kind) => {
+                if let Some(band) = self.state.settings.bands.get_mut(index) {
+                    band.set_kind(kind);
                     self.save_control_edit();
                     Ok(None)
                 } else {
-                    Err("Trim must be finite and between -18 and 18 dB.".into())
+                    Err("Band index must be between 1 and 6.".into())
                 }
+            }
+            Action::BandSlope(index, slope) => {
+                match self.state.settings.bands.get_mut(index) {
+                    None => Err("Band index must be between 1 and 6.".into()),
+                    Some(band) if band.kind.uses_gain() =>
+                        Err("Band slope is only available for low_pass and high_pass filters.".into()),
+                    Some(_) if !crate::dsp::eq::PASS_SLOPES.contains(&slope) =>
+                        Err("Band slope must be 12, 24, 36, or 48 dB/oct.".into()),
+                    Some(band) => {
+                        band.slope_db_oct = slope;
+                        self.save_control_edit();
+                        Ok(None)
+                    }
+                }
+            }
+            Action::Solo(index) => {
+                if index.is_some_and(|index| index >= self.state.settings.bands.len()) {
+                    Err("Solo needs a band index between 1 and 6, or off.".into())
+                } else {
+                    self.state.settings.solo = index;
+                    self.save_control_edit();
+                    Ok(None)
+                }
+            }
+            Action::LevelDb(db) => {
+                if db.is_finite() && (crate::dsp::LEVEL_MIN_DB..=crate::dsp::LEVEL_MAX_DB).contains(&db) {
+                    self.state.settings.level_db = db;
+                    self.state.settings.level_migration_db = None;
+                    self.save_settings(Save::Profile);
+                    Ok(None)
+                } else {
+                    Err("Level must be finite and between -60 and 0 dB.".into())
+                }
+            }
+            Action::Reverb(reverb) => {
+                if reverb.mix.is_finite() && (0.0..=1.0).contains(&reverb.mix)
+                    && reverb.decay_seconds.is_finite() && (0.2..=8.0).contains(&reverb.decay_seconds)
+                    && reverb.tone.is_finite() && (0.0..=1.0).contains(&reverb.tone)
+                {
+                    self.state.settings.reverb = reverb;
+                    self.save_control_edit();
+                    Ok(None)
+                } else {
+                    Err("Reverb needs Mix 0..1, Decay 0.2..8 seconds, and Tone 0..1.".into())
+                }
+            }
+            Action::Analyze(analysis) => {
+                self.state.settings.analyze = analysis;
+                self.save_control_edit();
+                Ok(None)
             }
             Action::Limiter(enabled) => {
                 self.state.settings.limiter = enabled;
@@ -454,14 +613,20 @@ impl Worker {
                 Ok(None)
             }
             Action::Edit(edit) => {
-                if edit.generation == self.state.generation {
+                if edit.generation != self.state.generation {
+                    Err("The audio settings changed during this edit. Refresh and try again.".into())
+                } else {
                     let bypass = if edit.set_bypass { edit.settings.bypass } else { self.state.settings.bypass };
+                    let level_db = self.state.settings.level_db;
+                    let level_migration_db = self.state.settings.level_migration_db;
                     self.state.settings = edit.settings.sanitized();
+                    self.state.settings.level_db = level_db;
+                    self.state.settings.level_migration_db = level_migration_db;
                     self.state.settings.bypass = bypass;
                     if edit.save != Save::Live { self.state.preset = edit.preset; }
                     self.save_settings(edit.save);
+                    Ok(None)
                 }
-                Ok(None)
             }
             Action::Preset(action, generation, sender) => {
                 let result = self.edit_preset(action, generation);
@@ -538,9 +703,9 @@ impl Worker {
     fn tick_key(&mut self) {
         let Some(mut hold) = self.key_hold.take() else { return };
         if !hold.active() { return; }
-        let (percent, next) = hold.target(Instant::now());
-        hold.next = next;
-        if self.ramp.is_none() && percent != hold.current {
+        let (percent, next) = hold.repeat.target(Instant::now());
+        hold.repeat.next = next;
+        if self.ramp.is_none() && percent != hold.repeat.current {
             let mut reply = None;
             if let Err(error) = self.volume(percent, hold.sequence, &mut reply) {
                 self.state.notice = Some((hold.sequence, error));
@@ -548,7 +713,7 @@ impl Worker {
                 self.publish_snapshot();
                 return;
             }
-            hold.current = percent;
+            hold.repeat.current = percent;
             self.publish_key_level(Level { percent, muted: self.state.muted });
             self.publish_snapshot();
         }
@@ -670,7 +835,7 @@ impl Worker {
         if let Some(mixer) = &self.mixer {
             if self.ramp.is_none() {
                 let percent = mixer.read_percent().ok();
-                if self.key_hold.as_ref().is_some_and(|hold| percent != Some(u32::from(hold.current))) {
+                if self.key_hold.as_ref().is_some_and(|hold| percent != Some(u32::from(hold.repeat.current))) {
                     self.key_hold = None;
                 }
                 if let Some(percent) = percent {
@@ -686,7 +851,6 @@ impl Worker {
     }
 
     fn refresh_devices(&mut self) {
-        self.next_devices = Instant::now() + DEVICES;
         if let Some(devices) = audio::output_devices() && devices != *self.state.devices {
             self.state.devices = Arc::new(devices);
         }
@@ -721,7 +885,11 @@ impl Worker {
                 PresetResult::Deleted(_) => self.state.preset = None,
                 PresetResult::Imported(preset) => {
                     self.state.preset = Some(preset.name.clone());
+                    let level_db = self.state.settings.level_db;
+                    let level_migration_db = self.state.settings.level_migration_db;
                     self.state.settings = preset.settings;
+                    self.state.settings.level_db = level_db;
+                    self.state.settings.level_migration_db = level_migration_db;
                     self.save_settings(Save::Profile);
                 }
                 PresetResult::Exported(_) => {}
@@ -744,13 +912,20 @@ impl Worker {
             "open": open, "bypass": self.state.settings.bypass,
             "settings": self.state.settings,
             "engine": self.active, "output": self.state.target, "sources": self.engine.sources(),
-            "preset": self.state.preset, "trim_db": self.state.settings.trim_db,
+            "chain": self.engine.chain_state(&self.frame, self.state.volume, self.state.muted),
+            "error": self.state.error,
+            "preset": self.state.preset, "level_db": self.state.settings.level_db,
+            "level_warning": self.state.settings.level_migration_db.map(|db|
+                format!("Legacy +{db:.1} dB trim was capped at 0 dB for safe Level migration.")),
             "limiter": self.state.settings.limiter, "limiting_db": self.frame.limiting,
             "level": self.frame.peak_hold, "solo": self.state.settings.solo, "clipping": self.frame.clipping,
             "volume": self.state.volume, "muted": self.state.muted, "fps": if open { fps.round() } else { 0.0 },
             "rate": self.state.rate, "channels": self.engine.channels(),
             "spotify": spotify.state.linked(), "spotify_track": spotify.state.track,
             "spotify_song": spotify.state.song, "spotify_actions": spotify.state.actions,
+            "spotify_queue": spotify.state.queue,
+            "spotify_context": spotify.state.context_name,
+            "spotify_queue_error": spotify.state.queue_error,
             "spotify_active": spotify.state.active,
             "spotify_volume": spotify.state.volume, "spotify_playing": spotify.state.playing,
             "spotify_pending": spotify.pending, "spotify_error": spotify.error,
@@ -779,14 +954,27 @@ mod tests {
     fn hold(key: VolumeKey, first: u8) -> KeyHold {
         KeyHold::new(KeyPress {
             key, step: 1, started: Instant::now(), held: Arc::new(AtomicBool::new(true)),
-            connected: Arc::new(AtomicBool::new(true)),
         }, 1, first)
     }
 
     #[test]
+    fn only_routing_events_wake_graph_inspection() {
+        for line in ["Event 'new' on sink #194", "Event 'remove' on sink-input #153",
+                     "Event 'change' on server #-1", "Event 'change' on card #54"] {
+            assert!(graph_event(line), "{line}");
+        }
+        // OurEQ's own pactl/pw-dump calls show up as client churn.
+        for line in ["Event 'new' on client #212", "Event 'remove' on client #212",
+                     "Event 'change' on source-output #147", "Event 'new' on module #31",
+                     "Event 'change' on source #202", "garbage", ""] {
+            assert!(!graph_event(line), "{line}");
+        }
+    }
+
+    #[test]
     fn hold_cadence_stays_on_its_elapsed_time_grid_after_a_late_wake() {
-        let mut hold = hold(VolumeKey::Up, 31);
-        let start = hold.press.started;
+        let mut hold = hold(VolumeKey::Up, 31).repeat;
+        let start = hold.started;
         assert_eq!(hold.next, start + Duration::from_millis(240));
         let late = start + Duration::from_millis(370);
         let (percent, next) = hold.target(late);
@@ -803,8 +991,7 @@ mod tests {
     #[test]
     fn shifted_hold_targets_five_percent_and_clamps_both_bounds() {
         for (direction, first, expected) in [(VolumeKey::Up, 92, 97), (VolumeKey::Down, 8, 3)] {
-            let mut key = hold(direction, first);
-            key.press.step = 5;
+            let mut key = KeyRepeat::new(direction, 5, Instant::now(), first);
             assert_eq!(key.target(key.next).0, expected);
             key.current = expected;
             assert_eq!(key.target(key.next + HOLD_STEP).0,
@@ -815,17 +1002,14 @@ mod tests {
     }
 
     #[test]
-    fn release_disconnect_and_clamp_each_disable_repeats() {
+    fn release_and_clamp_each_disable_repeats() {
         let mut key = hold(VolumeKey::Down, 1);
         assert!(key.active());
-        assert_eq!(key.target(key.next).0, 0);
-        key.current = 0;
+        assert_eq!(key.repeat.target(key.repeat.next).0, 0);
+        key.repeat.current = 0;
         assert!(!key.active());
         let key = hold(VolumeKey::Up, 50);
         key.press.held.store(false, Ordering::Release);
-        assert!(!key.active());
-        let key = hold(VolumeKey::Up, 50);
-        key.press.connected.store(false, Ordering::Release);
         assert!(!key.active());
     }
 }

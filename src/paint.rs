@@ -26,41 +26,29 @@ pub struct Textures {
 impl Textures {
     pub fn apply(&mut self, delta: &egui::TexturesDelta) {
         for (id, image_delta) in &delta.set {
-            let (width, height, source): (usize, usize, Vec<Color32>) = match &image_delta.image {
+            let (width, height, source): (usize, usize, std::borrow::Cow<'_, [Color32]>) = match &image_delta.image {
                 egui::ImageData::Color(image) => {
-                    (image.width(), image.height(), image.pixels.clone())
+                    (image.width(), image.height(), std::borrow::Cow::Borrowed(&image.pixels))
                 }
                 egui::ImageData::Font(image) => (
                     image.width(),
                     image.height(),
-                    image.srgba_pixels(None).collect(),
+                    std::borrow::Cow::Owned(image.srgba_pixels(None).collect()),
                 ),
             };
-            let entry = self.maps.entry(*id).or_insert_with(|| Texture {
-                width,
-                height,
-                pixels: vec![Color32::TRANSPARENT; width * height],
-            });
             match image_delta.pos {
                 None => {
-                    entry.width = width;
-                    entry.height = height;
-                    entry.pixels = source;
+                    self.maps.insert(*id, Texture { width, height, pixels: source.into_owned() });
                 }
                 Some([left, top]) => {
-                    for row in 0..height {
-                        let target_row = top + row;
-                        if target_row >= entry.height {
-                            break;
-                        }
-                        for column in 0..width {
-                            let target_column = left + column;
-                            if target_column >= entry.width {
-                                break;
-                            }
-                            entry.pixels[target_row * entry.width + target_column] =
-                                source[row * width + column];
-                        }
+                    let entry = self.maps.entry(*id).or_insert_with(|| Texture {
+                        width, height, pixels: vec![Color32::TRANSPARENT; width * height],
+                    });
+                    let count = width.min(entry.width.saturating_sub(left));
+                    if count == 0 { continue; }
+                    for row in 0..height.min(entry.height.saturating_sub(top)) {
+                        let start = (top + row) * entry.width + left;
+                        entry.pixels[start..start + count].copy_from_slice(&source[row * width..row * width + count]);
                     }
                 }
             }

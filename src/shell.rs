@@ -28,6 +28,10 @@ use wayland_client::protocol::{
     wl_shm_pool, wl_surface,
 };
 use wayland_client::{Connection, Dispatch, QueueHandle, WEnum};
+use wayland_protocols::wp::fractional_scale::v1::client::{
+    wp_fractional_scale_manager_v1, wp_fractional_scale_v1,
+};
+use wayland_protocols::wp::viewporter::client::{wp_viewport, wp_viewporter};
 use wayland_protocols_wlr::layer_shell::v1::client::{zwlr_layer_shell_v1, zwlr_layer_surface_v1};
 use xkbcommon::xkb;
 
@@ -41,9 +45,43 @@ const FOLD_AFTER_LEAVING: Duration = Duration::from_millis(900);
 const TOGGLE_FLOOR: Duration = Duration::from_millis(280);
 /// 60 frames a second while the panel is open, for the analyzer and faders.
 const FRAME_INTERVAL: Duration = Duration::from_micros(16_667);
+/// The editor enters like the shell's own popups: an ease-out fade with a
+/// short slide away from the bar. The compositor's motion stays off for it.
+const REVEAL: Duration = Duration::from_millis(180);
+const REVEAL_TRAVEL: f32 = 6.0;
+
+/// Screen edge where the Omarchy bar is anchored.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BarEdge {
+    Top,
+    Bottom,
+    Left,
+    Right,
+}
+
+impl BarEdge {
+    pub fn parse(text: &str) -> Option<Self> {
+        match text.trim().to_ascii_lowercase().as_str() {
+            "top" => Some(Self::Top),
+            "bottom" => Some(Self::Bottom),
+            "left" => Some(Self::Left),
+            "right" => Some(Self::Right),
+            _ => None,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Top => "top",
+            Self::Bottom => "bottom",
+            Self::Left => "left",
+            Self::Right => "right",
+        }
+    }
+}
 
 /// Where the bar item sits, in its monitor's coordinate space.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Anchor {
     pub x: i32,
     pub y: i32,
@@ -51,12 +89,13 @@ pub struct Anchor {
     pub height: i32,
     pub screen: Option<String>,
     pub gap: i32,
-    pub animation_ms: u32,
     pub logical_size: Option<(i32, i32)>,
+    pub position: Option<BarEdge>,
+    pub bar_thickness: Option<i32>,
 }
 
 impl Anchor {
-    /// Parse `x,y,w,h,screen` as sent by the bar widget.
+    /// Parse `x,y,w,h,screen[,gap,reserved,screenW,screenH[,position[,barThickness]]]` as sent by the bar widget.
     pub fn parse(text: &str) -> Option<Self> {
         let mut fields = text.split(',');
         let x = fields.next()?.trim().parse().ok()?;
@@ -68,10 +107,15 @@ impl Anchor {
             .map(|name| name.trim().to_string())
             .filter(|name| !name.is_empty());
         let gap = fields.next().and_then(|value| value.parse().ok()).unwrap_or(5).max(0);
-        let animation_ms = fields.next().and_then(|value| value.parse().ok()).unwrap_or(180);
-        let logical_size = fields.next().and_then(|value| value.parse::<i32>().ok())
+        // The old motion slot stays reserved so --at geometry keeps its field order.
+        let logical_size = fields.nth(1).and_then(|value| value.parse::<i32>().ok())
             .zip(fields.next().and_then(|value| value.parse::<i32>().ok()))
             .filter(|(width, height)| *width > 0 && *height > 0);
+        let position = fields.next().and_then(BarEdge::parse);
+        let bar_thickness = fields
+            .next()
+            .and_then(|value| value.trim().parse::<i32>().ok())
+            .filter(|thickness| *thickness >= 0);
         Some(Self {
             x,
             y,
@@ -79,8 +123,9 @@ impl Anchor {
             height,
             screen,
             gap,
-            animation_ms,
             logical_size,
+            position,
+            bar_thickness,
         })
     }
 }
@@ -180,48 +225,20 @@ struct Panel {
     layer: zwlr_layer_surface_v1::ZwlrLayerSurfaceV1,
     configured: bool,
     size: (usize, usize),
-    scale: i32,
+    /// Device pixels per surface unit: the output's own fractional scale when
+    /// the compositor reports it, so 125% draws 1.25 pixels, not 2 squeezed.
+    scale: f32,
     font_scale: f32,
     buffers: Vec<ShmBuffer>,
-    transition: Transition,
+    viewport: Option<wp_viewport::WpViewport>,
+    fractional: Option<wp_fractional_scale_v1::WpFractionalScaleV1>,
 }
 
-// Omarchy's KeyboardPanel: 180 ms in, 120 ms out, cubic (0.23, 1, 0.32, 1).
-struct Transition {
-    started: Instant,
-    from: f32,
-    opening: bool,
-    open_ms: u32,
-}
-
-impl Transition {
-    fn shown(&self, now: Instant) -> f32 {
-        let duration = if self.opening { self.open_ms } else { self.open_ms * 2 / 3 };
-        let progress = if duration == 0 { 1.0 } else {
-            (now.duration_since(self.started).as_secs_f32() * 1000.0 / duration as f32).min(1.0)
-        };
-        let eased = ease_out(progress);
-        self.from + ((if self.opening { 1.0 } else { 0.0 }) - self.from) * eased
+impl Panel {
+    fn pixel_size(&self) -> (usize, usize) {
+        ((self.size.0 as f32 * self.scale).round() as usize,
+         (self.size.1 as f32 * self.scale).round() as usize)
     }
-
-    fn set_open(&mut self, opening: bool) {
-        let now = Instant::now();
-        self.from = self.shown(now);
-        self.started = now;
-        self.opening = opening;
-    }
-}
-
-fn ease_out(progress: f32) -> f32 {
-    if progress <= 0.0 || progress >= 1.0 { return progress.clamp(0.0, 1.0); }
-    let (mut low, mut high) = (0.0_f32, 1.0_f32);
-    for _ in 0..14 {
-        let t = (low + high) * 0.5;
-        let x = 3.0 * (1.0 - t).powi(2) * t * 0.23
-            + 3.0 * (1.0 - t) * t * t * 0.32 + t * t * t;
-        if x < progress { low = t; } else { high = t; }
-    }
-    1.0 - (1.0 - (low + high) * 0.5).powi(3)
 }
 
 struct Sink {
@@ -229,6 +246,8 @@ struct Sink {
     compositor: wl_compositor::WlCompositor,
     layer_shell: zwlr_layer_shell_v1::ZwlrLayerShellV1,
     shm: wl_shm::WlShm,
+    viewporter: Option<wp_viewporter::WpViewporter>,
+    fractional_scale: Option<wp_fractional_scale_manager_v1::WpFractionalScaleManagerV1>,
     outputs: Vec<OutputInfo>,
     pointer: Option<wl_pointer::WlPointer>,
     keyboard: Option<wl_keyboard::WlKeyboard>,
@@ -239,6 +258,8 @@ struct Sink {
     pointer_entered: bool,
     interacted: bool,
     opened_at: Option<Instant>,
+    /// Hyprland's animation switch, read on each open as the shell reads it.
+    motion: bool,
     last_toggle: Option<Instant>,
     events: Vec<Event>,
     modifiers: Modifiers,
@@ -299,12 +320,16 @@ fn run(app: OurEq, control: Control, open: bool, anchor: Option<Anchor>) -> Resu
         .bind(&qh, 1..=1, ())
         .map_err(|error| format!("wl_shm: {error}"))?;
     let _seat: Option<wl_seat::WlSeat> = globals.bind(&qh, 5..=9, ()).ok();
+    let viewporter = globals.bind(&qh, 1..=1, ()).ok();
+    let fractional_scale = globals.bind(&qh, 1..=1, ()).ok();
 
     let mut sink = Sink {
         queue: qh.clone(),
         compositor,
         layer_shell,
         shm,
+        viewporter,
+        fractional_scale,
         outputs: Vec::new(),
         pointer: None,
         keyboard: None,
@@ -315,6 +340,7 @@ fn run(app: OurEq, control: Control, open: bool, anchor: Option<Anchor>) -> Resu
         pointer_entered: false,
         interacted: false,
         opened_at: None,
+        motion: true,
         last_toggle: None,
         events: Vec::new(),
         modifiers: Modifiers::default(),
@@ -351,7 +377,7 @@ fn run(app: OurEq, control: Control, open: bool, anchor: Option<Anchor>) -> Resu
     }
 
     ui::install_fonts(&sink.context);
-    ui::apply_style(&sink.context);
+    sink.app.apply_style(&sink.context);
     queue
         .roundtrip(&mut sink)
         .map_err(|error| error.to_string())?;
@@ -382,7 +408,7 @@ fn run(app: OurEq, control: Control, open: bool, anchor: Option<Anchor>) -> Resu
                     // The bar can deliver a press and a release for one click;
                     // a second toggle that close is the same gesture.
                 } else if open {
-                    begin_close(&mut sink);
+                    close_panel(&mut sink);
                     open = false;
                 } else {
                     apply_anchor(&mut sink, anchor);
@@ -401,13 +427,22 @@ fn run(app: OurEq, control: Control, open: bool, anchor: Option<Anchor>) -> Resu
                     sink.last_frame = Instant::now() - FRAME_INTERVAL;
                     open = true;
                 } else if anchor.is_some() {
+                    let prev_output = sink.target_output.clone();
                     apply_anchor(&mut sink, anchor);
+                    if sink.target_output != prev_output {
+                        close_panel(&mut sink);
+                        open_panel(&mut sink);
+                    } else {
+                        reposition_panel(&mut sink);
+                    }
+                    let _ = queue.roundtrip(&mut sink);
+                    sink.last_frame = Instant::now() - FRAME_INTERVAL;
                 }
                 sink.control.open.store(open, Ordering::Relaxed);
             }
             Command::Hide => {
                 if open {
-                    begin_close(&mut sink);
+                    close_panel(&mut sink);
                     open = false;
                 }
                 sink.control.open.store(false, Ordering::Relaxed);
@@ -418,7 +453,7 @@ fn run(app: OurEq, control: Control, open: bool, anchor: Option<Anchor>) -> Resu
         if sink.fold {
             sink.fold = false;
             if open {
-                begin_close(&mut sink);
+                close_panel(&mut sink);
                 open = false;
                 sink.control.open.store(false, Ordering::Relaxed);
             }
@@ -440,9 +475,8 @@ fn run(app: OurEq, control: Control, open: bool, anchor: Option<Anchor>) -> Resu
                 .opened_at
                 .is_some_and(|opened| opened.elapsed() > Duration::from_millis(300))
         {
-            begin_close(&mut sink);
+            close_panel(&mut sink);
             open = false;
-            sink.pointer_left_at = None;
             sink.control.open.store(false, Ordering::Relaxed);
         }
 
@@ -456,11 +490,6 @@ fn run(app: OurEq, control: Control, open: bool, anchor: Option<Anchor>) -> Resu
                 sink.frames_drawn = 0;
                 sink.fps_window = Instant::now();
                 sink.app.publish_visual(sink.fps);
-            }
-            if sink.panel.as_ref().is_some_and(|panel|
-                !panel.transition.opening && panel.transition.shown(Instant::now()) <= 0.0)
-            {
-                close_panel(&mut sink);
             }
         }
 
@@ -492,9 +521,10 @@ fn run(app: OurEq, control: Control, open: bool, anchor: Option<Anchor>) -> Resu
 }
 
 fn apply_anchor(sink: &mut Sink, anchor: Option<Anchor>) {
-    if anchor.is_none() {
+    if anchor.is_none() || sink.anchor == anchor {
         return;
     }
+    close_panel(sink);
     sink.target_output = anchor.as_ref().and_then(|anchor| anchor.screen.clone());
     sink.anchor = anchor;
 }
@@ -536,14 +566,105 @@ fn output_scale(sink: &Sink) -> i32 {
     candidate.map(|candidate| candidate.scale.max(1)).unwrap_or(1)
 }
 
-fn open_panel(sink: &mut Sink) {
-    if let Some(panel) = &mut sink.panel {
-        panel.transition.set_open(true);
-        panel.layer.set_keyboard_interactivity(zwlr_layer_surface_v1::KeyboardInteractivity::OnDemand);
-        panel.surface.set_input_region(None);
-        panel.surface.commit();
+struct PanelGeometry {
+    top: i32,
+    left: i32,
+    width: usize,
+    height: usize,
+    font_scale: f32,
+}
+
+fn panel_geometry(
+    anchor: Option<&Anchor>,
+    logical: Option<(i32, i32)>,
+    requested_font_scale: f32,
+) -> PanelGeometry {
+    let gap = anchor.map_or(5, |anchor| anchor.gap);
+    let (screen_width, screen_height) = logical.unwrap_or((1400, 1000));
+
+    // When the bar sends its edge orientation, match Omarchy's native
+    // KeyboardPanel.qml cardOrigin math across top/bottom/left/right bars.
+    if let Some((anchor, edge)) = anchor.and_then(|a| a.position.map(|edge| (a, edge))) {
+        let bar_thickness = anchor
+            .bar_thickness
+            .unwrap_or(match edge {
+                BarEdge::Top | BarEdge::Bottom => anchor.height,
+                BarEdge::Left | BarEdge::Right => anchor.width,
+            })
+            .max(0);
+        let (available_width, available_height) = match edge {
+            BarEdge::Top | BarEdge::Bottom => (
+                (screen_width - gap * 2).max(1),
+                (screen_height - bar_thickness - gap * 2).max(1),
+            ),
+            BarEdge::Left | BarEdge::Right => (
+                (screen_width - bar_thickness - gap * 2).max(1),
+                (screen_height - gap * 2).max(1),
+            ),
+        };
+        let font_scale = requested_font_scale
+            .min(available_width as f32 / PANEL_WIDTH as f32)
+            .min(available_height as f32 / PANEL_HEIGHT as f32);
+        let width = (PANEL_WIDTH as f32 * font_scale).round().max(1.0) as usize;
+        let height = (PANEL_HEIGHT as f32 * font_scale).round().max(1.0) as usize;
+        let w = width as i32;
+        let h = height as i32;
+        let max_left = (screen_width - w - gap).max(0);
+        let max_top = (screen_height - h - gap).max(0);
+        let (left, top) = match edge {
+            BarEdge::Top => (
+                (anchor.x + anchor.width / 2 - w / 2).clamp(gap.min(max_left), max_left),
+                (bar_thickness + gap).clamp(0, max_top),
+            ),
+            BarEdge::Bottom => (
+                (anchor.x + anchor.width / 2 - w / 2).clamp(gap.min(max_left), max_left),
+                (screen_height - bar_thickness - h - gap).clamp(gap.min(max_top), max_top),
+            ),
+            BarEdge::Left => (
+                (bar_thickness + gap).clamp(0, max_left),
+                (anchor.y + anchor.height / 2 - h / 2).clamp(gap.min(max_top), max_top),
+            ),
+            BarEdge::Right => (
+                (screen_width - bar_thickness - w - gap).clamp(gap.min(max_left), max_left),
+                (anchor.y + anchor.height / 2 - h / 2).clamp(gap.min(max_top), max_top),
+            ),
+        };
+        return PanelGeometry { top, left, width, height, font_scale };
+    }
+
+    let top = anchor.map_or(GAP_BELOW_BAR, |anchor| anchor.y + anchor.height + gap)
+        .clamp(0, (screen_height - 1).max(0));
+    let available_width = (screen_width - gap * 2).max(1);
+    let available_height = (screen_height - top - gap).max(1);
+    let font_scale = requested_font_scale
+        .min(available_width as f32 / PANEL_WIDTH as f32)
+        .min(available_height as f32 / PANEL_HEIGHT as f32);
+    let width = (PANEL_WIDTH as f32 * font_scale).round().max(1.0) as usize;
+    let height = (PANEL_HEIGHT as f32 * font_scale).round().max(1.0) as usize;
+    let left = (screen_width - width as i32 - gap).max(0);
+    PanelGeometry { top, left, width, height, font_scale }
+}
+
+fn reposition_panel(sink: &mut Sink) {
+    let anchor = sink.anchor.clone();
+    let logical = output_logical_size(sink);
+    let PanelGeometry { top, left, width, height, font_scale } =
+        panel_geometry(anchor.as_ref(), logical, crate::theme::Theme::load().font_scale());
+    let needs_reopen = sink.panel.as_ref().is_some_and(|panel| panel.size != (width, height));
+    if needs_reopen {
+        close_panel(sink);
+        open_panel(sink);
         return;
     }
+    if let Some(panel) = &mut sink.panel {
+        panel.layer.set_margin(top, 0, 0, left);
+        panel.font_scale = font_scale;
+        panel.surface.commit();
+    }
+}
+
+fn open_panel(sink: &mut Sink) {
+    if sink.panel.is_some() { return; }
     let anchor = sink.anchor.clone();
     let output = output_for(sink, sink.target_output.as_deref());
     let logical = output_logical_size(sink);
@@ -563,24 +684,26 @@ fn open_panel(sink: &mut Sink) {
     layer.set_exclusive_zone(-1);
     layer.set_keyboard_interactivity(zwlr_layer_surface_v1::KeyboardInteractivity::OnDemand);
 
-    let gap = anchor.as_ref().map_or(5, |anchor| anchor.gap);
-    let (screen_width, screen_height) = logical.unwrap_or((1400, 1000));
-    let top = anchor.as_ref().map_or(GAP_BELOW_BAR, |anchor| anchor.y + anchor.height + gap)
-        .clamp(0, (screen_height - 1).max(0));
-    let available_width = (screen_width - gap * 2).max(1);
-    let available_height = (screen_height - top - gap).max(1);
-    let font_scale = crate::theme::Theme::load().font_scale()
-        .min(available_width as f32 / PANEL_WIDTH as f32)
-        .min(available_height as f32 / PANEL_HEIGHT as f32);
-    let width = (PANEL_WIDTH as f32 * font_scale).round().max(1.0) as usize;
-    let height = (PANEL_HEIGHT as f32 * font_scale).round().max(1.0) as usize;
-    let left = (screen_width - width as i32 - gap).max(0);
+    let PanelGeometry { top, left, width, height, font_scale } =
+        panel_geometry(anchor.as_ref(), logical, crate::theme::Theme::load().font_scale());
     layer.set_margin(top, 0, 0, left);
     layer.set_size(width as u32, height as u32);
-    let scale = output_scale(sink);
-    surface.set_buffer_scale(scale);
-    sink.canvas.scale = scale as f32 * font_scale;
-    sink.canvas.resize(width * scale as usize, height * scale as usize);
+    // With a viewport the buffer is sized in device pixels and mapped back to
+    // the surface; without one, the integer output scale is the best there is.
+    let (viewport, fractional) = match (&sink.viewporter, &sink.fractional_scale) {
+        (Some(viewporter), Some(manager)) => {
+            let viewport = viewporter.get_viewport(&surface, &sink.queue, ());
+            viewport.set_destination(width as i32, height as i32);
+            (Some(viewport), Some(manager.get_fractional_scale(&surface, &sink.queue, ())))
+        }
+        _ => {
+            surface.set_buffer_scale(output_scale(sink));
+            (None, None)
+        }
+    };
+    let scale = output_scale(sink) as f32;
+    sink.canvas.scale = scale * font_scale;
+    sink.canvas.resize((width as f32 * scale).round() as usize, (height as f32 * scale).round() as usize);
     surface.commit();
 
     sink.panel = Some(Panel {
@@ -591,24 +714,74 @@ fn open_panel(sink: &mut Sink) {
         scale,
         font_scale,
         buffers: Vec::new(),
-        transition: Transition {
-            started: Instant::now(), from: 0.0, opening: true,
-            open_ms: anchor.as_ref().map_or(180, |anchor| anchor.animation_ms),
-        },
+        viewport,
+        fractional,
     });
     sink.app.opened();
     ui::install_fonts(&sink.context);
+    sink.app.apply_style(&sink.context);
     sink.pointer_left_at = None;
     sink.keyboard_focus = false;
     sink.pointer_entered = false;
     sink.interacted = false;
+    sink.motion = motion_enabled();
     sink.opened_at = Some(Instant::now());
+}
+
+/// Omarchy turns every popup's motion off with Hyprland's `animations:enabled`.
+/// An unreadable answer keeps the default, which animates.
+fn motion_enabled() -> bool {
+    use std::io::{Read, Write};
+    let (Some(runtime), Some(instance)) = (
+        std::env::var_os("XDG_RUNTIME_DIR"),
+        std::env::var_os("HYPRLAND_INSTANCE_SIGNATURE"),
+    ) else {
+        return true;
+    };
+    let path = std::path::Path::new(&runtime).join("hypr").join(instance).join(".socket.sock");
+    let Ok(mut stream) = std::os::unix::net::UnixStream::connect(path) else { return true };
+    let timeout = Some(Duration::from_millis(40));
+    if stream.set_read_timeout(timeout).is_err() || stream.set_write_timeout(timeout).is_err() {
+        return true;
+    }
+    let mut reply = String::new();
+    if stream.write_all(b"j/getoption animations:enabled").is_err()
+        || stream.take(4096).read_to_string(&mut reply).is_err()
+    {
+        return true;
+    }
+    let option: serde_json::Value = serde_json::from_str(&reply).unwrap_or_default();
+    option["bool"].as_bool().or_else(|| option["int"].as_i64().map(|value| value != 0)).unwrap_or(true)
+}
+
+/// One frame of the opening: premultiplied pixels scale as a whole to fade
+/// without darkening, while the content slides the last few pixels from the bar.
+fn reveal_frame(target: &mut [u8], source: &[u8], stride: usize, progress: f32, travel: f32, edge: Option<BarEdge>) {
+    let eased = 1.0 - (1.0 - progress.clamp(0.0, 1.0)).powi(3);
+    let shift = ((1.0 - eased) * travel).round() as isize;
+    let shift = match edge {
+        Some(BarEdge::Top) => shift,
+        Some(BarEdge::Bottom) => -shift,
+        _ => 0,
+    };
+    let level = (eased * 256.0) as u32;
+    let rows = (source.len() / stride) as isize;
+    for (row, line) in target.chunks_exact_mut(stride).enumerate() {
+        let from = row as isize + shift;
+        if !(0..rows).contains(&from) {
+            line.fill(0);
+            continue;
+        }
+        let start = from as usize * stride;
+        for (out, value) in line.iter_mut().zip(&source[start..start + stride]) {
+            *out = ((u32::from(*value) * level) >> 8) as u8;
+        }
+    }
 }
 
 fn prepare_buffers(sink: &mut Sink) {
     let Some(panel) = &mut sink.panel else { return };
-    let scale = panel.scale as usize;
-    let (width, height) = (panel.size.0 * scale, panel.size.1 * scale);
+    let (width, height) = panel.pixel_size();
     for _ in 0..2 {
         match create_buffer(&sink.shm, &sink.queue, width, height) {
             Ok(buffer) => panel.buffers.push(buffer),
@@ -672,27 +845,16 @@ fn create_buffer(
     })
 }
 
-fn begin_close(sink: &mut Sink) {
-    let Some(panel) = &mut sink.panel else { return };
-    panel.transition.set_open(false);
-    panel.layer.set_keyboard_interactivity(zwlr_layer_surface_v1::KeyboardInteractivity::None);
-    let empty = sink.compositor.create_region(&sink.queue, ());
-    panel.surface.set_input_region(Some(&empty));
-    empty.destroy();
-    panel.surface.commit();
-    sink.events.clear();
-    sink.pointer_position = None;
-    sink.keyboard_focus = false;
-}
-
 fn close_panel(sink: &mut Sink) {
     let Some(panel) = sink.panel.take() else { return };
     for buffer in panel.buffers {
         buffer.buffer.destroy();
     }
+    if let Some(viewport) = panel.viewport { viewport.destroy(); }
+    if let Some(fractional) = panel.fractional { fractional.destroy(); }
     panel.layer.destroy();
     panel.surface.destroy();
-    sink.canvas.clear();
+    sink.events.clear();
     sink.keyboard_focus = false;
     sink.pointer_position = None;
     sink.pointer_left_at = None;
@@ -704,10 +866,15 @@ fn frame(sink: &mut Sink) {
         return;
     }
     let (width, height) = panel.size;
-    let scale = panel.scale.max(1);
+    let scale = panel.scale;
+    let (pixel_width, pixel_height) = panel.pixel_size();
+    let reveal = sink.opened_at.filter(|_| sink.motion)
+        .map(|opened| opened.elapsed().as_secs_f32() / REVEAL.as_secs_f32())
+        .filter(|progress| *progress < 1.0);
+    let edge = sink.anchor.as_ref().and_then(|anchor| anchor.position);
 
     let font_scale = panel.font_scale;
-    sink.context.set_pixels_per_point(scale as f32 * font_scale);
+    sink.context.set_pixels_per_point(scale * font_scale);
     let time = sink.started.elapsed().as_secs_f64();
     let raw = egui::RawInput {
         screen_rect: Some(Rect::from_min_size(
@@ -737,27 +904,9 @@ fn frame(sink: &mut Sink) {
     }
     textures.apply(&output.textures_delta);
     let pixels_per_point = context.pixels_per_point();
-    let mut primitives = context.tessellate(output.shapes, pixels_per_point);
-    let shown = sink.panel.as_ref().map_or(1.0, |panel| panel.transition.shown(Instant::now()));
-    if shown < 1.0 {
-        let scale = 0.97 + 0.03 * shown;
-        let origin = pos2(width as f32 / font_scale, 0.0);
-        for primitive in &mut primitives {
-            primitive.clip_rect = Rect::from_min_max(
-                origin + (primitive.clip_rect.min - origin) * scale,
-                origin + (primitive.clip_rect.max - origin) * scale,
-            );
-            if let egui::epaint::Primitive::Mesh(mesh) = &mut primitive.primitive {
-                for vertex in &mut mesh.vertices {
-                    vertex.pos = origin + (vertex.pos - origin) * scale;
-                    let [r, g, b, a] = vertex.color.to_array().map(|channel| (channel as f32 * shown).round() as u8);
-                    vertex.color = egui::Color32::from_rgba_premultiplied(r, g, b, a);
-                }
-            }
-        }
-    }
+    let primitives = context.tessellate(output.shapes, pixels_per_point);
     canvas.clear();
-    canvas.scale = scale as f32 * font_scale;
+    canvas.scale = scale * font_scale;
     let bands = std::thread::available_parallelism()
         .map(|threads| threads.get().saturating_sub(1).clamp(1, 6))
         .unwrap_or(1);
@@ -771,12 +920,16 @@ fn frame(sink: &mut Sink) {
     if buffer.length != canvas.pixels.len() {
         return;
     }
-    buffer.pixels().copy_from_slice(&canvas.pixels);
+    match reveal {
+        Some(progress) => reveal_frame(buffer.pixels(), &canvas.pixels, pixel_width * 4,
+            progress, REVEAL_TRAVEL * scale, edge),
+        None => buffer.pixels().copy_from_slice(&canvas.pixels),
+    }
     buffer.busy.store(true, Ordering::Relaxed);
     panel.surface.attach(Some(&buffer.buffer), 0, 0);
     panel
         .surface
-        .damage_buffer(0, 0, (width * scale as usize) as i32, (height * scale as usize) as i32);
+        .damage_buffer(0, 0, pixel_width as i32, pixel_height as i32);
     panel.surface.commit();
 }
 
@@ -810,6 +963,38 @@ impl Dispatch<wayland_client::protocol::wl_region::WlRegion, ()> for Sink {
         _: wayland_client::protocol::wl_region::Event, _: &(),
         _: &Connection, _: &QueueHandle<Self>,
     ) {}
+}
+
+wayland_client::delegate_noop!(Sink: wp_viewporter::WpViewporter);
+wayland_client::delegate_noop!(Sink: wp_viewport::WpViewport);
+wayland_client::delegate_noop!(Sink: wp_fractional_scale_manager_v1::WpFractionalScaleManagerV1);
+
+impl Dispatch<wp_fractional_scale_v1::WpFractionalScaleV1, ()> for Sink {
+    fn event(
+        state: &mut Self,
+        fractional: &wp_fractional_scale_v1::WpFractionalScaleV1,
+        event: wp_fractional_scale_v1::Event,
+        _data: &(),
+        _connection: &Connection,
+        _handle: &QueueHandle<Self>,
+    ) {
+        // The scale arrives in 120ths. A change drops the buffers; the loop
+        // allocates them again at the new size before the next frame.
+        if let wp_fractional_scale_v1::Event::PreferredScale { scale } = event
+            && let Some(panel) = &mut state.panel
+            && panel.fractional.as_ref() == Some(fractional)
+        {
+            let scale = scale as f32 / 120.0;
+            if scale > 0.0 && scale != panel.scale {
+                panel.scale = scale;
+                for buffer in panel.buffers.drain(..) {
+                    buffer.buffer.destroy();
+                }
+                state.canvas.scale = scale * panel.font_scale;
+                state.last_frame = Instant::now() - FRAME_INTERVAL;
+            }
+        }
+    }
 }
 
 impl Dispatch<wl_shm::WlShm, ()> for Sink {
@@ -954,10 +1139,8 @@ impl Dispatch<zwlr_layer_surface_v1::ZwlrLayerSurfaceV1, ()> for Sink {
                     if width > 0 && height > 0 {
                         panel.size = (width as usize, height as usize);
                     }
-                    let scale = panel.scale as usize;
-                    state
-                        .canvas
-                        .resize(panel.size.0 * scale, panel.size.1 * scale);
+                    let (width, height) = panel.pixel_size();
+                    state.canvas.resize(width, height);
                 }
             }
             zwlr_layer_surface_v1::Event::Closed => state.fold = true,
@@ -1012,18 +1195,8 @@ impl Dispatch<wl_pointer::WlPointer, ()> for Sink {
                     matches!(button_state, WEnum::Value(wl_pointer::ButtonState::Pressed));
                 if pressed {
                     state.interacted = true;
-                    if button == PointerButton::Primary
-                        && let Some(panel) = &state.panel
-                        && panel.transition.opening
-                    {
-                        let now = Instant::now();
-                        let shown = panel.transition.shown(now);
-                        let scale = 0.97 + 0.03 * shown;
-                        let origin = pos2(panel.size.0 as f32 / panel.font_scale, 0.0);
-                        let hit = origin + (position - origin) / scale;
-                        if state.app.press_playback(hit) {
-                            state.last_frame = now - FRAME_INTERVAL;
-                        }
+                    if button == PointerButton::Primary && state.app.press_playback(position) {
+                        state.last_frame = Instant::now() - FRAME_INTERVAL;
                     }
                 }
                 state.events.push(Event::PointerButton {
@@ -1174,12 +1347,20 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for Sink {
                     _ => None,
                 };
                 if let Some(enter) = transport_key
-                    && state.panel.as_ref().is_some_and(|panel| panel.transition.opening)
+                    && state.panel.is_some()
                     && state.modifiers == Modifiers::NONE
                     && state.app.press_playback_key(&state.context, enter)
                 {
                     state.last_frame = Instant::now() - FRAME_INTERVAL;
                     return;
+                }
+                // egui has no clipboard of its own here: Ctrl+V reads the
+                // compositor's, so a key or a preset name pastes as anywhere else.
+                if (state.modifiers.ctrl || state.modifiers.command) && !state.modifiers.alt
+                    && matches!(keysym.raw(), 0x76 | 0x56)
+                    && let Some(text) = clipboard_text()
+                {
+                    state.events.push(Event::Paste(text));
                 }
                 if let Some(key) = egui_key(keysym) {
                     state.events.push(Event::Key {
@@ -1200,6 +1381,18 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for Sink {
             _ => {}
         }
     }
+}
+
+/// Text on the Wayland clipboard, through Omarchy's wl-clipboard, bounded so a
+/// pasted file or image never reaches a single-line field.
+fn clipboard_text() -> Option<String> {
+    let output = std::process::Command::new("wl-paste")
+        .args(["--no-newline", "--type", "text/plain"])
+        .stdin(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .output().ok()?;
+    if !output.status.success() || output.stdout.len() > 4096 { return None; }
+    String::from_utf8(output.stdout).ok()
 }
 
 fn toggle_repeats(last: Option<Instant>, now: Instant) -> bool {
@@ -1260,30 +1453,134 @@ fn egui_key(keysym: xkb::Keysym) -> Option<Key> {
 mod tests {
     use super::*;
 
-    #[test]
-    fn native_transition_opens_closes_reverses_and_respects_reduced_motion() {
-        let start = Instant::now();
-        let mut transition = Transition { started: start, from: 0.0, opening: true, open_ms: 180 };
-        assert_eq!(transition.shown(start), 0.0);
-        assert!(transition.shown(start + Duration::from_millis(90)) > 0.9);
-        assert_eq!(transition.shown(start + Duration::from_millis(180)), 1.0);
-        transition.from = 1.0;
-        transition.opening = false;
-        assert_eq!(transition.shown(start + Duration::from_millis(120)), 0.0);
-        transition.set_open(true);
-        assert!(transition.opening);
-        transition.open_ms = 0;
-        assert_eq!(transition.shown(Instant::now()), 1.0);
-        transition.set_open(false);
-        assert_eq!(transition.shown(Instant::now()), 0.0);
+    fn panel_anchor(height: i32, gap: i32) -> Anchor {
+        Anchor { y: 0, height, gap, ..Default::default() }
+    }
+
+    fn assert_panel_fits(
+        geometry: &PanelGeometry,
+        anchor: &Anchor,
+        logical: (i32, i32),
+        requested_font_scale: f32,
+    ) {
+        assert_eq!(geometry.top, anchor.y + anchor.height + anchor.gap);
+        assert!(geometry.left >= anchor.gap);
+        assert_eq!(logical.0 - geometry.left - geometry.width as i32, anchor.gap);
+        assert!(geometry.top + geometry.height as i32 <= logical.1 - anchor.gap);
+        assert!(geometry.font_scale > 0.0 && geometry.font_scale <= requested_font_scale);
+        // Surface dimensions preserve the requested uniform layout scale,
+        // allowing only the existing half-logical-pixel raster rounding.
+        for (extent, reference) in [
+            (geometry.width, PANEL_WIDTH),
+            (geometry.height, PANEL_HEIGHT),
+        ] {
+            let content_extent = reference as f32 * geometry.font_scale;
+            assert!((extent as f32 - content_extent).abs() <= 0.501);
+        }
     }
 
     #[test]
-    fn anchor_carries_native_gap_motion_and_fractional_screen_geometry() {
-        let anchor = Anchor::parse("0,0,24,32,DP-1,7,0,960,720").unwrap();
+    fn panel_geometry_preserves_real_bar_spacing() {
+        let anchor = panel_anchor(32, 5);
+        let geometry = panel_geometry(Some(&anchor), Some((1920, 1080)), 1.0);
+        assert_eq!((geometry.top, geometry.left), (37, 1395));
+        assert_eq!((geometry.width, geometry.height), (520, 596));
+        assert_eq!(geometry.font_scale, 1.0);
+        assert_panel_fits(&geometry, &anchor, (1920, 1080), 1.0);
+    }
+
+    #[test]
+    fn panel_geometry_tracks_changed_bar_height_position_and_gap() {
+        let mut anchor = panel_anchor(44, 11);
+        anchor.y = 8;
+        let geometry = panel_geometry(Some(&anchor), Some((1920, 1080)), 1.0);
+        assert_eq!((geometry.top, geometry.left), (63, 1389));
+        assert_eq!((geometry.width, geometry.height), (520, 596));
+        assert_panel_fits(&geometry, &anchor, (1920, 1080), 1.0);
+    }
+
+    #[test]
+    fn panel_geometry_uses_logical_monitor_sizes_without_scaling_them_twice() {
+        let anchor = panel_anchor(32, 5);
+        // Logical sizes supplied by the bar for 1920x1080 at 125%, 150%,
+        // and 175%, and 3840x2160 at 150%. wl_output's integer buffer scale
+        // must not divide these bounds again.
+        for logical in [(1536, 864), (1280, 720), (1097, 617), (2560, 1440)] {
+            let geometry = panel_geometry(Some(&anchor), Some(logical), 1.0);
+            assert_panel_fits(&geometry, &anchor, logical, 1.0);
+            if logical.1 >= 638 {
+                assert_eq!((geometry.width, geometry.height), (520, 596));
+                assert_eq!(geometry.font_scale, 1.0);
+            } else {
+                assert_eq!(geometry.height, 575);
+                assert_eq!(geometry.font_scale, 575.0 / 596.0);
+            }
+        }
+    }
+
+    #[test]
+    fn panel_geometry_scales_the_whole_layout_with_os_fonts() {
+        let anchor = panel_anchor(32, 5);
+        for (font_scale, expected_size) in [
+            (0.75, (390, 447)),
+            (12.0 / 14.0, (446, 511)),
+            (1.25, (650, 745)),
+            (18.0 / 14.0, (669, 766)),
+            (1.5, (780, 894)),
+        ] {
+            let geometry = panel_geometry(Some(&anchor), Some((1920, 1200)), font_scale);
+            assert_eq!(geometry.font_scale, font_scale);
+            assert_eq!((geometry.width, geometry.height), expected_size);
+            assert_panel_fits(&geometry, &anchor, (1920, 1200), font_scale);
+        }
+    }
+
+    #[test]
+    fn panel_geometry_fits_cramped_screens_in_both_dimensions() {
+        let anchor = panel_anchor(32, 5);
+        for logical in [(800, 600), (1024, 600), (640, 480), (480, 800), (960, 540)] {
+            for requested_font_scale in [1.0, 1.5] {
+                let geometry =
+                    panel_geometry(Some(&anchor), Some(logical), requested_font_scale);
+                assert_panel_fits(&geometry, &anchor, logical, requested_font_scale);
+                let expected_scale = ((logical.0 - 10) as f32 / 520.0)
+                    .min((logical.1 - 42) as f32 / 596.0);
+                assert_eq!(geometry.font_scale, expected_scale);
+            }
+        }
+    }
+
+    #[test]
+    fn anchor_keeps_screen_geometry_with_the_old_motion_slot() {
+        let anchor = Anchor::parse("0,0,24,32,DP-1,7,180,960,720").unwrap();
         assert_eq!(anchor.gap, 7);
-        assert_eq!(anchor.animation_ms, 0);
         assert_eq!(anchor.logical_size, Some((960, 720)));
+        assert_eq!(anchor.position, None);
+        assert_eq!(anchor.bar_thickness, None);
+    }
+
+    #[test]
+    fn panel_geometry_follows_all_four_bar_orientations() {
+        let logical = (1920, 1080);
+        let top = Anchor::parse("900,0,30,26,DP-1,6,0,1920,1080,top,32").unwrap();
+        let top_geo = panel_geometry(Some(&top), Some(logical), 1.0);
+        assert_eq!(top_geo.top, 38);
+        assert_eq!(top_geo.left, 900 + 15 - 260);
+
+        let bottom = Anchor::parse("900,0,30,26,DP-1,6,0,1920,1080,bottom,32").unwrap();
+        let bottom_geo = panel_geometry(Some(&bottom), Some(logical), 1.0);
+        assert_eq!(bottom_geo.top, 1080 - 32 - 596 - 6);
+        assert_eq!(bottom_geo.left, 900 + 15 - 260);
+
+        let left = Anchor::parse("0,500,28,28,DP-1,6,0,1920,1080,left,28").unwrap();
+        let left_geo = panel_geometry(Some(&left), Some(logical), 1.0);
+        assert_eq!(left_geo.left, 34);
+        assert_eq!(left_geo.top, 500 + 14 - 298);
+
+        let right = Anchor::parse("0,500,28,28,DP-1,6,0,1920,1080,right,28").unwrap();
+        let right_geo = panel_geometry(Some(&right), Some(logical), 1.0);
+        assert_eq!(right_geo.left, 1920 - 28 - 520 - 6);
+        assert_eq!(right_geo.top, 500 + 14 - 298);
     }
 
     #[test]
