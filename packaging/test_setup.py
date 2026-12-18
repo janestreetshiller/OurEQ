@@ -145,6 +145,24 @@ class ActivationTests(unittest.TestCase):
         self.assertFalse(desktop.active)
         self.assertFalse(desktop.key_socket_active)
 
+    def test_marketplace_clone_widget_is_left_to_git(self):
+        # `omarchy plugin add` places the widget (a git clone) beside the stock
+        # Audio entry; setup must take the slot without touching the clone.
+        widget = self.config / "omarchy/plugins" / setup.PLUGIN
+        self.put(widget / ".git/HEAD", b"ref: refs/heads/master\n")
+        self.put(widget / "Bar.qml", b"marketplace widget")
+        self.put(widget / "README.md", b"repository readme")
+        self.document["bar"]["layout"]["left"].append({"id": setup.PLUGIN})
+        self.put(self.shell, json.dumps(self.document).encode())
+        desktop = Desktop()
+        self.activate(desktop)
+        self.assertEqual((widget / "Bar.qml").read_bytes(), b"marketplace widget")
+        self.assertEqual((widget / "README.md").read_bytes(), b"repository readme")
+        ids = [item["id"] for row in json.loads(self.shell.read_bytes())["bar"]["layout"].values() for item in row]
+        self.assertEqual(ids.count(setup.PLUGIN), 1)
+        self.assertNotIn(setup.STOCK, ids)
+        self.assertTrue(desktop.active)
+
     def test_old_eq_only_layout_keeps_the_single_slot(self):
         layout = self.document["bar"]["layout"]
         layout["right"][1]["id"] = setup.PLUGIN
